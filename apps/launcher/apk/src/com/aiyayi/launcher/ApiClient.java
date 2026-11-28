@@ -11,16 +11,20 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Minimal HTTPS client for the console API (base https://dsh.r2049.cn).
+ * Minimal HTTPS client for the console API (base = ServerStore 可配置).
  * Endpoints (probed 2026-11-28, camelCase envelope, error = {error:{code,message,requestId}}):
- *   POST /api/v1/auth/login {email,password} -> {accessToken, refreshToken} (field names
- *     to be confirmed against a real login; parser tolerates multiple spellings)
+ *   GET  /api/v1/auth/oauth/providers -> {items:[{id,displayName,startUrl,qrStartUrl}]}
+ *   POST /api/v1/auth/oauth/qr/start?provider=zhihu -> {qrId, scanUrl}
  *   GET  /api/v1/devices  Authorization: Bearer <accessToken> -> {items:[{deviceId,name,
  *     platform,online,clientVersion,lastSeenAt}]}
  * 401 triggers one refresh-token retry (v0.3 single retry, spec item 3).
+ * v0.4.2：邮箱口令登录端点 /api/v1/auth/login 已删——认证只走知乎 OAuth 扫码绑定。
  */
 public final class ApiClient {
-    public static final String BASE = "https://dsh.r2049.cn";
+    /** v0.4.0 P1：BASE 改为按配置取（ServerStore）；无 Context 静态调用处传 BASE(ctx)。 */
+    @Deprecated public static final String BASE = "https://dsh.r2049.cn";
+
+    public static String BASE(Context ctx) { return ctx == null ? BASE : ServerStore.get(ctx); }
     private static final int CONNECT_MS = 10_000;
     private static final int READ_MS = 20_000;
 
@@ -45,44 +49,17 @@ public final class ApiClient {
         }
     }
 
-    /** POST /api/v1/auth/login. Returns {ok, accessToken, refreshToken, error}. */
-    public static Map<String, Object> login(Context ctx, String email, String password) {
-        Map<String, Object> bodyJson = new LinkedHashMap<>();
-        bodyJson.put("email", email);
-        bodyJson.put("password", password);
-        Result r = request("POST", BASE + "/api/v1/auth/login",
-                Json.write(bodyJson), null, null);
-        if (!r.ok) {
-            return map("ok", false, "error", r.error);
-        }
-        // Parse tokens; accept camelCase and snake_case spellings until a real response pins it.
-        try {
-            Map<?, ?> m = (Map<?, ?>) Json.parse(r.body);
-            Object tokenBox = m.containsKey("data") ? m.get("data") : m;
-            Map<?, ?> t = tokenBox instanceof Map ? (Map<?, ?>) tokenBox : m;
-            String access = firstString(t, "accessToken", "access_token", "access-token");
-            String refresh = firstString(t, "refreshToken", "refresh_token", "refresh-token");
-            if (access == null || access.isEmpty()) {
-                return map("ok", false, "error", "登录响应未含 accessToken（协议字段待实测核对），raw=" + head(r.body, 200));
-            }
-            TokenStore.save(ctx, access, refresh == null ? "" : refresh);
-            return map("ok", true, "accessToken", access);
-        } catch (Exception e) {
-            return map("ok", false, "error", "登录响应解析失败: " + e.getMessage());
-        }
-    }
-
-    /** GET /api/v1/devices with auto-refresh on 401 (single retry). */
+    /** GET {server}/api/v1/devices with auto-refresh on 401 (single retry). */
     public static Result devices(Context ctx) {
         String[] tok = TokenStore.load(ctx);
         if (tok == null) return Result.fail(0, null, "未登录");
-        Result r = request("GET", BASE + "/api/v1/devices", null, tok[0], null);
+        Result r = request("GET", BASE(ctx) + "/api/v1/devices", null, tok[0], null);
         if (!r.ok && r.status == 401 && tok[1] != null && !tok[1].isEmpty()) {
             // Single refresh retry (v0.3). Refresh endpoint shape not yet probed with real
             // credentials; standard JSON {refreshToken}. On failure surface the 401.
             Map<String, Object> rb = new LinkedHashMap<>();
             rb.put("refreshToken", tok[1]);
-            Result rr = request("POST", BASE + "/api/v1/auth/refresh",
+            Result rr = request("POST", BASE(ctx) + "/api/v1/auth/refresh",
                     Json.write(rb), null, null);
             if (rr.ok) {
                 try {
@@ -93,7 +70,8 @@ public final class ApiClient {
                     String refresh = firstString(t, "refreshToken", "refresh_token", "refresh-token");
                     if (access != null && !access.isEmpty()) {
                         TokenStore.save(ctx, access, refresh == null ? tok[1] : refresh);
-                        r = request("GET", BASE + "/api/v1/devices", null, access, null);
+                        // v0.4.2 修：换过 server 后 BASE 常量已过时，重试必须仍用配置的 BASE(ctx)
+                        r = request("GET", BASE(ctx) + "/api/v1/devices", null, access, null);
                     }
                 } catch (Exception ignore) { /* keep first 401 */ }
             }
@@ -164,8 +142,8 @@ public final class ApiClient {
     //     APP 轮询版统一走 qr/start（qrId 无需 cookie 即可轮询）。
 
     /** GET providers -> items 原样返回（解析失败返回 null）。 */
-    public static java.util.List<Object> oauthProviders() {
-        Result r = request("GET", BASE + "/api/v1/auth/oauth/providers", null, null, null);
+    public static java.util.List<Object> oauthProviders(Context ctx) {
+        Result r = request("GET", BASE(ctx) + "/api/v1/auth/oauth/providers", null, null, null);
         if (!r.ok) return null;
         try {
             Map<?, ?> m = (Map<?, ?>) Json.parse(r.body);
@@ -176,9 +154,9 @@ public final class ApiClient {
     }
 
     /** POST qr/start -> {qrId, scanUrl} 或 error。qrStartPath 用 providers 返回的相对路径。 */
-    public static Map<String, Object> oauthQrStart(String qrStartPath) {
+    public static Map<String, Object> oauthQrStart(Context ctx, String qrStartPath) {
         String path = qrStartPath == null ? "/api/v1/auth/oauth/qr/start" : qrStartPath;
-        Result r = request("POST", BASE + path, "{}", null, "application/json; charset=utf-8");
+        Result r = request("POST", BASE(ctx) + path, "{}", null, "application/json; charset=utf-8");
         if (!r.ok) return map("ok", false, "error", r.error);
         try {
             Map<?, ?> m = (Map<?, ?>) Json.parse(r.body);
@@ -195,9 +173,11 @@ public final class ApiClient {
 
     /** GET qr/status -> {raw, statusClass, accessToken?, refreshToken?}。
      *  statusClass: completed / failed / waiting（未知词按 waiting 处理，诚实标注是猜测容忍）。 */
-    public static Map<String, Object> oauthQrStatus(String qrId) {
-        Result r = request("GET", BASE + "/api/v1/auth/oauth/qr/status?qrId=" + urlEncode(qrId),
+    public static Map<String, Object> oauthQrStatus(String qrId, android.content.Context debugCtx) {
+        Result r = request("GET", BASE(debugCtx) + "/api/v1/auth/oauth/qr/status?qrId=" + urlEncode(qrId),
                 null, null, null);
+        // v0.3.2 排障：全响应原文落盘（completed 形态待真实授权校准）
+        OauthDebug.log(debugCtx, "qrStatus", "http=" + r.status + " body=" + head(r.body, 800));
         if (!r.ok) return map("ok", false, "error", r.error, "statusClass", "waiting");
         try {
             Map<?, ?> m = (Map<?, ?>) Json.parse(r.body);

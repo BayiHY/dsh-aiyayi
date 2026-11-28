@@ -13,13 +13,14 @@ import android.view.Window;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * v0.3.0: login (email/password) + device list, console API. Panel style: dark #101623,
- * square corners, compact spacing. All network on plain threads + runOnUiThread.
+ * v0.4.2: 认证只留知乎 OAuth 扫码绑定（v0.3.0 的邮箱口令登录口子已删）。登录区 =
+ * 服务器地址输入 + OAuth 按钮（providers 探测到 zhihu 才亮）+ 无 zhihu 提示。
+ * Panel style: dark #101623, square corners, compact spacing.
+ * All network on plain threads + runOnUiThread.
  */
 public class AccountActivity extends Activity {
     private static final int BG = Color.parseColor("#101623");
@@ -30,15 +31,16 @@ public class AccountActivity extends Activity {
     private static final int GREEN = Color.parseColor("#3DDC84");
     private static final int RED = Color.parseColor("#FF5C5C");
 
-    private LinearLayout loginBox;
+    private LinearLayout authBox;
     private LinearLayout listBox;
-    private EditText email;
-    private EditText password;
-    private TextView loginError;
+    private TextView authError;
+    private TextView noProviderHint;
     private TextView listTitle;
+    private TextView bindStatus;
     private LinearLayout deviceContainer;
     private TextView listError;
     private Button logout;
+    private Button oauthBtn;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -63,54 +65,96 @@ public class AccountActivity extends Activity {
         title.setPadding(0, dp(4), 0, dp(12));
         root.addView(title);
 
-        loginBox = buildLogin();
+        authBox = buildAuth();
         listBox = buildList();
-        root.addView(loginBox);
+        root.addView(authBox);
         root.addView(listBox);
         refreshState();
     }
 
     // ---------- state switching ----------
 
-    private void refreshState() {
-        boolean has = TokenStore.has(this);
-        loginBox.setVisibility(has ? View.GONE : View.VISIBLE);
-        listBox.setVisibility(has ? View.VISIBLE : View.GONE);
-        if (has) loadDevices();
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 反馈①防御：授权回来若停在未绑定态但 token 已在（任何来源），onResume 补判切换视图
+        if (TokenStore.has(this) && authBox.getVisibility() == View.VISIBLE) refreshState();
     }
 
-    // ---------- login page ----------
+    private void refreshState() {
+        boolean has = TokenStore.has(this);
+        authBox.setVisibility(has ? View.GONE : View.VISIBLE);
+        listBox.setVisibility(has ? View.VISIBLE : View.GONE);
+        if (has) { updateBindStatus(); loadDevices(); }
+        else probeProviders(null);
+    }
 
-    private LinearLayout buildLogin() {
+    /** 绑定状态行（反馈③）：token 存在即"已绑定"，挂服务器地址；一行展示，不展开新功能。 */
+    private void updateBindStatus() {
+        String server = ServerStore.get(this);
+        bindStatus.setText("绑定状态：已绑定（知乎 OAuth · " + server + "）");
+    }
+
+    /** providers 探测：当前 server 支持的登录方式（v0.4.0 P1 规格 2）。 */
+    private void probeProviders(String overrideUrl) {
+        final String url = overrideUrl != null ? overrideUrl.trim() : ServerStore.get(this);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                java.util.List<Object> items = null;
+                try { items = ApiClient.oauthProviders(AccountActivity.this); }
+                catch (Exception e) {
+                    OauthDebug.log(AccountActivity.this, "providers-err",
+                            url + " " + e.getClass().getSimpleName());
+                }
+                boolean hasZhihu = false;
+                if (items != null) {
+                    for (Object o : items) {
+                        if (o instanceof Map && "zhihu".equals(Json.str((Map<?, ?>) o, "id"))) {
+                            hasZhihu = true; break;
+                        }
+                    }
+                }
+                final boolean f = hasZhihu;
+                OauthDebug.log(AccountActivity.this, "providers", url + " zhihu=" + f);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        // v0.4.2：无 zhihu 不再回退邮箱密码表单——只亮提示，登录路只有扫码一条
+                        oauthBtn.setVisibility(f ? View.VISIBLE : View.GONE);
+                        noProviderHint.setVisibility(f ? View.GONE : View.VISIBLE);
+                    }
+                });
+            }
+        }, "aiyayi-probe-providers").start();
+    }
+
+    // ---------- auth page ----------
+
+    private LinearLayout buildAuth() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
 
-        email = new EditText(this);
-        email.setHint("邮箱");
-        styleInput(email);
-        password = new EditText(this);
-        password.setHint("密码");
-        password.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
-        styleInput(password);
-
-        Button login = new Button(this);
-        login.setText("登录");
-        login.setTextColor(Color.WHITE);
-        login.setBackground(square(ACCENT, dp(4)));
-        login.setPadding(0, dp(12), 0, dp(12));
-        login.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                doLogin();
+        final EditText server = new EditText(this);
+        server.setHint("服务器地址（默认官方 dsh.r2049.cn，可改自建）");
+        styleInput(server);
+        server.setText(ServerStore.get(this));
+        server.setMaxLines(1);
+        server.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) {
+                    String old = ServerStore.get(AccountActivity.this);
+                    ServerStore.set(AccountActivity.this, server.getText().toString());
+                    if (!old.equals(ServerStore.get(AccountActivity.this))) {
+                        // 换 server 已清 token：回到未绑定态并刷新可用登录方式
+                        refreshState();
+                        probeProviders(server.getText().toString());
+                    }
+                }
             }
         });
 
-        loginError = new TextView(this);
-        loginError.setTextColor(RED);
-        loginError.setTextSize(13);
-        loginError.setPadding(0, dp(8), 0, 0);
-        loginError.setVisibility(View.GONE);
-
-        Button oauth = new Button(this);
+        oauthBtn = new Button(this);
+        Button oauth = oauthBtn;
+        oauth.setVisibility(View.GONE); // providers 探测到 zhihu 才显示
         oauth.setText("知乎扫码授权登录");
         oauth.setTextColor(FG);
         oauth.setBackground(square(CARD, dp(4)));
@@ -119,20 +163,30 @@ public class AccountActivity extends Activity {
             @Override public void onClick(View v) { startZhihuOauth(); }
         });
 
+        noProviderHint = new TextView(this);
+        noProviderHint.setText("此服务器未开放知乎登录，无法绑定（未开放 OAuth 时不再提供密码登录）");
+        noProviderHint.setTextColor(SUB);
+        noProviderHint.setTextSize(13);
+        noProviderHint.setPadding(0, dp(8), 0, 0);
+        noProviderHint.setVisibility(View.GONE);
+
+        authError = new TextView(this);
+        authError.setTextColor(RED);
+        authError.setTextSize(13);
+        authError.setPadding(0, dp(8), 0, 0);
+        authError.setVisibility(View.GONE);
+
         TextView hint = new TextView(this);
-        hint.setText("密码登录或知乎授权（dsh.r2049.cn 账号体系）");
+        hint.setText("仅支持知乎扫码授权绑定（dsh.r2049.cn 账号体系）");
         hint.setTextColor(SUB);
         hint.setTextSize(12);
         hint.setPadding(0, dp(10), 0, 0);
 
-        box.addView(email);
-        box.addView(spacer(8));
-        box.addView(password);
+        box.addView(server);
         box.addView(spacer(14));
-        box.addView(login);
-        box.addView(spacer(8));
         box.addView(oauth);
-        box.addView(loginError);
+        box.addView(noProviderHint);
+        box.addView(authError);
         box.addView(hint);
         return box;
     }
@@ -146,42 +200,17 @@ public class AccountActivity extends Activity {
         e.setMaxLines(1);
     }
 
-    private void doLogin() {
-        String em = email.getText().toString().trim();
-        String pw = password.getText().toString();
-        if (em.isEmpty() || pw.isEmpty()) {
-            showLoginError("邮箱和密码都要填");
-            return;
-        }
-        loginError.setVisibility(View.GONE);
-        setBusy(true);
-        new Thread(new Runnable() {
-            @Override public void run() {
-                final Map<String, Object> r = ApiClient.login(AccountActivity.this, em, pw);
-                runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        setBusy(false);
-                        if (Boolean.TRUE.equals(r.get("ok"))) {
-                            refreshState();
-                        } else {
-                            showLoginError(String.valueOf(r.get("error")));
-                        }
-                    }
-                });
-            }
-        }, "aiyayi-login").start();
-    }
-
     // ---------- 知乎 OAuth（轮询版，协议考古 2026-11-28）----------
 
     private String oauthQrId;
+    private volatile boolean oauthPollRun = false; // v0.3.3：轮询可中断，防 completed 后旧轮询残留
 
     private void startZhihuOauth() {
-        showLoginError(null);
+        showAuthError(null);
         new Thread(new Runnable() {
             @Override public void run() {
                 // 1. providers 找知乎的 qrStartUrl
-                java.util.List<Object> items = ApiClient.oauthProviders();
+                java.util.List<Object> items = ApiClient.oauthProviders(AccountActivity.this);
                 String qrPath = null;
                 if (items != null) {
                     for (Object o : items) {
@@ -194,11 +223,11 @@ public class AccountActivity extends Activity {
                     }
                 }
                 // 2. qr/start 拿 scanUrl
-                final Map<String, Object> start = ApiClient.oauthQrStart(qrPath);
+                final Map<String, Object> start = ApiClient.oauthQrStart(AccountActivity.this, qrPath);
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (!Boolean.TRUE.equals(start.get("ok"))) {
-                            showLoginError("OAuth 启动失败: " + start.get("error"));
+                            showAuthError("OAuth 启动失败: " + start.get("error"));
                             return;
                         }
                         oauthQrId = (String) start.get("qrId");
@@ -212,58 +241,107 @@ public class AccountActivity extends Activity {
         }, "aiyayi-oauth-start").start();
     }
 
-    /** 授权页回来后轮询 qr/status：2.5s 间隔、最多 120s（规格），completed 存 token。 */
+    /** 授权页回来后轮询 qr/status：2.5s 间隔、最多 120s；expired 自动重启 qr 流程（v0.3.2）。 */
     @Override
     protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != 9001) return;
-        if (resultCode != RESULT_OK || oauthQrId == null) {
-            showLoginError("授权未完成（返回或超时）");
+        OauthDebug.log(this, "webback", "resultCode=" + resultCode);
+        if (resultCode != RESULT_OK) {
+            showAuthError("授权未完成（返回或超时）");
             return;
         }
-        final String qrId = oauthQrId;
+        // v0.4.1 主通路：OAuthWebActivity 从官方页 localStorage 收割 token（qr/status 已证
+        // 不可用——fresh qrId 也回 expired，网页版也不消费该端点）。
+        String tokenJson = data == null ? null : data.getStringExtra("tokenJson");
+        if (tokenJson != null && tokenJson.contains("accessToken")) {
+            try {
+                Object o = Json.parse(tokenJson);
+                Map<?, ?> m = o instanceof Map ? (Map<?, ?>) o : new java.util.LinkedHashMap();
+                String access = Json.str(m, "a");
+                String refresh = Json.str(m, "r");
+                if (access != null && !access.isEmpty()) {
+                    TokenStore.save(this, access, refresh == null ? "" : refresh);
+                    OauthDebug.log(this, "login", "harvested from localStorage");
+                    refreshState();
+                    return;
+                }
+            } catch (Exception e) {
+                OauthDebug.log(this, "harvest-parse-fail", tokenJson);
+            }
+        }
+        // 退路：没拿到 token（老版本 WebView/时序差异）——走 qr/status 轮询观察（日志继续取证）
+        if (oauthQrId == null) {
+            showAuthError("授权完成但未取得登录态，请重试");
+            return;
+        }
+        pollOauth(oauthQrId, false);
+    }
+
+    private void pollOauth(final String qrId, final boolean allowRestart) {
+        // v0.3.3: allowRestart 已废弃（自动重启=循环根因，已移除）；参数保留防连带改签名。
+        if (oauthPollRun) return; // 已有轮询在跑：completed 后不再叠加
+        oauthPollRun = true;
         new Thread(new Runnable() {
             @Override public void run() {
                 long deadline = System.currentTimeMillis() + 120_000L;
-                while (System.currentTimeMillis() < deadline) {
-                    Map<String, Object> st = ApiClient.oauthQrStatus(qrId);
+                while (System.currentTimeMillis() < deadline && oauthPollRun) {
+                    Map<String, Object> st = ApiClient.oauthQrStatus(qrId, AccountActivity.this);
                     String cls = (String) st.get("statusClass");
+                    OauthDebug.log(AccountActivity.this, "poll", "cls=" + cls + " raw=" + st.get("raw"));
                     if ("completed".equals(cls)) {
                         String access = (String) st.get("accessToken");
                         String refresh = (String) st.get("refreshToken");
                         if (access != null) {
                             TokenStore.save(AccountActivity.this, access,
                                     refresh == null ? "" : refresh);
+                            OauthDebug.log(AccountActivity.this, "login", "oauth token saved");
+                            oauthPollRun = false; // v0.3.3：拿到 token 立即停轮询
                             runOnUiThread(new Runnable() {
                                 @Override public void run() { refreshState(); }
                             });
                             return;
                         }
+                        // completed 但没解析出 token：字段名不匹配，日志有原文，别再等
+                        OauthDebug.log(AccountActivity.this, "parse-fail",
+                                "completed 无 token 字段——按日志校准解析器");
+                        final String msg = "授权成功但 token 字段未识别（日志已记录，待校准）";
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() { showAuthError(msg); }
+                        });
+                        return;
                     }
                     if ("failed".equals(cls)) {
+                        // v0.3.3 循环修复：expired 绝不自动拉起授权页（v0.3.2 的 auto-restart
+                        // 就是"授权完→回登录页→又被跳回知乎页"循环的根因）——只提示手动重试。
+                        if ("expired".equals(st.get("raw"))) {
+                            OauthDebug.log(AccountActivity.this, "expired", "prompt manual retry only");
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    showAuthError("二维码已过期，请点「知乎扫码授权登录」重试");
+                                }
+                            });
+                            return;
+                        }
                         final String msg = "授权失败（" + st.get("raw") + "）";
                         runOnUiThread(new Runnable() {
-                            @Override public void run() { showLoginError(msg); }
+                            @Override public void run() { showAuthError(msg); }
                         });
                         return;
                     }
                     try { Thread.sleep(2500); } catch (InterruptedException e) { return; }
                 }
                 runOnUiThread(new Runnable() {
-                    @Override public void run() { showLoginError("授权轮询超时（120s）"); }
+                    @Override public void run() { showAuthError("授权轮询超时（120s）"); }
                 });
             }
         }, "aiyayi-oauth-poll").start();
     }
 
-    private void showLoginError(String msg) {
-        if (msg == null) { loginError.setVisibility(View.GONE); return; }
-        loginError.setText(msg);
-        loginError.setVisibility(View.VISIBLE);
-    }
-
-    private void setBusy(boolean busy) {
-        // busy placeholder: login button is disabled by thread single-shot; UI feedback minimal v0.3.
+    private void showAuthError(String msg) {
+        if (msg == null) { authError.setVisibility(View.GONE); return; }
+        authError.setText(msg);
+        authError.setVisibility(View.VISIBLE);
     }
 
     // ---------- device list page ----------
@@ -299,6 +377,14 @@ public class AccountActivity extends Activity {
         head.addView(listTitle);
         head.addView(logout);
         box.addView(head);
+
+        // 绑定状态行（v0.4.2 反馈③）：OAuth 只留扫码一条路后，用户没地方看绑定没绑定
+        bindStatus = new TextView(this);
+        bindStatus.setTextColor(SUB);
+        bindStatus.setTextSize(12);
+        bindStatus.setPadding(0, dp(6), 0, dp(2));
+        box.addView(bindStatus);
+        updateBindStatus();
 
         box.addView(buildAdbCard());
 
@@ -427,7 +513,12 @@ public class AccountActivity extends Activity {
                 String parseError = null;
                 if (r.ok) {
                     try { items = ApiClient.parseDevices(r.body); }
-                    catch (Exception e) { parseError = "响应解析失败: " + e.getMessage(); }
+                    catch (Exception e) {
+                        parseError = "响应解析失败: " + e.getMessage();
+                        OauthDebug.log(AccountActivity.this, "devices-parse-fail",
+                                "http=" + r.status + " body=" + (r.body == null ? "" :
+                                        r.body.substring(0, Math.min(800, r.body.length()))));
+                    }
                 }
                 final java.util.List<Map<String, Object>> fItems = items;
                 final String fErr = r.ok ? parseError : r.error;
@@ -542,5 +633,11 @@ public class AccountActivity extends Activity {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    @Override
+    protected void onDestroy() {
+        oauthPollRun = false; // 离开页面停轮询，防残留线程拉起 UI
+        super.onDestroy();
     }
 }

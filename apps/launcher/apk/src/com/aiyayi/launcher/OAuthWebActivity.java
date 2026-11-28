@@ -46,16 +46,30 @@ public class OAuthWebActivity extends Activity {
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
+        // v0.3.2：知乎 openapi 可能对 WebView UA 反检测——伪装标准 Chrome
+        String ua = android.webkit.WebSettings.getDefaultUserAgent(this);
+        ua = ua.replace("; wv)", ")");
+        web.getSettings().setUserAgentString(ua);
+        OauthDebug.log(this, "ua", ua);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                // v0.3.2 排障：记录每个放行的 URL（回调形状待实测）
+                OauthDebug.log(OAuthWebActivity.this, "load", String.valueOf(req.getUrl()));
                 return false; // 知乎页内跳转全部放行
             }
+            @Override public void onReceivedError(WebView v, WebResourceRequest req,
+                                                  android.webkit.WebResourceError err) {
+                OauthDebug.log(OAuthWebActivity.this, "err",
+                        req.getUrl() + " " + err.getDescription());
+            }
             @Override public void onPageFinished(WebView v, String u) {
-                // 回调落在控制台域名（授权完成或失败页）→ 收工，由轮询方取结果
-                if (u != null && u.startsWith("https://dsh.r2049.cn/")
-                        && !u.contains("/api/v1/auth/oauth/")) {
-                    setResult(RESULT_OK);
-                    finish();
+                OauthDebug.log(OAuthWebActivity.this, "finished", String.valueOf(u));
+                // v0.3.3 收工判定放宽：回调 URL 实测带 /api/v1/auth/oauth/callback?code=…
+                // （旧条件 !contains("/oauth/") 把它挡住=永远不收工）。只要落回官方域即收工，
+                // 结果交给轮询方判。
+                if (u != null && u.startsWith("https://dsh.r2049.cn/")) {
+                    OauthDebug.log(OAuthWebActivity.this, "done", "console domain reached");
+                    harvestTokenAndFinish(u);
                 }
             }
         });
@@ -63,6 +77,44 @@ public class OAuthWebActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
         web.loadUrl(url);
+    }
+
+    /**
+     * v0.4.1 排障定论（协议考古 2026-11-29）：qr/status 对 APP 不可用（fresh qrId 也回
+     * expired；网页版 chunk 根本不引用该端点）。官方网页流=callback 后 token 存在
+     * /app 页 localStorage["dsh.remote.accessToken"]（camelCase 实锤）。授权落回官方域后
+     * 先跳 /app 触发交接，再 evaluateJavascript 读 localStorage 回传；读不到（时序/路径
+     * 差异）退回旧行为只回 RESULT_OK。
+     */
+    private void harvestTokenAndFinish(String landingUrl) {
+        // 只在"授权回调完成"场景接管（qr-complete 或 /app 落地）；/oauth/ 中间页不收
+        final WebView w = web;
+        if (w == null) { setResult(RESULT_OK); finish(); return; }
+        final boolean interactiveEnd = landingUrl.contains("/api/v1/auth/oauth/qr-complete")
+                || landingUrl.startsWith("https://dsh.r2049.cn/app");
+        if (!interactiveEnd) { setResult(RESULT_OK); finish(); return; }
+        // 先导航到 /app（token 交接页），加载完成后再读
+        w.loadUrl("https://dsh.r2049.cn/app");
+        w.setWebViewClient(new WebViewClient() {
+            private boolean harvested = false;
+            @Override public void onPageFinished(WebView v, String u2) {
+                if (harvested) return;
+                harvested = true;
+                v.evaluateJavascript(
+                    "(function(){try{var a=localStorage.getItem('dsh.remote.accessToken');"
+                  + "var r=localStorage.getItem('dsh.remote.refreshToken');"
+                  + "return JSON.stringify({a:a,r:r});}catch(e){return '{}'}})()",
+                    new android.webkit.ValueCallback<String>() {
+                        @Override public void onReceiveValue(String json) {
+                            OauthDebug.log(OAuthWebActivity.this, "harvest", json);
+                            android.content.Intent out = new android.content.Intent();
+                            out.putExtra("tokenJson", json == null ? "" : json);
+                            setResult(RESULT_OK, out);
+                            finish();
+                        }
+                    });
+            }
+        });
     }
 
     @Override

@@ -19,7 +19,28 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
-    private static final String PANEL_URL = "http://127.0.0.1:3081/";
+    private static final String PANEL_PREFERRED_PORT = "3081";
+    // 面板端口动态化适配：先试首选 3081，失败读 panel-port.json 拿实际端口（launcher 随机回退时写入）。
+    private static String panelUrl() {
+        // proot 外的 APK 读不到 /root，面板把 panel-port.json 同步写到
+        // /sdcard/1/dsh/（共享存储，APK 可读）；读不到或仍是首选端口时走 3081。
+        for (String path : new String[]{
+                "/sdcard/1/dsh/panel-port.json",
+                "/storage/emulated/0/1/dsh/panel-port.json"}) {
+            try {
+                java.io.BufferedReader r = new java.io.BufferedReader(
+                        new java.io.FileReader(path));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+                r.close();
+                org.json.JSONObject o = new org.json.JSONObject(sb.toString());
+                int port = o.optInt("port", 0);
+                if (port > 1024 && port != 3081) return "http://127.0.0.1:" + port + "/";
+            } catch (Exception ignore) { }
+        }
+        return "http://127.0.0.1:" + PANEL_PREFERRED_PORT + "/";
+    }
     private WebView mWebView;
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
@@ -45,9 +66,18 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        mWebView.setWebChromeClient(new android.webkit.WebChromeClient()); // v0.3.3 积压项：console/弹窗等 chrome 行为支持
         mWebView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                android.net.Uri u = req.getUrl();
+                if (u != null && "aiyayi".equals(u.getScheme())) {
+                    // 面板→原生桥：aiyayi://account 打开原生账号页（绑定 Remote 账号/设备列表）
+                    if ("account".equals(u.getHost())) {
+                        startActivity(new Intent(MainActivity.this, AccountActivity.class));
+                        return true;
+                    }
+                }
                 return false; // 面板所有跳转都在壳内打开
             }
 
@@ -60,7 +90,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (!mLoadedOnce && "http://127.0.0.1:3081/".equals(url)) mLoadedOnce = true;
+                if (!mLoadedOnce && url != null && url.startsWith("http://127.0.0.1:")) mLoadedOnce = true;
             }
         });
 
@@ -71,33 +101,34 @@ public class MainActivity extends Activity {
         root.addView(mWebView);
         root.addView(mErrorView);
         setContentView(root);
+        // v0.4.1：悬浮「账号」按钮已删——账号入口统一走面板「账号绑定」卡
+        // （aiyayi://account scheme → AccountActivity），避免双入口。
 
-        // v0.3: 原生「账号设备」浮层入口（README 记录理由：WebView 内容属于 PWA 侧不可改，
-        // scheme 拦截会改 WebView 行为；原生悬浮按钮零侵入、面板逻辑零影响）。
-        Button accountBtn = new Button(this);
-        accountBtn.setText("账号");
-        accountBtn.setTextColor(Color.WHITE);
-        accountBtn.setTextSize(12);
-        accountBtn.setBackground(square(0xCC4C8DFF, dp(18)));
-        FrameLayout.LayoutParams abp = new FrameLayout.LayoutParams(
+        // v0.4.2：悬浮「朗读」按钮——用户要的是 3082 引擎页的朗读开关（WebView 当前可能
+        // 停在 3081 面板页），所以经面板 /api/instance_url 拿带 token 的引擎直达地址，
+        // 用 Chrome 打开（外链新开，不动壳内 WebView）。样式沿用 v0.3.0 悬浮账号按钮。
+        Button ttsBtn = new Button(this);
+        ttsBtn.setText("朗读");
+        ttsBtn.setTextColor(Color.WHITE);
+        ttsBtn.setTextSize(12);
+        ttsBtn.setBackground(square(0xCC4C8DFF, dp(18)));
+        FrameLayout.LayoutParams tbp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        abp.gravity = Gravity.BOTTOM | Gravity.END;
-        abp.bottomMargin = dp(24);
-        abp.rightMargin = dp(16);
-        accountBtn.setLayoutParams(abp);
-        accountBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startActivity(new Intent(MainActivity.this, AccountActivity.class));
-            }
+        tbp.gravity = Gravity.BOTTOM | Gravity.END;
+        tbp.bottomMargin = dp(24);
+        tbp.rightMargin = dp(16);
+        ttsBtn.setLayoutParams(tbp);
+        ttsBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openReadAloud(); }
         });
-        root.addView(accountBtn);
+        root.addView(ttsBtn);
 
         // v0.2: bring up the resident keep service (FGS) with the panel (design doc 4.2).
         startKeepService();
         requestNotifications();
 
         if (savedInstanceState != null) mWebView.restoreState(savedInstanceState);
-        else mWebView.loadUrl(PANEL_URL);
+        else mWebView.loadUrl(panelUrl());
     }
 
     private static android.graphics.drawable.GradientDrawable square(int color, float radiusPx) {
@@ -205,6 +236,72 @@ public class MainActivity extends Activity {
 
     private void showError() {
         mErrorView.setVisibility(View.VISIBLE);
+    }
+
+    // ---------- v0.4.2 悬浮「朗读」按钮 ----------
+
+    /** 面板 /api/instance_url -> {ok, url(带 token 的引擎地址), token, source}；取 url 字段。 */
+    private void openReadAloud() {
+        final android.content.Context ctx = this;
+        final String panel = panelUrl();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String url = null;
+                java.net.HttpURLConnection conn = null;
+                try {
+                    conn = (java.net.HttpURLConnection)
+                            new java.net.URL(panel + "api/instance_url").openConnection();
+                    conn.setConnectTimeout(4000);
+                    conn.setReadTimeout(6000);
+                    int code = conn.getResponseCode();
+                    java.io.InputStream in = code >= 400
+                            ? conn.getErrorStream() : conn.getInputStream();
+                    StringBuilder sb = new StringBuilder();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while (in != null && (n = in.read(buf)) > 0) sb.append(new String(buf, 0, n, "UTF-8"));
+                    if (in != null) in.close();
+                    if (code >= 200 && code < 300) {
+                        org.json.JSONObject o = new org.json.JSONObject(sb.toString());
+                        url = o.optString("url", null);
+                    }
+                } catch (Exception ignore) {
+                    // 兜底链②：API 失败用 WebView 当前地址
+                } finally {
+                    if (conn != null) try { conn.disconnect(); } catch (Exception ignore) {}
+                }
+                if (url == null || url.isEmpty()) {
+                    final String fromApi = url;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            // 兜底链②：API 失败用 WebView 当前地址（WebView 方法须在 UI 线程调）
+                            String u = fromApi;
+                            try { if (u == null || u.isEmpty()) u = mWebView.getUrl(); } catch (Exception ignore) {}
+                            openExternally(ctx,
+                                    (u == null || u.isEmpty()) ? panel : u);
+                        }
+                    });
+                    return;
+                }
+                final String target = url;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { openExternally(ctx, target); }
+                });
+            }
+        }, "aiyayi-open-tts").start();
+    }
+
+    /** Chrome 优先打开；没装 Chrome 去掉 setPackage 走系统选择器。 */
+    private void openExternally(android.content.Context ctx, String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            i.setPackage("com.android.chrome");
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+            } catch (Exception ignore) { /* 连浏览器都没有：放弃，无提示（按钮可再点） */ }
+        }
     }
 
     @Override
