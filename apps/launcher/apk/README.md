@@ -35,8 +35,47 @@ DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎�
 | v0.4.1 | 授权"成功无状态"根修（localStorage 收割）+ 删悬浮账号按钮 | 3.81 MB |
 | v0.4.2 | 删邮箱密码登录（认证只留知乎 OAuth 扫码）+ 绑定状态行 + 悬浮「朗读」按钮 | 3.81 MB |
 | v0.4.3 | ADB 配置卡落地（配对/连接/自动重连/状态行）+ tcpip 5555 保活 + status.json 常写修复 | 3.81 MB |
+| v0.5.0-alpha | **环境自举 A 批**：检测 DSH-Go → 流式 sha256 校验直取 rootfs → 解包落位 → proot 拉起自家引擎 3090/面板 3091 | 4.47 MB |
 
 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
+v0.5.0-alpha 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.5.0-alpha.apk`。
+
+## v0.5.0-alpha：环境自举 A 批（2026-11-29 夜班，过渡路线落地）
+
+> 过渡路线（李浩 2026-11-29 01:13 拍板）：从已装的 DSH-Go base.apk 直取 rootfs 拉起娅伊自己的全套环境，**本机一次性**（DSH-Go 卸载即废）；产品主线仍是下载路线（后续批次）。侦察证据与启动模板见 `docs/夜班台账-淘汰DSHGo.md`。
+
+### 用户视角：首次拉起怎么用
+
+1. 装上 v0.5.0-alpha（与 v0.4.x 同签名，直接覆盖安装，数据保留）。
+2. 打开 APP：如果本机没拉起过自家环境，先看到**环境自举页**（不是面板）。
+3. 点「拉起环境」——只有你点了才开始，APP 绝不静默自动跑。
+4. 等：校验约 10-20 秒 → 解包约 3-6 分钟（780MB，31603 条）→ 自动拉起引擎（token 预算 180s）→ 成功自动进面板。
+5. **流量 = 0**：全程读本机 DSH-Go 的 APK（233MB 构建物），不解压不下载。
+6. 失败了：看错误行 + `Download/DSH-Go/engine-boot.log`（黑匣子，token 已打码）；修正后点「重试」从校验重新来，不影响已写好的部分。
+7. 之后每次打开 APP 直接进面板（rootfs.version 判定，不重复自举）。要重来：清 APP 数据或删 `Android/data/com.aiyayi.launcher/files/runtime/`。
+
+### 拉起了什么（A 批范围）
+
+- **自家引擎实例**：DSH-Go rootfs（解包到 APP 私有目录）+ 独立 `DSH_HOME=/root/.dsh-launch`，引擎端口 **3090**、面板端口 **3091**——四服务 3080/3081/3082/52123 零接触，与 DSH-Go 原生实例并存互不干扰。
+- **面板**：launcher.py（源码仓 pwa 同一份）部署进新环境跑在 3091；受管实例经它 `/api/start` 拉起（红线闸门已放行本实例形态，见 launcher-patch.py）。
+- **TTS 桥**：edge_tts_server_stream.py 进新环境，profile.d 钩子幂等自启（判活两行，防自唤醒风暴）。
+- **credentials 骨架**：`.credentials.yaml` 只建结构不填值；**API key 迁移是 B 批**（本批拉起的实例未配模型 key，对话要在 DSH-Go 侧或等 B 批）。
+
+### 技术要点（给下一棒）
+
+- **targetSdk 28**（本批从 33 降）：proot 要从私有目录 exec guest ELF，API 29+ W^X 拒绝——DSH-Go 本身就是 28（dumpsys 实测）。
+- **`<queries>`**：Android 11+ 包可见性，声明 `io.github.ccch1mneyyy.dsh_app` 才能拿到对方 sourceDir/nativeLibraryDir。
+- **抽取链**：ZipFile → XZInputStream（默认构造，8MiB 字典自动适配）→ 流式 sha256 对 manifest.rootfsSha256 → 全过才 TarArchiveInputStream 落位（staging→rename，越界条目拒绝）。进度回调节流每百条一次。
+- **proot 四件套**：自家 jniLibs 主源（打进 APK，sha256 对 manifest.jniLibs 权威锚点）+ DSH-Go nativeLibraryDir 兜底。
+- **launch argv**：manifest.launch.argv 52 项逐项照抄；改动仅四处——DSH_HOME 换 /root/.dsh-launch、端口 3090、--patch 换 ai.patch.yml、命令尾加 launcher 白名单标记串。
+- **A 批不挂 aiyayi-bridge/auth overlay**：ai.patch.yml 只带 plugin-manager registry 兜底；桥件挂载依赖 import map 槽位（B 批决策）。/var/lib/dsh-app/phone/bridge.json 转写成 relay.cjs 认的形状（abstract 键，2026-11-29 读 live relay.cjs 坐实）。
+
+### 静态验证（三绿）与边界
+
+- 编译+签名 PASS（同 keystore 覆盖兼容）；badging：versionCode 13 / v0.5.0-alpha / targetSdk 28 / queries 节在。
+- dex 核对：六个新类全在，xz/commons-compress 依赖打进，无 bak 残留。
+- 抽取/校验逻辑 proot 侧单元演练过（台账附件脚本 MATCH；launcher.py 闸门/补丁函数/正式 cmdline 三连演练过；3091 面板起服+status 实测过）。
+- **运行时真机验证留给装机**（sha256 校验/解包/token 捕获/面板加载全链在真机走通才算 A 批收口）。
 
 ## v0.3.0：账号登录 + 设备列表（装机联调第一层）
 

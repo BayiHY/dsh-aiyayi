@@ -3,121 +3,176 @@
 > 本文件 = 2026-11-28/29 夜班【环境自举侦察】的接手入口。判死一条写一条，翻案要注明并降级旧结论。
 > 置信度标记：【坐实】=有实测命令+输出；【推断】=有依据未实测；【设想】=待验证。
 > 敏感值纪律：credentials/token/密钥值一律不写本台账（19:47 教训）。
+> 配套脚本（已验可跑）：docs/夜班附件-流式抽取校验脚本.py —— 对任意 DSH-Go base.apk 一条命令完成 sha256 校验+关键件核对+可选解包。
 
 ## ★当前状态权威块（最新动态放这）
 
-- 2026-11-29 01:19【坐实】侦察完成度：清单 1-4 全部完成，5（缺口清单）完成，解包演练进行中。
+- 2026-11-29 03:0x【坐实】**批次 A 实施完成（bootstrap-impl 班）**：v0.5.0-alpha/versionCode 13 编译+签名 PASS（静态三绿全过），A 批范围 1-5 全部落地（详见第七节实施记录）；**运行时真机验证留给装机**（李浩明早验收）。工程位 + 源码仓 apps/launcher/apk/ 已同步。
+- 2026-11-29 01:28【坐实】侦察+零风险预演**全部完成**：过渡路线裁定【通】，演练全绿（解包 31603 条 0 错误 27.9s，抽出 node 实跑成功）。临时物已清理（见第六节）。
 - 三条流水线现状：
   - ① v0.4.2 认证瘦身（apk-auth-trim）——【已交付落 Download】（lead 01:13 转达）
   - ② ADB 卡 v0.4.3（apk-auth-trim 在办，写工程位代码）——进行中；本班守只读不冲突
-  - ③ 环境自举（本班 env-bootstrap-recon）——侦察+零风险预演，本台账即其产出
+  - ③ 环境自举（本班 env-bootstrap-recon）——本台账即产出，下一棒照第五节开工
 - 设计边界（用户 01:13 拍板）：
   - **APK 直取 DSH-Go rootfs asset = 本机一次性过渡路线**（仅适用已装 DSH-Go 的设备，如本机），非产品路线。
   - **产品主线 = 下载路线**：全新设备 APP 引导页「下载引擎环境」→分步下载（①proot rootfs 基础包 ②node 运行时 ③DSH 引擎 ④插件+补丁，各带百分比；v0.4 README 已画）。
   - 基础包只含**纯净 rootfs+node，不预装 @deepseek-ai/dsh**（引擎现场 npmmirror 装；官方引擎不进公开包，规避再分发许可风险）。
-  - 托管源 = gitee Release（国内快）；上传动作等用户明早点头，今晚只出打包清单+体积估算。
+  - 托管源 = gitee Release（国内快）；上传动作等用户明早点头，今晚只出打包清单+体积估算（见 2.1）。
   - 两路线复用同一套「落位+启动链」代码，仅来源不同（本机抽取 vs 下载）。
 
 ## 一、过渡路线（原 P0：APK 直取）——裁定【通，带条件】
 
-### 1.1 核心前提逐条验证（全部【坐实】，2026-11-29 01:03-01:17 实测）
+### 1.1 核心前提逐条验证（全部【坐实】，2026-11-29 01:03-01:25 实测）
 
-| # | 验证项 | 结果 | 证据（命令+输出） |
+| # | 验证项 | 结果 | 证据 |
 |---|---|---|---|
-| 1 | DSH-Go 包名 | `io.github.ccch1mneyyy.dsh_app` 已安装 | `adb shell pm list packages \| grep -i dsh`（01_pkg_probe.txt）；包名另一来源=dsh-Go 源码 rt/ 路径命名 |
-| 2 | base.apk 实路径 | `/data/app/~~ZftmpbZgkX2sP-Px9qUHtw==/io.github.ccch1mneyyy.dsh_app-MX9X6eHj2XtJKTcA2pVCaQ==/base.apk` | `adb shell pm path` 同上 |
-| 3 | 权限位可读 | `-rw-r--r-- system system 233442996`（233MB）——**other 位有 r** | `adb shell ls -l`（02_apk_read_probe.txt） |
-| 4 | shell uid 直读 | uid=2000(shell) 非 root，`head -c 8` 返回 `50 4b 03 04`（PK\x03\x04）✓ | 同上 |
-| 5 | APK 内 asset | `assets/runtime/rootfs-arm64-v8a.tar.xz` = **155,637,032B（148.5MB 压缩）**，与 manifest.rootfsBytes 一致 | Python zipfile 列表（04_apk_listing.txt） |
-| 6 | manifest | `assets/runtime/manifest.json` 19,686B：runtimeVersion=r15-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-efefa74b33c1，rootfsSha256=39c974c5…018（xz 流），tarSha256=9c3385f7…170b，uncompressedBytes=781,634,436，entries: dir 5354/file 24568/symlink 1681，**dshPatches=229 个（构建期已应用）**，launch.argv 模板+env+placeholders+tokenLine 完整自带 | manifest.json 解析（06/10 输出） |
-| 7 | proot 全套二进制 | jniLibs 自带：`lib/arm64-v8a/libproot.so`(259,832B) + `libproot-loader.so`(18,136B) + `libtalloc.so`(33,592B) + `libandroid-shmem.so`(14,432B)（另有 libtawcroot.so=117,640B） | 04_apk_listing.txt |
-| 8 | tar 条目数核对 | 实列 31,603 条 = manifest 5354+24568+1681，分毫不差 | 流式 tar 全列（05_tar_listing.txt，11.3s 跑完） |
-| 9 | /opt 树在 rootfs 内 | /opt/dsh 17,627 条；/opt/node 2,451 条；/opt/dsh-go 275 条 | 同上 |
-| 10 | **rootfs 完整性指纹** | xz 流 sha256 = `39c974c5…018` 与 manifest.rootfsSha256 **完全一致**（155,637,032B 分毫不差）→ 已安装 APK 内 asset 与官方发布物比特级一致 | 流式哈希（09_pass2_verify.txt，12s） |
-| 11 | 启动链关键文件在 rootfs 内 | usr/local/bin/dsh(FILE 393B)、opt/node/bin/node(FILE 123MB)、opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js、opt/dsh-go/boot-cache.mjs、etc/profile.d/dsh-app.sh、etc/dsh-app/{runtime.json,dsh-web.patch.yml}、root/.bashrc/.profile 全部【坐实】；bin/sh、usr/bin/python3 名下无成员=Ubuntu merged-usr（bin→usr/bin 符号链接），非缺失 | pass2b 精确核验表（09） |
-| 12 | 体积账（产品主线估算用） | 未压缩总 781,634,436B；其中 /opt/dsh 引擎=362,074,274B → **去引擎纯净基座≈419.5MB**；node=136.3MB、python=78.3MB、usr/lib=108.9MB | pass2b 前缀字节表（09） |
+| 1 | DSH-Go 包名 | `io.github.ccch1mneyyy.dsh_app` 已安装 | `adb shell pm list packages \| grep -i dsh`（证据包 01 号） |
+| 2 | base.apk 实路径 | `/data/app/~~ZftmpbZgkX2sP-Px9qUHtw==/io.github.ccch1mneyyy.dsh_app-MX9X6eHj2XtJKTcA2pVCaQ==/base.apk` | `adb shell pm path`（01 号） |
+| 3 | 权限位可读 | `-rw-r--r-- system system 233,442,996B`（233MB）——**other 位有 r** | `adb shell ls -l`（02 号） |
+| 4 | shell uid 直读 | uid=2000(shell) 非 root，`head -c 8` = `50 4b 03 04`（PK\x03\x04）✓ | 同上 |
+| 5 | rootfs asset | `assets/runtime/rootfs-arm64-v8a.tar.xz` = **155,637,032B（148.5MB 压缩）**，单层 schema 1（node+引擎都在 rootfs 内，无独立 engine asset；升级分层 upgrade.paths 仅预留） | Python zipfile 清单（04 号） |
+| 6 | manifest.json | 19,686B：runtimeVersion=r15-dsh0.2.2-rc.1-node24.22.1-ubuntu24.04.5-efefa74b33c1；rootfsSha256=39c974c5…018（xz 流）；tarSha256=9c3385f7…170b；uncompressedBytes=781,634,436；entries dir5354/file24568/symlink1681；**dshPatches 229 个（构建期已应用进 /opt/dsh，运行期零 patch）**；launch.argv 完整 proot 启动模板+env+placeholders+tokenLine(regex) | manifest 解析（06/10 号） |
+| 7 | **proot 全套自带** | jniLibs：libproot.so 259,832B + libproot-loader.so 18,136B + libtalloc.so 33,592B + libandroid-shmem.so 14,432B（+libtawcroot.so 117,640B）；五件 ELF 头全 AArch64 校验通过（proot-loader/tawcroot 为 EXEC 可执行形态，proot 本体 DYN 由 loader 引导） | 04/15 号 |
+| 8 | tar 条目数核对 | 实列 31,603 = 5354+24568+1681 分毫不差 | 流式全列（05 号，11.3s） |
+| 9 | /opt 树在 rootfs 内 | /opt/dsh 17,627 条（引擎全家桶）；/opt/node 2,451；/opt/dsh-go 275 | 同上 |
+| 10 | **rootfs 完整性指纹** | xz 流 sha256=`39c974c5…018` 与 manifest.rootfsSha256 **完全一致**（字节数也一致）→ 已安装 APK 内 asset 与官方发布物比特级一致，直取物有权威校验锚点 | 流式哈希（09 号，12s） |
+| 11 | 启动链关键件在 rootfs | usr/local/bin/dsh(FILE 393B)、opt/node/bin/node(FILE 123MB)、opt/dsh/…/@deepseek-ai/dsh/lib/bin.js、opt/dsh-go/boot-cache.mjs、etc/profile.d/dsh-app.sh、etc/dsh-app/{runtime.json,dsh-web.patch.yml}、root/.bashrc/.profile 全在。bin/sh、usr/bin/python3 名下无成员=Ubuntu merged-usr（bin→usr/bin 符号链接）非缺失；python3.12 实体在 opt/python/bin/ | pass2b 精确核验（09 号） |
+| 12 | 体积账 | 未压缩 781.6MB：/opt/dsh 引擎=362.1MB、/opt/node=136.3MB、/usr/lib=108.9MB、/opt/python=78.3MB → **去引擎纯净基座≈419.6MB** | pass2b 前缀表（09 号） |
 
-### 1.2 与既有情报的对账
+### 1.2 与既有情报对账
 
-- 前序考古「rootfs tar.xz 构建期打进 assets、首跑纯解包」——本班从已安装 APK 实体侧复证【坐实】。
-- 「proot 数据目录含 /root/.dsh 等用户数据不在 asset 里」——复证：tar 里 /root/ 仅 12 条（骨架文件，如 .bashrc/.profile），且 manifest archiveNotes 明说升级只换 App-owned 路径、用户 home 永不重建【坐实】。
-- 「APK 直取零下载零发布零泄密」——asset 本就是 DSH-Go 公开发布物的一部分，直取不新增暴露面【坐实，逻辑+实体双重】。
+- 前序考古「rootfs 构建期打进 assets、首跑纯解包」——本班从已安装 APK 实体复证【坐实】。
+- 「proot 数据目录用户数据不在 asset 里」——复证：tar 里 /root/ 仅 12 条骨架（.bashrc/.profile 等）【坐实】。
+- 首跑文档（/sdcard/1/dsh/docs/202611281650-DSH-Go首跑初始化环境逻辑.md）的启动链五步、patch 表、超时口径——本班实测与其全部对上，可直接照抄。
 
 ### 1.3 风险与条件
 
-- 【推断】我们的 APP（com.aiyayi.launcher）用 PackageManager 拿 sourceDir 读对方 base.apk：Android 11+ 需包可见性——本机实测 rootfs 直取已由 adb 通道代验（shell uid 可读），APP 侧走 `<queries>` 声明 io.github.ccch1mneyyy.dsh_app 或 QUERY_ALL_PACKAGES。**条件**：对 path 路径 hash 校验后使用（manifest 自带 rootfsSha256，直取后比对再落位，防拿到改包/旧包）。
-- 版本漂移：DSH-Go 升级后 asset 名/结构可能变——落位代码必须读对方 manifest.json 适配，不写死 rootfs-arm64-v8a.tar.xz。
-- 本路线一次性的含义：DSH-Go 卸载后此路即废，用户重装场景走产品主线下载路线。
+- 【推断】APP 侧（com.aiyayi.launcher）经 PackageManager 拿 sourceDir 读对方 base.apk：Android 11+ 需包可见性（`<queries>` 声明 io.github.ccch1mneyyy.dsh_app 或 QUERY_ALL_PACKAGES）。本机已由 adb 通道代验「非 root 可读」，APP uid 与 shell uid 同样落在 other-r 权限面内，但**最终以 APP 内实测为准**（条件①）。退路：APP 自家 ADB 卡 v0.4.3 落地后 `adb shell cp base.apk /sdcard` 再抽（shell uid 必读，本班已实证）。
+- **条件②（必做）**：直取后先对 xz 流做 sha256 对 manifest.rootfsSha256 再落位——防改包/旧包/半截文件；配套脚本已实现此校验。
+- 条件③：asset 文件名不写死——读对方 manifest.json 的 rootfs 键适配（防 DSH-Go 升级改名/分层）。
+- 本路线一次性含义：DSH-Go 卸载即废；重装/新机走产品主线。
 
-## 二、产品主线（下载路线）——今晚只出清单+估算，未动手
+## 二、产品主线（下载路线）——今晚只出清单+估算
 
-### 2.1 基础包内容建议（用户边界：纯净 rootfs+node，不含引擎）
+### 2.1 基础包打包清单与体积估算（按用户边界：纯净 rootfs+node，不含引擎）
 
-- 用 build-runtime.sh 思路重打一个「干净基座」：Ubuntu 24.04.5 rootfs + node 24.22.1 + pnpm 11.28.5 + proot 全套（自带 jniLibs 或打进包），**去掉 /opt/dsh（引擎）**。
-- 体积估算【推断，待细算】：rootfs 全量解压 781,634,436B，其中 /opt/dsh（引擎 node_modules）占大头——见 1.1#8 的前缀统计；纯净基座预期 ≈ 全量 − /opt/dsh。压缩后估 60-90MB 级（xz）。
-- 引擎现场装：`npm i @deepseek-ai/dsh`（npmmirror registry），README「引擎获取三级探测」第 2/3 级已有同款设计，产品主线落在第 3 级。
+| 包 | 内容 | 依据 | 估算 |
+|---|---|---|---|
+| ①基础 rootfs 包 | Ubuntu 24.04.5 rootfs − /opt/dsh（引擎）− /opt/dsh-go（bridge 可留可去，产品线自有壳不需要 dsh-go-bridge）+ node/pnpm 符号链接与 profile.d/npmrc 模板 | 1.1#12 前缀账 | 未压 419.6MB；xz 后估 60-90MB（对比：全量 781.6MB→148.5MB 压缩比 5.3:1，基座去掉的是高冗余 node_modules，压缩比会低一些）【推断】 |
+| ②node 运行时 | 已含在①内（/opt/node 136.3MB 未压）——是否拆独立包由百分比进度 UX 决定 | manifest 结构 | 拆出≈25-30MB xz |
+| ③DSH 引擎 | 不打进包；APP 现场执行 `npm i --registry=https://registry.npmmirror.com/ @deepseek-ai/dsh@<pinned>`（lockfile 锁版本防漂移） | 用户边界+README 三级探测第 3 级 | 下载≈引擎 tarball 体积（0.2.2-rc.1 全家桶解压 362MB，npm 包本体估 40-80MB）【推断】 |
+| ④插件+补丁 | dsh-aiyayi（自有仓）等 profile 级插件，新 DSH_HOME 下 pnpm 装 | 见 3.2#8 | 自有插件极小 |
 
-### 2.2 proot 二进制来源（第 4 项侦察）
+- 许可：proot=GPL、talloc=LGPL3、android-shmem=BSD——自用不改无新增分发义务；**官方引擎不打公开包**规避再分发问题（asset 内 licenses/ 三份全文俱在可随包带）【坐实】。
+- proot 二进制来源：产品线两条路——a) 从官方 DSH-Go base.apk lib/ 抽（公开物，仅限装了 DSH-Go 的设备，同过渡路线）；b) Termux proot 包（清华镜像 HEAD 200 可达，2026-11-29 01:17 实测；版本 proot 5.1.107.102+talloc+android-shmem 与 manifest 口径一致）。默认 b（不依赖 DSH-Go 存在）。
+- gitee Release 上传：**未执行**，等用户明早点头；届时只传①（+可选②）。
 
-- 【坐实】Termux 清华镜像可达：`mirrors.tuna.tsinghua.edu.cn/termux/...` HEAD 200（2026-11-29 01:17 实测）。
-- 【坐实】DSH-Go APK 自带全套 proot so（1.1#7）——过渡路线直接抽；产品主线可同法（从官方 DSH-Go base.apk 抽=公开包内公开物）或打 Termux proot 包（proot 5.1.107.102 + talloc + android-shmem）。
-- 许可：proot=GPL，talloc=LGPL3，android-shmem=BSD——自用不改分发义务不变；纯自用 APP 无碍【坐实，asset 内 licenses/ 目录三份全文俱在：proot-COPYING.txt 19,106B 等】。
+### 2.2 过渡路线抽包步骤（本机一次性，已验通）
 
-### 2.3 待用户明早点头后才做的事
-
-- gitee Release 传基础包（上传动作未执行，本班红线）。
-- 打包脚本编写（build.sh 加 runtime 步骤——现 build.sh 无任何 runtime 行【坐实】）。
+1. APP `<queries>` 声明 → PackageManager.getApplicationInfo("io.github.ccch1mneyyy.dsh_app").sourceDir
+2. ZipFile(sourceDir).open("assets/runtime/"+manifest.rootfs) → sha256 校验 → 流式解包到 filesDir/runtime/rootfs（27.9s/831MB 实测性能）
+3. 同 ZipFile 抽 lib/arm64-v8a/{libproot,libproot-loader,libtalloc,libandroid-shmem}.so → app nativeLibraryDir 或自管可执行目录
+4. 写 rootfs.version 标记（照抄 RuntimeInstaller 判定）
+5. 走 3.2 启动链
 
 ## 三、启动链与缺口清单（第 5 项侦察）
 
-### 3.1 已有可直接复用的（rootfs 内自带，抽包即得）
+### 3.1 抽包即得 vs 必须另行解决（演练 hash 对账+模板清点结论）
 
-| 件 | rootfs 内路径 | 状态 |
-|---|---|---|
-| dsh 启动 shim | /usr/local/bin/dsh（393B shell shim→exec node --import boot-cache bin.js） | 在（待演练核验） |
-| boot-cache | /opt/dsh-go/boot-cache.mjs + direct/ + preload 等 275 条 | 在 |
-| profile.d | /etc/profile.d/dsh-app.sh（1,070B，本机现役版 11-28 09:03 刚改过） | 在（现役版含 wechatwork PATH 增补） |
-| engine patch 层 | /etc/dsh-app/dsh-web.patch.yml（11,287B）+ runtime.json（11,349B） | 在 |
-| overlay 组 | /opt/dsh-app/{search,auth,speech}.patch.yml + phone/ 全套 | 在（asset 抽出的是构建期模板，运行期由宿主每次 start 重写） |
+- **抽包即得**：dsh shim（exec node --import boot-cache bin.js）、boot-cache、/etc/dsh-app/{runtime.json,dsh-web.patch.yml}（live==模板 hash 一致=App-owned 每次启动重写，抽到即可用）、node 全家、npmrc/pnpm 符号链接。
+- **rootfs 模板里没有、必须另行解决**：
+  - `/opt/dsh-app/`（overlay 四件套 phone/search/auth/speech）——**模板内为空（count=0）**，全部由宿主 App 每次 start 现写（与文档一致）。新实例要么从现役 proot 抄 live 文件，要么 APP 照 PhoneGuest.PATCH_YAML 格式现写【坐实】。
+  - `/var/lib/dsh-app/phone/bridge.json`——运行期生成（模板只有 empty/shm）。
+  - `/etc/profile.d/dsh-app.sh` 手工增补段——live(1002B) ≠ 模板(497B)，增补 505B=launcher.py+TTS 桥自启钩子（2026-11-28 李浩授权追加，幂等判活式）；.bak(497B)==模板反向印证。**迁移必须保增补**【坐实】。
+- **活案例背书**：现役 proot 内两引擎并存实拍（ps）——pid 10744 标准链（/opt/dsh+boot-cache）与 pid 9754 我们 checkout（/opt/dsh2-engine 直跑 bin.js，`--patch /etc/d…` 同款 overlay）→「第二实例不必拘泥 /opt/dsh 布局」已被生产验证【坐实】。
 
-### 3.2 缺口清单（抽包后还需做的，按启动顺序）
+### 3.2 缺口清单（按实施顺序，给下一棒）
 
-| # | 缺口 | 来源 | 估量 | 风险/备注 |
+| # | 缺口 | 来源/做法 | 估量 | 风险/备注 |
 |---|---|---|---|---|
-| 1 | rootfs 落位 + rootfs.version 标记 | 过渡=抽 DSH-Go asset；产品=下载包 | 首次 ~800MB 解压 1-3 分钟 | 空间检查+原子换入照抄 DshProcess/RuntimeInstaller 逻辑 |
-| 2 | proot 全套 so 落位 | 过渡=抽 DSH-Go base.apk lib/arm64-v8a 四件套；产品=同法或 Termux | ~326KB×4 | 需 applicationInfo.nativeLibraryDir（useLegacyPackaging）或自管可执行目录 |
-| 3 | proot 启动命令 | manifest.launch.argv 模板照抄（binds/env -i/占位符全齐） | ~1 天 | {GUEST_ENV} 处换我们自己的 KEY=VALUE（独立 DSH_HOME） |
-| 4 | DSH_HOME 独立化 | 设 DSH_HOME=/root/.dsh2 之类第二实例目录 | 小 | 现役面板/引擎已是 /root/.dsh2 案例可抄 |
-| 5 | /etc/profile.d/dsh-app.sh 增补 | 抽包后追加（PATH 增补/credentials 等） | 小 | 现役版有手工增补段（01:02 dsh-app.sh.bak 备份存在）——迁移时保留增补内容 |
-| 6 | bridge.json 注入 | launcher.py 现有 PhoneBridge 逻辑改写到新 proot 路径 | 中 | relay.cjs 等 PhoneGuest 文件在 rootfs /opt/dsh-app/phone/ 自带 |
-| 7 | launcher.py 自启 | /etc/profile.d 或 systemd——**无 systemd，走 profile.d**（现机制） | 小 | launcher.py 1850 行现成，只需挪进新 proot 可见路径 |
-| 8 | 引擎五 patch / 插件 pnpm 装 | **不需要现场装**——229 个 dshPatches 构建期已打进 /opt/dsh；插件 node_modules 也在 /opt/dsh 里 | 0（过渡路线） | 过渡路线全免；产品路线才需要现场 npm i（插件装法现状见 launcher 相关档案） |
-| 9 | 配置迁移（方案B口径） | 现役 proot 侧把 config/credentials/patch 打包导出到 /sdcard 一次性搬运 | 小 | 会话历史不搬、飞书/微信 token 不搬（用户既定） |
-| 10 | token URL 捕获 | manifest.tokenLine 自带 regex | 小 | 180s 预算+90s 端口探测（DshProcess 口径） |
+| 1 | rootfs 落位+rootfs.version | 2.2 步骤（过渡）/下载包（产品） | 已验 27.9s/831MB | 空间检查（≥1.2G 余量）+staging 原子 rename 照抄 RuntimeInstaller |
+| 2 | proot 四件套落位 | 2.2 步骤 3 | ~326KB | useLegacyPackaging=true 保 so 可执行；PROOT_LOADER/PROOT_TMP_DIR/L2S_DIR/LD_LIBRARY_PATH 按 manifest.launch.env |
+| 3 | proot 拉起命令 | manifest.launch.argv 模板逐项照抄（binds/env -i/占位符全齐，含 /system /apex bind——AA 在现役 rootfs 侧也验证过 /system 可见） | 0.5-1 天 Kotlin | {GUEST_ENV} 换独立 DSH_HOME；{PORT} 选 3090 系避四服务 |
+| 4 | DSH_HOME 独立化 | 设 DSH_HOME=/root/.dsh-launch 之类（现役 /root/.dsh2 双实例先例） | 小 | 首启自动建 profile/ 等结构 |
+| 5 | profile.d 增补段迁移 | 从现役 live diff 出的 505B 钩子段追加到新 rootfs（或 APP 每次启动重写） | 小 | 方案 B 打包导出时把整份 live dsh-app.sh 带走 |
+| 6 | overlay 四件套+bridge.json | 抄现役 live /opt/dsh-app/ 文件；或 APP 照 PATCH_YAML 自写（长期正解，格式已在文档 2.5 表） | 中 | 不挡启动的降级路径照抄（缺文件跳过该 --patch） |
+| 7 | launcher.py + TTS 桥进新环境 | 源码仓 apps/launcher/pwa/launcher.py（1850 行）重新落位；edge_tts_server_stream.py 同理；自启钩子（#5）拉起 | 小-中 | 端口 3091/3092；launcher 现有动态端口机制可复用 |
+| 8 | **插件安装（纠正旧认知）** | 插件住 `$DSH_HOME/profiles/web/node_modules/`（dsh-aiyayi/dsh-free-model/dsh-plugin-toggle 等，【坐实】find 实据），**不在 /opt/dsh**——新 DSH_HOME 下 `pnpm add` 重装（dsh-aiyayi 来自自有仓）或方案 B 打包带走该目录 | 中 | 旧结论「插件 node_modules 在 /opt/dsh 里」**作废**（2026-11-29 01:24 实测纠正） |
+| 9 | 配置迁移（方案 B） | 现役 proot 导出 config/credentials/patch 到 /sdcard 一次性搬运；会话历史不搬、飞书/微信 token 不搬（用户既定） | 小 | 导出清单建议：$DSH_HOME/{credentials,profiles 配置段,settings} + live dsh-app.sh + /opt/dsh-app/ overlays；credentials 值不进任何报告 |
+| 10 | token URL 捕获+健康判定 | manifest.tokenLine.regex 现成；180s token 预算+90s 端口探测+strikes/安全模式照抄 SafeMode | 小 | 36s/60s 是桌面壳数字，别抄 |
 
-### 3.3 四服务共存与端口
+### 3.3 端口与共存
 
-- 过渡演练期间 3080/3081/3082/52123 零接触【红线已守】。新实例应选新端口（如 3090 系），launcher.py 有动态端口机制。
+- 新实例建议：引擎 3090 / 面板 3091 / TTS 桥 3092；四服务 3080/3081/3082/52123 零接触【本班红线已守】。
+- adb 探测本班全只读（pm path/pm list/ls/head/cp 到自有 tmp），未 install/uninstall/force-stop 任何东西。
 
-## 四、演练记录（零风险预演）
+## 四、演练记录（零风险预演，全部完成）
 
-- 2026-11-29 01:12 复制 base.apk → /sdcard/1/dsh/tmp/dshgo_base_copy.apk（233,442,996B，sha256=6186f2f9…209，DSH-Go 数据目录零接触，仅读）。
-- 流式抽取演练（不解包全量）：xz 流 sha256 对 manifest 比对 + 精确文件名核验 → 见 09_pass2_verify.txt（进行中/已完）。
-- 完整解包演练 → /var/tmp/dshgo-recon-20261128/rootfs-drill/（19G 空间检查通过后做；结果回填这里）。
-- 演练物清理 → 见第六节清单。
+1. 01:12 复制 base.apk → /sdcard/1/dsh/tmp/dshgo_base_copy.apk（233,442,996B，sha256=6186f2f9…209；DSH-Go 私有数据目录零接触，仅读 APK 本体）。
+2. 01:15 流式全列 31,603 条（11.3s，不落盘）。
+3. 01:20 流式 sha256 校验 MATCH + 关键件核验（12s）。
+4. 01:23 **完整解包演练** → /var/tmp/dshgo-recon-20261128/rootfs-drill：31,603 条全落地、0 错误、27.9s、du=831MB。
+5. 01:24 解包物验证：抽出 node 实跑 `--version` → **v24.22.1 成功**；usr/local/bin/dsh(393B EXEC) 在位；os-release=Ubuntu 24.04.5 LTS；live vs 模板 hash 对账（→3.1 结论）。
+6. 01:26 jniLibs 五 so ELF 头校验全过（15 号）。
+7. 01:27 overlay 模板空置确认 + profile.d 增补段 diff（敏感模式扫描后输出，值未进上下文）。
 
-## 五、遗留与建议下一棒
+## 五、给下一棒的开工单（建议批次）
 
-1. 演练若全绿 → 下一棒直接进实现批次：APK 内 ZipFile 抽 asset + manifest 适配 + proot 拉起（3.2 #1-#5 为第一批）。
-2. 现役 proot 的 /etc/profile.d/dsh-app.sh 11-28 09:03 有手工增补——方案 B 迁移时**先 diff 备份**再搬（增补段易丢）。
-3. 引擎版本锁：rootfs 内 dsh=0.2.2-rc.1【坐实】；产品主线现场 npm i 需 pinned 版本+lock，防漂移。
-4. 19:47 教训重申：credentials/token 值不进台账/报告。
+- **批次 A（过渡路线 MVP，估 2-3 天）**：3.2 #1→#2→#3→#4→#10 + overlay 抄 live 现役文件（#6 简化版）+ #5 增补段。验收=新端口起引擎出 token URL、面板可开、四服务无扰。——**【2026-11-29 03:0x 完成】**见第七节；真机验收待装机。
+- **批次 B（方案 B 迁移）**：#7 launcher/TTS 进新环境 + #9 配置迁移 + #8 插件重装。验收=飞书桥外全部日常能力回归（token 不搬，按既定口径）。——launcher.py/TTS 部署已随 A 批提前落地（assets 自带）；剩余=credentials/API key 值迁移 + 插件 pnpm 重装 + aiyayi-bridge 挂载（import map 槽位待决策）。
+- **批次 C（产品主线）**：基础包打包脚本（build.sh 加 runtime 步骤，现 build.sh 无任何 runtime 行【坐实】）+ gitee Release 上传（等用户点头）+ 引导页分步下载 UI。
+- 工具：docs/夜班附件-流式抽取校验脚本.py 直接可跑（校验/解包两用）。
+- 引擎版本锁：rootfs 内 dsh=0.2.2-rc.1【坐实】；产品线 npm i 必须 pinned+lock。
 
 ## 六、临时物清单与清理状态
 
 | 物 | 路径 | 状态 |
 |---|---|---|
-| base.apk 副本 | /sdcard/1/dsh/tmp/dshgo_base_copy.apk | 待删（演练全部结束后删） |
-| 演练目录 | /var/tmp/dshgo-recon-20261128/ | 待删（含 rootfs-drill/） |
-| adb 探测日志 | 同上 01-10 号 txt/py | 同上 |
-- [2026-11-29 01:27] apk-auth-trim（夜班第二批）：v0.4.2 已交付（删邮箱密码登录/认证只留知乎 OAuth 扫码+绑定状态行+悬浮朗读按钮，versionCode 11，三绿，产物 Download/DSH-Go/娅伊面板-v0.4.2.apk，commit 2951928 双端已推）。本批 v0.4.3 计划=ADB 配置卡落地（配对/连接/自动重连/状态行）+tcpip 5555 保活分支+status.json 未配对常写修复，versionCode 12；结果=三绿+dex ALL-GREEN，产物 娅伊面板-v0.4.3.apk（d4abb245…），真机 5555 端点活性经 mc_adb 坐实，APP 内运行时验证等装机。
+| base.apk 副本（233MB） | /sdcard/1/dsh/tmp/dshgo_base_copy.apk | ✅ 已删（01:30，仅删此文件，tmp 其余未动） |
+| 演练目录（831MB+证据包） | /var/tmp/dshgo-recon-20261128/（含 rootfs-drill/） | ✅ 已删（01:30，df 复核空间回收） |
+| 永久产物 | 本台账 + 夜班附件-流式抽取校验脚本.py（均在工程位 docs/） | 保留（唯一写入点，未碰任何代码） |
+| 实施班参考副本 | /sdcard/1/dsh/tmp/dshgo-ref.apk（sha256=6186f2f9…209，与侦察副本同源同值） | ⏳ 待删（manifest.launch 解析用毕，装机验证后清） |
+
+## 七、批次 A 实施记录（2026-11-29 02:1x-03:0x，bootstrap-impl 班）
+
+### 7.1 交付物
+
+| 物 | 位置 |
+|---|---|
+| APK | 工程位 build/0.5.0-alpha.apk → `/sdcard/Download/DSH-Go/娅伊面板-v0.5.0-alpha.apk`（4,474,476B，sha256 前 16 位 `3b451c143104a3b0`） |
+| 代码 | 工程位 src/ 六个新类：DshGoLocator / RuntimeExtractor / GuestSetup / EngineManager / EngineLog / AppCtx；MainActivity 接自举引导页；Manifest versionCode 13 / v0.5.0-alpha / **targetSdk 28（33→28 降，W^X exec 前提，DSH-Go 同款先例 dumpsys 实测）** / `<queries>` 声明 DSH-Go / legacy 存储权限 |
+| assets | rootfs/launcher.py（源码仓 pwa 同源+共享端口文件跳过开关）、rootfs/launcher-patch.py（stop 白名单放宽）、rootfs/edge_tts_server_stream.py；lib/ 新增 xz-1.9 + commons-compress-1.25.0（均剥 META-INF/versions 层防 dx 噎死）；jniLibs/ 新增 proot 四件套（自家 APK 主源，sha256 对 manifest.jniLibs 锚点） |
+| build.sh | `-A assets` 打包 + pipefail 防吞错 + 版本名自动取 manifest |
+| 仓库同步 | dsh-aiyayi/apps/launcher/pwa/launcher.py 加两处开关（`AY_SKIP_SHARED_PORT_FILE` 共享端口文件跳过；尾部 launcher-patch 钩子 exec(globals())） |
+
+### 7.2 逐项对照开工单
+
+| 开工单项 | 状态 | 落法 |
+|---|---|---|
+| #1 rootfs 落位+version | ✅ 静态完成 | 先整流 sha256 校验过→再流式解包 staging→rename 原子换入→rootfs.version（runtimeVersion）写入；越界 tar 条目拒绝；空间预检 ≥1.2GB |
+| #2 proot 四件套 | ✅ 静态完成 | 自家 jniLibs 主源（打进 APK）+ DSH-Go nativeLibraryDir 兜底，双源都过 sha256 |
+| #3 proot 拉起命令 | ✅ 静态完成 | manifest.launch.argv 52 项逐项照抄；改动四处：DSH_HOME=/root/.dsh-launch、--port 3090、--patch ai.patch.yml、尾加标记串 |
+| #4 DSH_HOME 独立化 | ✅ 静态完成 | /root/.dsh-launch；env -i 注入 + engine_cmd 内联 export 双保险 |
+| #5 profile.d 增补段 | ✅ 静态完成 | 模板段照抄 + aiyayi 钩子两行幂等判活（+2 分钟节流防 env -i 风暴；launcher/TTS 各自独立判活） |
+| #6 overlay 四件套+bridge | ✅ 简化版（A 批裁剪） | ai.patch.yml=纯 registry 兜底（**不挂 aiyayi-bridge**：依赖 import map 槽位，挂了必炸启动，B 批决策）；bridge.json 转写 relay.cjs 认的形状（abstract 键，读 live relay.cjs 坐实） |
+| #10 token 捕获+健康判定 | ✅ 静态完成 | tokenLine 正则原文 + 180s token 预算 + 90s 端口探测（250ms 轮询）+ 3091 面板 2s 探测 → 加载决策 |
+
+### 7.3 静态三绿（全部 PASS）
+
+1. 编译+签名：javac/dx/aapt/apksigner 全绿，同 keystore（tools/aiyayi-debug.keystore）覆盖兼容；apksigner verify 过。
+2. badging：versionCode 13 / versionName 0.5.0-alpha / targetSdk 28 / queries 节在 / 权限清单对。
+3. dex 核对：六个新类全在 + xz/commons-compress 依赖打进 + 无 bak 残留。
+
+### 7.4 proot 侧单元演练（全过）
+
+- 台账附件脚本对参考副本：sha256 MATCH（39c974c5…018）、31603 条、9/9 关键件。
+- launcher.py 闸门三连：正式 engine_cmd 过闸 ✓；补丁后 stop 判定 shim 形态（含 boot-cache）放行 ✓；官方 3080 形态被端口判据拒绝 ✓；launcher-patch exec(globals()) 加载 ✓。
+- 打过补丁的面板临时起服（/tmp 演练目录）：3091 绑定 + /api/status 200 + 补丁输出 ✓（演练面板已清，共享 panel-port.json 污染已复原 3081）。
+
+### 7.5 遗留与判死
+
+- 【遗留→装机】运行时全链（PackageManager 可见性/流式解包真机速度/token 捕获/面板加载）待李浩装机验证；失败看 Download/DSH-Go/engine-boot.log。
+- 【遗留→B 批】credentials 值迁移、插件 pnpm 重装、aiyayi-bridge 挂载（import map 槽位）、auth overlay 决策。
+- 【判死】「APK 保持 targetSdk 33 同时 proot 拉起」——W^X 前提下不成立，已降 28（DSH-Go 同款）。
+- 【判死】「A 批挂 aiyayi-bridge」——auth/bridge 源不在 launcher 仓（在 DSH-Go 侧），import map 槽位未供给，挂载必炸启动；ai.patch.yml 降为纯 registry 兜底。
+- 【环境纪要】实施班演练曾把共享 panel-port.json 写成 3091（旧 stage 的 launcher.py 无跳过开关）+ 演练面板杀残留——已全部清理复原，3081 现役面板全程无扰。

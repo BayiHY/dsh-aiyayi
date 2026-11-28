@@ -1,0 +1,289 @@
+package com.aiyayi.launcher;
+
+import org.tukaani.xz.XZInputStream;
+
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+/**
+ * 运行时抽取器（v0.5.0 A 批）：从 DSH-Go base.apk 流式抽取 rootfs tar.xz 与 proot 四件套。
+ *
+ * 数据流（台账「过渡路线」定版，逻辑对齐 docs/夜班附件-流式抽取校验脚本.py）：
+ *   ZipFile.open(rootfs asset) → XZInputStream（边解压边流） → sha256 逐块核对 manifest.rootfsSha256
+ *   → 先整流校验通过 → 再 TarInputStream 落位（staging，最后 rename 原子换入）。
+ *   ★先校验后落位：sha 不匹配即停即报，绝不把未验证的半截数据写进目标目录。
+ *   流量=0（本机读 APK）、条目数≈31603、未压 781.6MB（侦察实测 27.9s 量级，Java 侧略慢属正常）。
+ *
+ * proot 四件套来自对方 nativeLibraryDir（Android 装包时已把 jniLibs 解到该目录），
+ * 校验 manifest.jniLibs 的 sha256 后拷进自家私有目录（可执行位 0755）。
+ */
+public final class RuntimeExtractor {
+
+    public static final String RUNTIME_DIR = "runtime";        // filesDir/runtime
+    public static final String ROOTFS_DIR = "rootfs";          // filesDir/runtime/rootfs
+    public static final String VERSION_FILE = "rootfs.version"; // filesDir/runtime/rootfs.version
+    public static final String BIN_DIR = "proot-bin";          // filesDir/proot-bin
+
+    /** 进度回调：全部在worker线程调，UI 侧自行 post。 */
+    public interface Progress {
+        /** phase: verify | extract | proot | done；donePct 0-100；bytes 为已完成字节/条目。 */
+        void on(String phase, String detail, long done, long total, int donePct);
+    }
+
+    /** 抽取结果。 */
+    public static final class Result {
+        public boolean ok;
+        public String error = "";
+        public long entries;       // 落位条目数
+        public long bytes;         // 解压后总字节
+        public String version;     // 写入 rootfs.version 的内容（runtimeVersion）
+    }
+
+    private RuntimeExtractor() {}
+
+    /** 首跑判定（对齐 DSH-Go RuntimeInstaller 三要素：目录+version 文件）。 */
+    public static boolean isInstalled(File filesDir) {
+        return new File(filesDir, RUNTIME_DIR + "/" + VERSION_FILE).isFile()
+                && new File(filesDir, RUNTIME_DIR + "/" + ROOTFS_DIR).isDirectory();
+    }
+
+    public static String installedVersion(File filesDir) {
+        try {
+            return new String(java.nio.file.Files.readAllBytes(
+                    new File(filesDir, RUNTIME_DIR + "/" + VERSION_FILE).toPath()), "UTF-8").trim();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 全量流程：sha256 流式校验 → tar 流式落位（staging→rename）→ proot 四件套落位。
+     * 进度：verify 阶段 done=压缩流字节（total=manifest.rootfsBytes），
+     *       extract 阶段 done=已落位条目数（total=manifest.entries 总数，若可得）。
+     */
+    public static Result bootstrap(File filesDir, DshGoLocator.Info dsh, Progress cb) {
+        Result r = new Result();
+        if (dsh == null || !dsh.installed || dsh.sourceDir == null) {
+            r.error = "DSH-Go 未就绪（先探测）";
+            return r;
+        }
+        if (dsh.rootfsAssetName == null || dsh.rootfsSha256 == null) {
+            r.error = "对方 manifest 不可用：" + (dsh.error == null ? "未知" : dsh.error);
+            return r;
+        }
+        // 空间预检（红线：≥1.2G 余量才开跑，防解包半途撑爆）
+        File files = filesDir;
+        long usable = files.getUsableSpace();
+        if (usable < 1_200_000_000L) {
+            r.error = "存储余量不足 1.2GB（当前 " + (usable >> 20) + "MB），拒绝开跑";
+            return r;
+        }
+        try {
+            // ---- 阶段①：流式 sha256 校验（边解压边算，零中间落盘）----
+            lastCbEntries = 0; // 进度节流计数器归零（重试场景从 0 重走）
+            long t0 = System.currentTimeMillis();
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            ZipFile zip = new ZipFile(dsh.sourceDir);
+            ZipEntry asset = zip.getEntry("assets/runtime/" + dsh.rootfsAssetName);
+            if (asset == null) { zip.close(); r.error = "对方 APK 内无 assets/runtime/" + dsh.rootfsAssetName; return r; }
+            InputStream raw = zip.getInputStream(asset);
+            // dictSize=8MiB（构建期 XZ_PRESET=6，build-runtime.sh L59 注释明写为 xz-java 手机端设计），
+            // 默认构造自动适配该字典，无需显式内存参数。
+            XZInputStream xz = new XZInputStream(raw);
+            byte[] buf = new byte[1 << 20];
+            long plain = 0;
+            int n;
+            while ((n = xz.read(buf)) > 0) {
+                sha.update(buf, 0, n);
+                plain += n;
+            }
+            xz.close();
+            raw.close();
+            String got = hex(sha.digest());
+            if (!got.equalsIgnoreCase(dsh.rootfsSha256)) {
+                zip.close();
+                r.error = "rootfs sha256 不匹配：expect=" + dsh.rootfsSha256.substring(0, 12)
+                        + "… got=" + got.substring(0, 12) + "…（对方包与官方发布物不一致，停）";
+                return r;
+            }
+            if (cb != null) cb.on("verify", "sha256 一致", plain, plain, 100);
+            zip.close();
+
+            // ---- 阶段②：整包解包（校验已过，直接流式解压落位）----
+            // staging 目录先写满，成功后 rootfs.old 删→rename 原子换入（对齐 RuntimeInstaller）
+            File base = new File(files, RUNTIME_DIR);
+            File staging = new File(base, "rootfs.staging");
+            File target = new File(base, ROOTFS_DIR);
+            File oldDir = new File(base, "rootfs.old");
+            rmrf(staging);
+            rmrf(oldDir);
+            staging.mkdirs();
+            zip = new ZipFile(dsh.sourceDir);
+            asset = zip.getEntry("assets/runtime/" + dsh.rootfsAssetName);
+            raw = zip.getInputStream(asset);
+            xz = new XZInputStream(raw);
+            org.apache.commons.compress.archivers.tar.TarArchiveInputStream tar =
+                    new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(
+                            new BufferedInputStream(xz, 1 << 20));
+            long entries = 0;
+            org.apache.commons.compress.archivers.tar.TarArchiveEntry te;
+            while ((te = tar.getNextTarEntry()) != null) {
+                File out = new File(staging, te.getName());
+                String canon = staging.getCanonicalPath() + File.separator;
+                if (!out.getCanonicalPath().startsWith(canon)) {
+                    throw new SecurityException("tar 条目越界：" + te.getName());
+                }
+                if (te.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                File parent = out.getParentFile();
+                if (parent != null) parent.mkdirs();
+                if (te.isSymbolicLink()) {
+                    try {
+                        java.nio.file.Files.createSymbolicLink(out.toPath(),
+                                java.nio.file.Paths.get(te.getLinkName()));
+                    } catch (java.nio.file.FileAlreadyExistsException ignore) {
+                        // 已存在（重复条目）：按 DSH-Go TarExtractor 口径跳过
+                    }
+                    entries++;
+                } else {
+                    OutputStream o = new FileOutputStream(out);
+                    long left = te.getSize();
+                    while (left > 0) {
+                        int chunk = (int) Math.min(buf.length, left);
+                        int rd = tar.read(buf, 0, chunk);
+                        if (rd < 0) break;
+                        o.write(buf, 0, rd);
+                        left -= rd;
+                    }
+                    o.close();
+                    entries++;
+                }
+                int mode = te.getMode() & 0777;
+                if (mode != 0) try { out.setExecutable((mode & 0111) != 0, false); } catch (Exception ignore) {}
+                entriesProcessed(entries, cb, te.getName());
+            }
+            tar.close();
+            xz.close();
+            raw.close();
+            zip.close();
+            if (target.exists()) {
+                // 旧 rootfs 保留为 rootfs.old（home.carry 语义：下次成功启动后由用户清理）
+                if (oldDir.exists()) rmrf(oldDir);
+                target.renameTo(oldDir);
+            }
+            if (!staging.renameTo(target)) {
+                throw new Exception("staging rename 失败：" + staging + " -> " + target);
+            }
+            String version = dsh.runtimeVersion == null ? "unknown" : dsh.runtimeVersion;
+            java.io.PrintStream vf = new java.io.PrintStream(new FileOutputStream(new File(base, VERSION_FILE)));
+            vf.print(version);
+            vf.close();
+
+            // ---- 阶段③：proot 四件套（自家 jniLibs 为主源——v0.5.0 起四件套打进自家 APK，
+            //      装包时解出到 nativeLibraryDir；DSH-Go nativeLibraryDir 兜底。全过 sha256 校验，
+            //      期望值=DSH-Go manifest.jniLibs 权威口径，缺它时用内置锚点）----
+            if (cb != null) cb.on("proot", "落位四件套", 0, 4, 0);
+            File bin = new File(files, BIN_DIR);
+            bin.mkdirs();
+            String[] sos = {"libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"};
+            String[] anchored = {
+                    "aad737c5b546ee7471f133be90ef20f765aa98a303522557ceed3dff76605085",
+                    "1da54355333cca3fb6ee10e3b82a24df24fb230c99241ce83809bf9e240609b5",
+                    "160d39bc0d7ed946f22310d1d6f20addda21b02b0972dffe929fe49951543941",
+                    "84475798e07c8174dbbfaec70a827fdb02f19ffa69a589380c13e7507fd0e731"};
+            org.json.JSONObject jni = dsh.manifestJson == null ? null
+                    : new org.json.JSONObject(dsh.manifestJson).optJSONObject("jniLibs");
+            String ownLib = null;
+            try { ownLib = AppCtx.get().getApplicationInfo().nativeLibraryDir; } catch (Exception ignore) {}
+            for (int i = 0; i < sos.length; i++) {
+                String so = sos[i];
+                String want = (jni != null && jni.optJSONObject(so) != null)
+                        ? jni.optJSONObject(so).optString("sha256", null) : anchored[i];
+                File dst = new File(bin, so);
+                boolean done = false;
+                Exception lastE = null;
+                for (String srcDir : new String[]{ownLib, dsh.nativeLibDir}) {
+                    if (srcDir == null) continue;
+                    File src = new File(srcDir, so);
+                    if (!src.isFile()) continue;
+                    try {
+                        String have = sha256File(src);
+                        if (!want.equalsIgnoreCase(have)) {
+                            throw new Exception(so + " sha256 不匹配（" + srcDir + "）");
+                        }
+                        copyFile(src, dst);
+                        done = true;
+                        break;
+                    } catch (Exception e) { lastE = e; }
+                }
+                if (!done) {
+                    throw new Exception("proot 四件套取不到/校验不过：" + so
+                            + (lastE == null ? "" : " · " + lastE.getMessage()));
+                }
+                dst.setExecutable(true, false);
+                dst.setReadable(true, false);
+                if (cb != null) cb.on("proot", so, i + 1, 4, (i + 1) * 100 / 4);
+            }
+            if (cb != null) cb.on("done", "四件套就位", 4, 4, 100);
+            r.ok = true;
+            r.entries = entries;
+            r.bytes = plain;
+            r.version = version;
+            return r;
+        } catch (Exception e) {
+            r.error = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            return r;
+        }
+    }
+
+    private static long lastCbEntries = 0;
+    private static void entriesProcessed(long entries, Progress cb, String name) {
+        if (cb == null) return;
+        if (entries - lastCbEntries < 100 && entries != 1) return; // 节流：每百条回调一次
+        lastCbEntries = entries;
+        cb.on("extract", name, entries, 31603, (int) Math.min(99, entries * 100 / 31603));
+    }
+
+    public static String sha256File(File f) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        InputStream in = new FileInputStream(f);
+        byte[] b = new byte[1 << 16];
+        int n;
+        while ((n = in.read(b)) > 0) sha.update(b, 0, n);
+        in.close();
+        return hex(sha.digest());
+    }
+
+    private static void copyFile(File src, File dst) throws Exception {
+        InputStream in = new FileInputStream(src);
+        OutputStream o = new FileOutputStream(dst);
+        byte[] b = new byte[1 << 16];
+        int n;
+        while ((n = in.read(b)) > 0) o.write(b, 0, n);
+        o.close();
+        in.close();
+    }
+
+    /** 深删（限自家 filesDir 内使用）。 */
+    public static void rmrf(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) rmrf(k);
+        f.delete();
+    }
+
+    private static String hex(byte[] d) {
+        StringBuilder s = new StringBuilder(d.length * 2);
+        for (byte b : d) s.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+        return s.toString();
+    }
+}

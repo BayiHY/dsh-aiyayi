@@ -22,6 +22,21 @@ public final class BridgeConfig {
         return d;
     }
 
+    /** v0.5.0：与 writeAll 相同落点的只读候选清单（GuestSetup 转写 bridge.json 用）。 */
+    public static java.util.List<String> locations(Context ctx, String name) {
+        java.util.List<String> l = new java.util.ArrayList<>();
+        l.add(new File(primaryDir(ctx), name).getAbsolutePath());
+        try {
+            l.add(new File(new File(Environment.getExternalStorageDirectory(), "aiyayi-bridge"), name)
+                    .getAbsolutePath());
+        } catch (Exception ignore) {}
+        try {
+            l.add(new File(new File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS), "DSH-Go"), name).getAbsolutePath());
+        } catch (Exception ignore) {}
+        return l;
+    }
+
     /** Writes data to every location that accepts it; returns the list of paths written. */
     public static java.util.List<String> writeAll(Context ctx, String name, String content) {
         java.util.List<String> written = new java.util.ArrayList<>();

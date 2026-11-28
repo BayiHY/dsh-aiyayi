@@ -1,0 +1,275 @@
+package com.aiyayi.launcher;
+
+import android.content.Context;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 引擎拉起器（v0.5.0 A 批）：proot 五件套组 argv，把自家第二实例（3090）拉起来。
+ *
+ * argv 逐项照抄 DSH-Go manifest.launch.argv（52 项，台账 1.1#6 的权威模板）：
+ *   proot → binds（/dev /proc /sys /system /apex + empty→selinux + shm→/dev/shm）→ /usr/bin/env -i
+ *   → 固定 GUEST_ENV 白名单 → {GUEST_ENV} 扩展位 → /bin/sh -c "echo $$ > pidfile; exec dsh web ..."。
+ * 唯一改动（对齐台账 3.2#3/#4 + launcher.py 红线闸门）：
+ *   - DSH_HOME=/root/.dsh-launch（独立 home，第二实例隔离）；
+ *   - --port 3090（避四服务 3080/3081/3082/52123）；
+ *   - --patch /opt/dsh-app/ai.patch.yml（自家 overlay，取代 phone/search/auth/speech 四件）；
+ *   - 命令尾带 launcher.py 白名单标记串（闸门放行判据②）。
+ * 超时口径（台账 3.2#10）：token 180s 预算 → URL 出现后 90s 端口探测 → 250ms 轮询。
+ */
+public final class EngineManager {
+
+    public static final int ENGINE_PORT = 3090;
+    static final long TOKEN_TIMEOUT_MS = 180_000;
+    static final long PORT_PROBE_MS = 90_000;
+
+    /** tokenLine 正则（manifest.launch.tokenLine.regex 原文）。 */
+    static final Pattern TOKEN_URL =
+            Pattern.compile("^dsh web: (http://127\\.0\\.0\\.1:[0-9]+/)\\?token=([A-Za-z0-9_-]+)");
+
+    private static Process proc;
+    private static String token, baseUrl;
+    private static volatile boolean running = false;
+    private static volatile long pid = -1;
+    private static volatile long startedAt = 0;
+
+    private EngineManager() {}
+
+    public static synchronized boolean isRunning() { return running; }
+    public static synchronized String token() { return token; }
+    public static synchronized String baseUrl() { return baseUrl; }
+    public static synchronized long pid() { return pid; }
+
+    /** 引擎就绪后的面板地址（带 token 一次换 cookie；cookie 由引擎落盘跨进程有效）。 */
+    public static String panelUrl() {
+        return (token == null || token.isEmpty())
+                ? "http://127.0.0.1:3091/"
+                : "http://127.0.0.1:3090/?token=" + token;
+    }
+
+    /** 拉起引擎（阻塞至 token 捕获 + 端口连通，或超时失败）。回调均在调用线程。 */
+    public static synchronized String start(Context ctx, File rootfs, File filesDir) throws Exception {
+        if (running) return token;
+        GuestSetup.prepareAll(ctx, rootfs, null);
+
+        File bin = new File(filesDir, RuntimeExtractor.BIN_DIR);
+        String nativeLib = bin.getAbsolutePath();           // {NATIVE_LIB_DIR}
+        String rootfsPath = rootfs.getAbsolutePath();       // {ROOTFS}
+        String tmp = new File(filesDir, "proot-tmp").getAbsolutePath(); // {TMP}
+        tmpDir(tmp);
+
+        List<String> argv = new ArrayList<>();
+        // ---- proot 五件套 + binds（manifest.launch.argv[0..31]）----
+        argv.add(nativeLib + "/libproot.so");
+        argv.add("--kill-on-exit");
+        argv.add("--link2symlink");
+        argv.add("--sysvipc");
+        argv.add("-L");
+        argv.add("-0");
+        argv.add("--rootfs=" + rootfsPath);
+        argv.add("--cwd=/root");
+        bind(argv, "/dev");
+        bind(argv, "/dev/urandom:/dev/random");
+        bind(argv, "/proc");
+        bind(argv, "/proc/self/fd:/dev/fd");
+        bind(argv, "/proc/self/fd/0:/dev/stdin");
+        bind(argv, "/proc/self/fd/1:/dev/stdout");
+        bind(argv, "/proc/self/fd/2:/dev/stderr");
+        bind(argv, "/sys");
+        bind(argv, rootfsPath + "/var/lib/dsh-app/empty:/sys/fs/selinux");
+        bind(argv, rootfsPath + "/var/lib/dsh-app/shm:/dev/shm");
+        bind(argv, "/system");
+        bind(argv, "/apex");
+        // ---- env -i + 固定白名单（argv[32..47]，DSH_HOME 换独立 home）----
+        argv.add("/usr/bin/env");
+        argv.add("-i");
+        argv.add("HOME=/root");
+        argv.add("USER=root");
+        argv.add("LOGNAME=root");
+        argv.add("SHELL=/bin/bash");
+        argv.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        argv.add("LANG=C.UTF-8");
+        argv.add("TERM=xterm-256color");
+        argv.add("TMPDIR=/tmp");
+        argv.add("DSH_HOME=/root/.dsh-launch");
+        argv.add("XDG_DATA_DIRS=/usr/local/share:/usr/share:/system");
+        argv.add("pnpm_config_registry=https://registry.npmmirror.com/");
+        argv.add("UV_USE_IO_URING=0");
+        argv.add("NARB_DISABLE_NATIVE_CACHE=1");
+        argv.add("NODE_OPTIONS=--dns-result-order=ipv4first");
+        // ---- {GUEST_ENV} 扩展位（manifest：standalone element -> zero or more KEY=VALUE；
+        //      本批注入 TZ；B 批 credentials 迁移时在此追加 DEEPSEEK_API_KEY）----
+        argv.add("TZ=Asia/Shanghai");
+        // ---- /bin/sh -c ...（argv[49..51]）----
+        argv.add("/bin/sh");
+        argv.add("-c");
+        argv.add("echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web"
+                + " --patch /opt/dsh-app/ai.patch.yml"
+                + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open"
+                + " # aiyayi-launcher/second-instance");
+
+        ProcessBuilder pb = new ProcessBuilder(argv);
+        pb.redirectErrorStream(true);
+        pb.environment().clear();
+        pb.environment().put("PATH", "/system/bin:/system/xbin");
+        pb.environment().put("HOME", filesDir.getAbsolutePath());
+        pb.environment().put("TMPDIR", tmp);
+        pb.environment().put("PROOT_LOADER", nativeLib + "/libproot-loader.so");
+        pb.environment().put("PROOT_TMP_DIR", tmp);
+        pb.environment().put("PROOT_L2S_DIR", rootfsPath + "/root/.l2s");
+        pb.environment().put("LD_LIBRARY_PATH", nativeLib);
+        running = true;
+        startedAt = System.currentTimeMillis();
+        proc = pb.start();
+        pid = pidOf();
+
+        // ---- token 轮询（180s）+ 端口探测（90s），口径照 DshProcess.kt:512/:417 ----
+        StringBuilder logTail = new StringBuilder();
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()));
+            Pattern anyUrl = Pattern.compile("dsh web: (http://\\S+\\?token=[A-Za-z0-9_-]+)");
+            long deadline = System.currentTimeMillis() + TOKEN_TIMEOUT_MS;
+            String line;
+            while (running && System.currentTimeMillis() < deadline) {
+                line = r.readLine();
+                if (line == null) {
+                    if (proc.waitFor() == 0 && System.currentTimeMillis() - startedAt < 5_000) {
+                        throw new Exception("proot 立即退出（exit 0，五秒内）——检查 proot 五件套/argv");
+                    }
+                    throw new Exception("引擎进程提前退出（stdout 关闭）");
+                }
+                if (logTail.length() > 24_000) logTail.delete(0, logTail.length() - 8_000);
+                logTail.append(line).append('\n');
+                Matcher m = TOKEN_URL.matcher(line);
+                if (!m.find()) m = anyUrl.matcher(line);
+                if (m.find()) {
+                    baseUrl = m.group(1);
+                    token = m.group(2);
+                    break;
+                }
+            }
+            if (running && token == null) {
+                throw new Exception("180s 内未捕获 token URL（超时）");
+            }
+            // 端口探测 90s（250ms 间隔）
+            long pDeadline = System.currentTimeMillis() + PORT_PROBE_MS;
+            boolean up = false;
+            while (running && System.currentTimeMillis() < pDeadline) {
+                java.net.Socket s = new java.net.Socket();
+                try {
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
+                    up = true;
+                    break;
+                } catch (Exception ignore) {
+                } finally {
+                    try { s.close(); } catch (Exception ignore) {}
+                }
+                Thread.sleep(250);
+            }
+            if (running && !up) throw new Exception("token 已出但 90s 内端口 3090 未连通");
+            EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
+                    + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
+            // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
+            writeInstanceBookkeeping(ctx, logTail.toString());
+            return token;
+        } catch (Exception e) {
+            EngineLog.append(ctx, "engine start FAILED: " + e.getMessage() + "\n---- log tail ----\n" + logTail);
+            stopQuietly();
+            throw e;
+        }
+    }
+
+    /** 转写 instance.pid / instance.log 进 launcher 目录（guest 视角 /root/workspace/aiyayi-launcher/，
+     *  宿主视角 rootfs/root/workspace/... —— 同一份文件）。pid 用 guest 写的 /tmp/dsh-web.pid
+     *  （proot 无 pid namespace，编号空间与宿主一致，launcher 的 /proc 查找与 kill 都有效）。
+     *  值纪律：登记 cmd 是闸门判据用描述串，含标记串与端口、不含 boot-cache 字样、不含 token。 */
+    private static void writeInstanceBookkeeping(Context ctx, String logTail) {
+        try {
+            File rootfs = rootfsDir(ctx);
+            File dir = new File(rootfs, "root/workspace/aiyayi-launcher");
+            dir.mkdirs();
+            long webPid = readPidFile(new File(rootfs, "tmp/dsh-web.pid"));
+            JSONObject rec = new JSONObject();
+            rec.put("pid", webPid > 0 ? webPid : pid);
+            rec.put("port", ENGINE_PORT);
+            rec.put("started_at", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                    java.util.Locale.US).format(new java.util.Date(startedAt)));
+            rec.put("cmd", "/usr/local/bin/dsh web --port " + ENGINE_PORT
+                    + " --patch /opt/dsh-app/ai.patch.yml # aiyayi-launcher/second-instance");
+            GuestSetup.writeFile(new File(dir, "instance.pid"), rec.toString() + "\n", false);
+            new File(dir, "logs").mkdirs();
+            GuestSetup.writeFile(new File(dir, "logs/instance.log"),
+                    EngineLog.scrub(logTail), false);
+        } catch (Exception ignore) {}
+    }
+
+    /** 优雅停机（manifest.launch.stop 语义）：SIGTERM→pidfile pid，兜底 SIGQUIT→proot。 */
+    public static synchronized void stop(Context ctx) {
+        running = false;
+        // 1) pidfile pid（dsh web 本体，SIGTERM=引擎优雅退出）
+        long p = readPidFile(new File(rootfsDir(ctx), "tmp/dsh-web.pid"));
+        if (p > 0) { try { android.system.Os.kill((int) p, android.system.OsConstants.SIGTERM); } catch (Exception ignore) {} }
+        // 2) proot 本体 SIGQUIT（proot 忽略 SIGTERM，manifest.launch.stop.fallback 口径）
+        if (proc != null) {
+            try { android.system.Os.kill((int) pidValue(), android.system.OsConstants.SIGQUIT); } catch (Exception ignore) {}
+            try { proc.destroy(); } catch (Exception ignore) {}
+        }
+        token = null; baseUrl = null;
+        EngineLog.append(ctx, "engine stopped");
+    }
+
+    private static long pidValue() {
+        try {
+            java.lang.reflect.Field f = proc.getClass().getDeclaredField("pid");
+            f.setAccessible(true);
+            return f.getLong(proc);
+        } catch (Exception e) {
+            return pid;
+        }
+    }
+
+    private static long readPidFile(File f) {
+        try {
+            String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8").trim();
+            return Long.parseLong(s.split("\\s+")[0]);
+        } catch (Exception e) { return -1; }
+    }
+
+    private static long pidOf() {
+        // proot 是 argv[0]：Process.pid 无公开 API（API 26 无 Process.pid()），
+        // 反射拿；拿不到靠 stop 链的 pidfile 兜底。
+        return pidValue();
+    }
+
+    private static void stopQuietly() {
+        running = false;
+        if (proc != null) {
+            try { android.system.Os.kill((int) pidValue(), android.system.OsConstants.SIGQUIT); } catch (Exception ignore) {}
+            try { proc.destroy(); } catch (Exception ignore) {}
+        }
+        proc = null; pid = -1; token = null; baseUrl = null;
+    }
+
+    static File rootfsDir(Context ctx) {
+        return new File(ctx.getFilesDir(), RuntimeExtractor.RUNTIME_DIR + "/" + RuntimeExtractor.ROOTFS_DIR);
+    }
+
+    private static void bind(List<String> argv, String spec) {
+        argv.add("-b");
+        argv.add(spec);
+    }
+
+    private static void tmpDir(String path) {
+        File d = new File(path);
+        d.mkdirs();
+        try { d.setExecutable(true, false); d.setWritable(true, false); } catch (Exception ignore) {}
+    }
+}

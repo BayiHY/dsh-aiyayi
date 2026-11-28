@@ -1,10 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.aiyayi.launcher"
-    android:versionCode="12"
-    android:versionName="0.4.3">
+    android:versionCode="13"
+    android:versionName="0.5.0-alpha">
 
-    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="33"/>
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
+
+    <!-- v0.5.0 环境自举（A 批）：
+         ① targetSdk 28（legacy 外存）：proot 要从自家私有目录 exec guest ELF（node/bash），
+            API 29+ 的 W^X 限制会拒 —— DSH-Go 同款先例（dumpsys 实测 targetSdk=28）；
+         ② <queries> 声明 DSH-Go 包名：Android 11+ 包可见性，PackageManager 才查得到对方；
+         ③ 存储权限（targetSdk 28 legacy 语义）：bridge.json/黑匣子尽力落公共目录用。 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+    <queries>
+        <package android:name="io.github.ccch1mneyyy.dsh_app"/>
+    </queries>
 
     <!-- aapt -I 同时给 android-33 + android-34：让 aapt 认识 API 34 的
          foregroundServiceType 符号 specialUse / dataSync 与

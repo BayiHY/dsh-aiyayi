@@ -17,12 +17,13 @@
 #   jniLibs/<abi>/*.so 自动打进 APK 的 lib/ 路径。
 # =============================================================================
 set -e
-cd "$(dirname "$0")"
+set -o pipefail   # 管道里 dx/javac 失败必须立刻炸，不许被 grep 吞掉带病出货
 
 PROJ=/root/workspace/aiyayi-launcher-apk
 TOOL_DX=/usr/lib/android-sdk/build-tools/debian/dx
 BUILD=$PROJ/build
-VERSION=${VERSION:-v0.1}
+# 版本自动取 manifest 的 versionName（可被环境变量 VERSION 覆盖）
+VERSION=${VERSION:-$(grep -o 'android:versionName="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')}
 
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/gen"
@@ -55,10 +56,11 @@ done
 "$TOOL_DX" --dex --min-sdk-version 26 $MULTIDEX_ARGS --output="$BUILD" $DX_INPUTS 2>&1 | grep -vE '^$|warning' || true
 ls "$BUILD"/classes*.dex >/dev/null 2>&1 && echo "[ok] dx ($(ls "$BUILD"/classes*.dex | wc -l) dex, $(du -ck "$BUILD"/classes*.dex | tail -1 | cut -f1)KB)"
 
-# ---- 3. 资源+manifest 打包 ----
+# ---- 3. 资源+manifest+assets 打包（v0.5.0：-A assets 带上 rootfs/launcher.py 等自举物料）----
 aapt package -f -m -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" \
+  -A "$PROJ/assets" \
   -I "$PROJ/tools/android-34.jar" -I "$PROJ/tools/android.jar" -F "$BUILD/unsigned.apk" -J "$BUILD/gen" 2>&1
-echo "[ok] aapt package"
+echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f | wc -l) files)"
 
 # ---- 4. 放入 classes.dex（多 dex 全部塞入）----
 for dexfile in "$BUILD"/classes*.dex; do

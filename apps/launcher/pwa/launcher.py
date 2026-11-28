@@ -1830,9 +1830,12 @@ def run():
     except Exception:
         pass
     try:  # APK 在 proot 外读不到 /root——同步一份到共享存储供其动态发现
-        with open("/sdcard/1/dsh/panel-port.json", "w", encoding="utf-8") as f:
-            json.dump({"port": panel_port, "preferred": preferred,
-                       "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
+        # APK v0.5.0 第二实例跳过共享写（globals 开关由 launcher-patch.py 置位）：
+        # 老 launcher 也写同一路，两实例互踩会让 APK 的端口发现翻烧饼。
+        if not globals().get("AY_SKIP_SHARED_PORT_FILE"):
+            with open("/sdcard/1/dsh/panel-port.json", "w", encoding="utf-8") as f:
+                json.dump({"port": panel_port, "preferred": preferred,
+                           "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
     httpd = ThreadingHTTPServer((BIND_HOST, panel_port), LauncherHandler)
@@ -1847,4 +1850,12 @@ def run():
 
 
 if __name__ == "__main__":
+    # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
+    # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。
+    try:
+        _patch_path = os.path.join(LAUNCHER_DIR, "launcher-patch.py")
+        if os.path.exists(_patch_path):
+            exec(open(_patch_path, encoding="utf-8").read(), globals())
+    except Exception as _e:
+        print(f"[aiyayi-launcher] launcher-patch 加载失败（不挡启动）: {_e}", flush=True)
     run()
