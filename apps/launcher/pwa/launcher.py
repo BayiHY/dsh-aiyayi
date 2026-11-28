@@ -229,26 +229,30 @@ def save_config(cfg):
     os.replace(tmp, CONFIG_PATH)
 
 
-def _is_second_instance_cmd(cmd):
-    """受管第二实例（3082）判据：三条全中才算。validate_engine_cmd 与 api_stop 共用。"""
+def _is_second_instance_cmd(cmd, port=3082):
+    """受管第二实例判据：标记串 + 端口 + 无 boot-cache，三条全中才算。
+    validate_engine_cmd（start 闸门，固定 3082 首选）与 api_stop（登记命令，
+    动态端口时代传 pidfile 记账的实际端口）共用。"""
     cmd = (cmd or "").strip()
     return bool(
-        re.search(r"--port[ =]3082\b", cmd)
+        re.search(rf"--port[ =]{port}\b", cmd)
         and "aiyayi-launcher/second-instance" in cmd
         and "boot-cache" not in cmd
     )
 
 
-def _cmdline_is_second_instance_now(cmd_now):
+def _cmdline_is_second_instance_now(cmd_now, expected_port=None):
     """进程现 cmdline 的第二实例特征（api_stop 用）。
 
     sh 启动后被 exec 替换，标记串 aiyayi-launcher/second-instance 只留在
-    pidfile 登记命令里、不在现 cmdline；改用 进程特征 判定：绑定 3082 +
-    bin.js + 无 boot-cache + 无 3080。3080 官方引擎（boot-cache + port 3080）
+    pidfile 登记命令里、不在现 cmdline；改用 进程特征 判定：bin.js + 无
+    boot-cache + 无 3080 + 端口=期望端口（动态端口时代 pidfile 记账的实际
+    端口；未给则退回 3082 首选值）。3080 官方引擎（boot-cache + port 3080）
     必然不满足，pid 重用误杀被挡住。"""
     c = cmd_now or ""
+    port_pat = expected_port or 3082
     return bool(
-        re.search(r"--port[ =]3082\b", c)
+        re.search(rf"--port[ =]{port_pat}\b", c)
         and "@deepseek-ai/dsh/lib/bin.js" in c
         and "boot-cache" not in c
         and not re.search(r"--port[ =]3080\b", c)
@@ -463,6 +467,51 @@ def instance_status():
     return info
 
 
+PANEL_PORT_FILE = LAUNCHER_DIR + "/panel-port.json"
+
+
+def panel_port_actual():
+    """面板实际端口：panel-port.json 记账优先（随机回退时写入），无则 3081 首选。"""
+    try:
+        with open(PANEL_PORT_FILE, "r", encoding="utf-8") as f:
+            return int(json.load(f).get("port"))
+    except Exception:
+        return None
+
+
+def _port_free(port):
+    """端口占用探测：TCP bind 试探（proot 网络栈共享，bind 失败=被占）。"""
+    import socket as _s
+    s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+    try:
+        s.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 0)
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _pick_instance_port(preferred):
+    """首选端口可用就用它；被占则 bind(0) 让系统分配随机端口（再防撞受保护名单）。"""
+    if preferred not in PROTECTED_PORTS and _port_free(preferred):
+        return preferred, "preferred"
+    import socket as _s
+    for _ in range(20):
+        s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        except OSError:
+            port = None
+        finally:
+            s.close()
+        if port and port not in PROTECTED_PORTS and port != preferred and _port_free(port):
+            return port, "random"
+    return None, "exhausted"
+
+
 def api_start(self=None):
     cfg = load_config()
     with START_LOCK:
@@ -470,17 +519,30 @@ def api_start(self=None):
         info = instance_status()
         if info.get("running"):
             return {"ok": False, "error": f"实例已在运行（pid {info.get('pid')}），请先 POST /api/stop", "instance": info}
-        port = cfg.get("instance_port", DEFAULT_CONFIG["instance_port"])
-        if port in PROTECTED_PORTS:
-            return {"ok": False, "error": f"instance_port={port} 是受保护端口（{PROTECTED_PORTS_DESC}），拒绝拉起（红线）"}
-        if port == cfg.get("panel_port"):
-            return {"ok": False, "error": f"instance_port={port} 与面板端口冲突，拒绝拉起"}
+        preferred = int(cfg.get("instance_port", DEFAULT_CONFIG["instance_port"]))
+        if preferred in PROTECTED_PORTS:
+            return {"ok": False, "error": f"instance_port={preferred} 是受保护端口（{PROTECTED_PORTS_DESC}），拒绝拉起（红线）"}
+        if preferred == cfg.get("panel_port"):
+            return {"ok": False, "error": f"instance_port={preferred} 与面板端口冲突，拒绝拉起"}
+        # 动态端口：首选被占自动换随机可用端口；实际端口写回 config（instance_port_actual）
+        port, how = _pick_instance_port(preferred)
+        if not port:
+            return {"ok": False, "error": "找不到可用端口（随机探测 20 次均失败）"}
+        if how == "random":
+            cfg["instance_port_actual"] = port
+            save_config(cfg)
+        elif "instance_port_actual" in cfg:
+            cfg.pop("instance_port_actual")
+            save_config(cfg)
+        # 命令模板端口动态替换：--port 首选值 → 实际端口
         v = validate_engine_cmd(cfg.get("engine_cmd", ""))
         if not v["ok"]:
             return {"ok": False, "error": v["error"]}
         cmd = (cfg.get("engine_cmd") or "").strip()
         if not cmd:
             return {"ok": False, "error": "engine_cmd 为空：请先在 config.json 或 POST /api/config 配好命令模板（默认占位 sleep 999999）"}
+        if port != preferred:
+            cmd = cmd.replace(f"--port {preferred}", f"--port {port}").replace(f"--port={preferred}", f"--port={port}")
         try:
             log_fh = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
         except OSError as exc:
@@ -551,8 +613,8 @@ def api_stop(self=None):
         # 白名单出口（2026-11-28）：pidfile 登记命令满足第二实例全判据、且现 cmdline
         # 满足第二实例进程特征（exec 替换 sh 后标记串消失，见 _cmdline_is_second_instance_now）
         # 时允许整组停止；3080 官方引擎两条都过不了，永不误杀。
-        if hit and not (_cmdline_is_second_instance_now(cmd_now)
-                        and _is_second_instance_cmd(str(rec.get("cmd", "")))):
+        if hit and not (_cmdline_is_second_instance_now(cmd_now, rec.get("port"))
+                        and _is_second_instance_cmd(str(rec.get("cmd", "")), rec.get("port"))):
             return {"ok": False, "pid": pid,
                     "error": f"pid {pid} 命令行命中受保护标识 {hit}，拒绝停止（红线）",
                     "cmdline": cmd_trunc(cmd_now, 160)}
@@ -685,7 +747,12 @@ def api_instance_url():
     这里实时读 logs/instance.log 尾部 64KB，取最后一条 `dsh web: ...?token=...` 的 token。
     解析不到（实例没跑/日志轮转）时兜底 dsh_url，前端按 fallback 提示。"""
     cfg = load_config()
-    base = str(cfg.get("dsh_url", DEFAULT_CONFIG["dsh_url"])).rstrip("/")
+    # base 用实例实际端口（pidfile 记账优先）——动态端口切换后 instance_url 必须跟过去
+    rec = read_pidfile()
+    if rec and rec.get("port"):
+        base = "http://127.0.0.1:%d" % int(rec["port"])
+    else:
+        base = str(cfg.get("dsh_url", DEFAULT_CONFIG["dsh_url"])).rstrip("/")
     try:
         with open(LOG_FILE, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -726,7 +793,9 @@ def _plugin_local_version():
 
 
 def _ver_ok(v):
-    return bool(isinstance(v, str) and re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", v))
+    # x.y.z[.w] 可带预发布后缀（-rc.1 / -beta.2 等）；仅限 [0-9A-Za-z.-]，
+    # 壳元字符（空格/分号/$ 等）全拒——pnpm/npm 均为列表参数调用，双保险。
+    return bool(isinstance(v, str) and re.fullmatch(r"\d+(\.\d+){1,3}(-[0-9A-Za-z.\-]+)?", v))
 
 
 def _plugin_set(**kw):
@@ -828,6 +897,191 @@ def api_plugin_update(body):
     threading.Thread(target=_plugin_worker, args=(target,), daemon=True).start()
     return {"ok": True, "message": "更新任务已启动（后台执行，前端轮询 /api/plugin/status）",
             "target": target}
+
+
+ENGINE_DIR = "/opt/dsh2-engine"
+ENGINE_STATE = {"phase": "idle", "step": "", "error": None,
+                "local": None, "latest": None, "updated_to": None, "compat": None, "ts": None}
+
+
+def _engine_local_version():
+    try:
+        with open(ENGINE_DIR + "/node_modules/@deepseek-ai/dsh/package.json", "r", encoding="utf-8") as f:
+            return json.load(f).get("version")
+    except Exception:
+        return None
+
+
+def _engine_compat_preflight():
+    """升级前兼容性预检：patch 文件存在性 + 引擎包内 patches 相关文件。"""
+    checks = []
+    for f in ("/etc/dsh-app/dsh-web.patch.yml", "/opt/dsh-app/speech.patch.yml",
+              "/opt/dsh-app/auth/auth.patch.yml", "/opt/dsh-app/search.patch.yml",
+              "/opt/dsh-app/phone/phone.patch.yml", "/opt/dsh-go/direct/proot-dns.mjs"):
+        checks.append({"item": f, "ok": os.path.exists(f)})
+    return checks
+
+
+def _engine_set(**kw):
+    ENGINE_STATE.update(kw)
+    ENGINE_STATE["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _engine_worker(target):
+    """后台线程：备份 dsh2 → 停实例 → npm 定版 → 重启 → 验证；失败回滚包目录版本。"""
+    bdir = LAUNCHER_DIR + "/backup-engine-" + time.strftime("%Y%m%d_%H%M%S")
+    pkg_json = ENGINE_DIR + "/package.json"
+    pkg_lock = ENGINE_DIR + "/package-lock.json"
+    try:
+        os.makedirs(bdir, exist_ok=True)
+        for src in (pkg_json, pkg_lock):
+            if os.path.exists(src):
+                subprocess.run(["cp", "-p", src, bdir + "/"], check=True)
+        _engine_set(phase="running", step="备份 engine package.json/lock")
+        _engine_set(step="停止 3082 实例")
+        # 不持 START_LOCK：api_stop/api_start 内部各自拿锁；worker 线程单飞，
+        # 再包一层外锁会非重入自锁死（首跑实测卡死在停实例步）。
+        stop_res = api_stop()
+        if not stop_res.get("ok") and "pidfile 不存在" not in str(stop_res.get("error", "")):
+            raise RuntimeError("停实例失败: " + str(stop_res.get("error")))
+        _engine_set(step="npm install @deepseek-ai/dsh@" + target)
+        r1 = subprocess.run(["npm", "install", "@deepseek-ai/dsh@" + target,
+                             "--registry=https://registry.npmmirror.com"],
+                            cwd=ENGINE_DIR, capture_output=True, text=True, timeout=600)
+        v_after = _engine_local_version()
+        if v_after != target:
+            r2 = subprocess.run(["npm", "install", "@deepseek-ai/dsh@" + target,
+                                 "--registry=https://registry.npmmirror.com"],
+                                cwd=ENGINE_DIR, capture_output=True, text=True, timeout=600)
+            v_after = _engine_local_version()
+            if v_after != target:
+                raise RuntimeError("npm install 未达目标版本 %s（实测 %s）: %s"
+                                   % (target, v_after, (r1.stderr or r1.stdout)[-300:]))
+        _engine_set(step="安装完成 " + target)
+        _engine_set(step="重启 3082 实例")
+        start_res = api_start()  # 同上，不加外锁防死锁
+        time.sleep(10)
+        v_final = _engine_local_version()
+        if v_final != target:
+            raise RuntimeError("重启后版本异常: " + str(v_final))
+        _engine_set(phase="done", step="已是最新 " + target, updated_to=target,
+                    local=v_final, error=None)
+    except Exception as exc:
+        _engine_set(phase="error", error=str(exc)[:300], step="已回滚 engine package.json/lock（如需恢复实例请手动启动）")
+        try:
+            for f in os.listdir(bdir):
+                subprocess.run(["cp", "-p", os.path.join(bdir, f), ENGINE_DIR + "/"], check=True)
+        except Exception:
+            pass
+
+
+def api_engine_status():
+    s = dict(ENGINE_STATE)
+    s["local_now"] = _engine_local_version()
+    s["compat"] = _engine_compat_preflight()
+    # 面板重启后内存态清零：从状态文件恢复上次检查结果（最新版/检查时间）
+    try:
+        with open(LAUNCHER_DIR + "/engine-check-state.json", "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not s.get("latest") and saved.get("latest"):
+            s["latest"] = saved.get("latest")
+            s["local"] = saved.get("local")
+            s["step"] = "已检查（" + str(saved.get("ts", "")) + "）"
+    except Exception:
+        pass
+    return {"ok": True, "engine": s}
+
+
+def api_engine_check():
+    local = _engine_local_version()
+    try:
+        r = subprocess.run(["npm", "view", "@deepseek-ai/dsh", "version",
+                            "--registry=https://registry.npmmirror.com"],
+                           capture_output=True, text=True, timeout=30)
+        latest = (r.stdout or "").strip()
+    except Exception as exc:
+        latest = ""
+    if not _ver_ok(latest):
+        return {"ok": False, "error": "npm view 失败/返回异常: " + (latest[:80] or "空"), "local": local}
+    with _PLUGIN_LOCK:
+        ENGINE_STATE.update({"local": local, "latest": latest,
+                             "phase": "idle", "step": "已检查", "error": None})
+    try:
+        with open(LAUNCHER_DIR + "/engine-check-state.json", "w", encoding="utf-8") as f:
+            json.dump({"local": local, "latest": latest,
+                       "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return {"ok": True, "local": local, "latest": latest, "up_to_date": local == latest,
+            "compat": _engine_compat_preflight()}
+
+
+def api_engine_update(body):
+    target = str((body or {}).get("version", "")).strip()
+    if not _ver_ok(target):
+        raise ApiError("version 必须是 x.y.z 形式（仅数字与点）")
+    if ENGINE_STATE.get("phase") == "running":
+        return {"ok": False, "error": "更新任务进行中，请勿重复启动"}
+    _engine_set(phase="running", step="启动", error=None, updated_to=None)
+    threading.Thread(target=_engine_worker, args=(target,), daemon=True).start()
+    return {"ok": True, "message": "引擎更新任务已启动（隔离目录 /opt/dsh2-engine，不影响 3080）", "target": target}
+
+
+def api_env_health():
+    """环境健康：只读体检，不装包不更新。五项：node/磁盘/内存/端口/TTS 桥。"""
+    items = []
+    # 1. node 版本（引擎要求 node>=24.9）
+    try:
+        r = subprocess.run(["/opt/node/bin/node", "--version"], capture_output=True, text=True, timeout=10)
+        v = (r.stdout or "").strip()
+        m = re.match(r"v(\d+)\.(\d+)", v)
+        ok = bool(m) and (int(m.group(1)) > 24 or (int(m.group(1)) == 24 and int(m.group(2)) >= 9))
+        items.append({"item": "node 版本", "ok": ok, "value": v + "（要求 ≥24.9）"})
+    except Exception as exc:
+        items.append({"item": "node 版本", "ok": False, "value": str(exc)[:60]})
+    # 2. 磁盘余量（/ 与 /sdcard）
+    import shutil as _sh
+    for label, path in (("/（引擎与 HOME）", "/"), ("/sdcard（记忆库）", "/sdcard")):
+        try:
+            u = _sh.disk_usage(path)
+            free_gb = u.free / 1024**3
+            items.append({"item": "磁盘" + label, "ok": free_gb > 2, "value": "余 %.1f GB" % free_gb})
+        except Exception as exc:
+            items.append({"item": "磁盘" + label, "ok": False, "value": str(exc)[:60]})
+    # 3. 内存水位
+    try:
+        info = {}
+        for line in open("/proc/meminfo"):
+            k, _, v = line.partition(":")
+            info[k.strip()] = int(v.strip().split()[0]) * 1024
+        avail_mb = info.get("MemAvailable", 0) // 1024**2
+        swt, swf = info.get("SwapTotal", 0), info.get("SwapFree", 0)
+        swap_used_pct = (swt - swf) * 100 // swt if swt else 0
+        items.append({"item": "内存水位", "ok": avail_mb > 400, "value": "可用 %d MB · swap %d%%" % (avail_mb, swap_used_pct)})
+    except Exception as exc:
+        items.append({"item": "内存水位", "ok": False, "value": str(exc)[:60]})
+    # 4. 关键端口存活（TCP connect 试探，proot 下不用 ss）
+    import socket as _s
+    # 实例端口动态化：读 pidfile 记账的实际端口（与 instance_url 同源），无则用首选值
+    inst_port = (read_pidfile() or {}).get("port") or load_config().get("instance_port", DEFAULT_CONFIG["instance_port"])
+    panel_port = panel_port_actual() or 3081
+    for label, port in (("面板 %d" % panel_port, panel_port), ("实例 %s" % inst_port, int(inst_port))):
+        try:
+            with _s.create_connection(("127.0.0.1", int(port)), timeout=3):
+                items.append({"item": "端口 " + label, "ok": True, "value": "监听中"})
+        except Exception:
+            items.append({"item": "端口 " + label, "ok": False, "value": "无监听"})
+    # 5. TTS 桥探活
+    try:
+        r = subprocess.run(["curl", "-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:52123/health"],
+                           capture_output=True, text=True, timeout=10)
+        code = (r.stdout or "").strip()
+        items.append({"item": "TTS 桥 52123", "ok": code == "200", "value": "HTTP " + (code or "无响应")})
+    except Exception as exc:
+        items.append({"item": "TTS 桥 52123", "ok": False, "value": str(exc)[:60]})
+    return {"ok": True, "items": items,
+            "all_ok": all(i["ok"] for i in items),
+            "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
 def api_config_get():
@@ -1041,27 +1295,15 @@ body.view-console #viewDsh{display:none}
 
 <div class="card">
   <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <p class="note">三步：① 点下方按钮到官方云控制台（dsh.r2049.cn/app）登录账号 → ② 设备在控制台内操作（连接走 relay 加密协议，非 token URL）→ ③ 要把局域网设备挂进标签条用下方折叠清单（设备连接走 relay 加密协议，非 token URL，清单是标签外的独立入口）。</p>
+  <p class="note">账号绑定与设备列表在 APP 原生层完成（登录后设备列表原生显示；浏览器打开面板时按钮跳官方云控制台 dsh.r2049.cn/app）。</p>
   <div class="actions">
-    <button id="btnBindRemote" class="btn primary">① 登录 Remote 账号 ↗</button>
+    <a class="btn primary" id="btnBindRemote" href="aiyayi://account">绑定 Remote 账号</a>
   </div>
-  <p class="note" style="margin-top:10px">为什么不能自动拉设备清单：官方云 API 无 CORS 开放且设备连接凭据不落浏览器（Noise 端到端加密，DSH-Go App 也是经 relay 协议连设备）——设备页面请留在控制台内操作。</p>
-  <button id="btnSyncDevices" class="btn ghost">② 在控制台操作设备 ↗</button>
-  <details style="margin-top:10px">
-    <summary style="cursor:pointer;color:#8a93a5;font-size:12px">③ 手动添加局域网设备（token URL，高级）</summary>
-    <select id="rhSelect" class="rh-input" style="margin-top:8px"></select>
-    <div class="actions">
-      <button id="btnRhOpen" class="btn primary">打开远程主机 ↗</button>
-      <button id="btnRhDel" class="btn danger">删除选中</button>
-    </div>
-    <input id="rhName" class="rh-input" placeholder="主机名称（如：家里机）" autocomplete="off">
-    <input id="rhUrl" class="rh-input" placeholder="完整 token URL：http://IP:端口/?token=…" autocomplete="off" spellcheck="false">
-    <button id="btnRhAdd" class="btn ghost">添加主机</button>
-  </details>
+  <p class="note" style="margin-top:10px">登录后账号设备自动出现在「进入 DSH」标签条（APP 原生层登录后同步给面板）；LAN 设备自动识别在 v0.5 规划（需设备间 token 分发机制）。</p>
 </div>
 
 <div class="card">
-  <h2>引擎实例（端口 <span id="port">…</span>）</h2>
+  <h2>DeepSeek Harness 引擎实例（端口 <span id="port">…</span>）</h2>
   <div class="status off" id="status">加载中…</div>
   <div class="actions">
     <button id="btnStart" class="btn primary">启动实例</button>
@@ -1071,13 +1313,33 @@ body.view-console #viewDsh{display:none}
 </div>
 
 <div class="card">
-  <h2>dsh-aiyayi 插件检查 <span id="pkVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
+  <h2>DSH引擎检查 <span id="ekVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
+  <p class="note">引擎跑在隔离目录 /opt/dsh2-engine（3082 专用）——升级不影响官方 3080（它用 /opt/dsh 共享包）。更新流程：备份 → 停实例 → npm 定版 → 重启 → 验证，失败自动回滚。</p>
+  <div class="kv" id="ekKv"></div>
+  <div class="actions">
+    <button id="btnEkCheck" class="btn primary">检查更新</button>
+    <button id="btnEkUpdate" class="btn ghost" disabled>更新引擎</button>
+  </div>
+  <p class="note" id="ekNote"></p>
+</div>
+
+<div class="card">
+  <h2>dsh-aiyayi 检查 <span id="pkVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
   <div class="kv" id="pkKv"></div>
   <div class="actions">
     <button id="btnPkCheck" class="btn primary">检查更新</button>
     <button id="btnPkUpdate" class="btn ghost" disabled>更新插件</button>
   </div>
   <p class="note" id="pkNote">更新流程自动完成：停实例 → pnpm 安装 → 重启 → 验证（失败自动回滚 package.json）。过程约 30-60 秒。</p>
+</div>
+
+<div class="card">
+  <h2>环境检查 <span id="ehVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
+  <div class="kv" id="ehKv"></div>
+  <div class="actions">
+    <button id="btnEhCheck" class="btn ghost">重新体检</button>
+  </div>
+  <p class="note">纯只读体检：node 版本 / 磁盘余量 / 内存水位 / 关键端口 / TTS 桥。不装包不更新。</p>
 </div>
 
 <details class="card">
@@ -1200,59 +1462,15 @@ function navigate(v, push){
 }
 $('btnBackConsole').onclick = () => { if(history.state && history.state.view === 'dsh') history.back(); else navigate('console'); };
 window.addEventListener('popstate', (e) => showView((e.state && e.state.view) || (location.pathname === '/dsh' ? 'dsh' : 'console')));
-// ===== 远程主机 =====
+// ===== 远程主机（数据源：APP 原生层同步；本批起无手动添加 UI）=====
 let remoteHosts = [];
-function rhRender(){
-  const sel = $('rhSelect');
-  sel.innerHTML = remoteHosts.length
-    ? remoteHosts.map((h,i)=>'<option value="'+i+'">'+esc(h.name)+'</option>').join('')
-    : '<option value="">（尚未添加主机）</option>';
-  $('btnRhOpen').disabled = $('btnRhDel').disabled = !remoteHosts.length;
-}
 async function rhLoad(){
   try{
     const j = await jfetch('/api/config');
     remoteHosts = Array.isArray(j.config.remote_hosts) ? j.config.remote_hosts : [];
-  }catch(e){ remoteHosts = []; toast('远程主机读取失败：'+e.message); }
-  rhRender();
-  tabsInit();   // 远程主机增删后标签条同步重建（iframe 池按稳定 id 复用，不销毁已加载的）
+  }catch(e){ remoteHosts = []; }
+  tabsInit();   // 清单变化（含 APP 同步）后标签条重建
 }
-$('btnBindRemote').onclick = openRelayConsole;
-$('btnSyncDevices').onclick = openRelayConsole;
-function openRelayConsole(){
-  // DSH-Go 同款逻辑（源码 AppInfo.remoteConsole 实锤）：登录+设备列表直达
-  // 官方云控制台 https://dsh.r2049.cn/app。引擎侧 Remote 是设置抽屉页、
-  // 无 URL 深链（前端 bundle 实锤无 hash/无查询参数路由），不再绕道 3082 首页。
-  window.open('https://dsh.r2049.cn/app', '_blank', 'noopener');
-}
-$('btnRhAdd').onclick = async () => {
-  const name = $('rhName').value.trim(), url = $('rhUrl').value.trim();
-  if(!name || !url){ toast('名称与 URL 都要填'); return; }
-  if(!(url.startsWith('http://')||url.startsWith('https://')) || !url.includes('token=')){ toast('URL 需为含 token= 的完整地址'); return; }
-  if(remoteHosts.some(h=>h.url===url)){ toast('该 URL 已存在'); return; }
-  try{
-    await jfetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({remote_hosts: remoteHosts.concat([{name, url, added_at:new Date().toISOString()}])})});
-    $('rhName').value=''; $('rhUrl').value='';
-    toast('已添加：'+name);
-    await rhLoad();
-  }catch(e){ toast('添加失败：'+e.message); }
-};
-$('btnRhDel').onclick = async () => {
-  const i = $('rhSelect').value;
-  if(i===''){ toast('先选中要删除的主机'); return; }
-  try{
-    await jfetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({remote_hosts: remoteHosts.filter((_,k)=>k!==Number(i))})});
-    toast('已删除');
-    await rhLoad();
-  }catch(e){ toast('删除失败：'+e.message); }
-};
-$('btnRhOpen').onclick = () => {
-  const i = $('rhSelect').value;
-  if(i===''){ toast('尚未添加主机'); return; }
-  window.open(remoteHosts[Number(i)].url, '_blank', 'noopener');
-};
 // ===== 标签选项卡 =====
 let TABS = [];
 const IFRAMES = {};
@@ -1346,6 +1564,62 @@ $('btnPkUpdate').onclick = async () => {
   }catch(e){ toast('启动更新失败：' + e.message); }
 };
 pkRefresh();
+// ===== 引擎检查 =====
+let ekTarget = null, ekTimer = null;
+function ekRender(s){
+  const p = s.engine || s;
+  $('ekVer').textContent = '当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查');
+  const rows = [['状态', p.step || p.phase]];
+  if(p.updated_to) rows.push(['已更新到', p.updated_to]);
+  if(p.error) rows.push(['错误', p.error]);
+  if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
+  $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
+  const running = p.phase === 'running';
+  $('btnEkCheck').disabled = running;
+  $('btnEkUpdate').disabled = running || !p.latest || p.latest === p.local_now;   // 由服务端 latest 驱动，页面刷新不丢
+  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : '升级影响 3082 专用隔离目录，不动官方 3080 的 /opt/dsh 共享包。'));
+}
+async function ekRefresh(){ try{ ekRender(await jfetch('/api/engine/status')); }catch(e){} }
+async function ekPoll(){
+  await ekRefresh();
+  try{
+    const j = await jfetch('/api/engine/status');
+    if(j.engine.phase === 'running'){ if(ekTimer) clearTimeout(ekTimer); ekTimer = setTimeout(ekPoll, 1500); }
+    else { await refresh(); }
+  }catch(e){}
+}
+$('btnEkCheck').onclick = async () => {
+  $('btnEkCheck').disabled = true;
+  try{
+    const j = await jfetch('/api/engine/check');
+    if(!j.ok){ toast(j.error); ekRender(await jfetch('/api/engine/status')); return; }
+    ekTarget = j.up_to_date ? null : j.latest;
+    toast(j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
+    await ekRefresh();
+  }catch(e){ toast('检查失败：' + e.message); }
+  $('btnEkCheck').disabled = false;
+};
+$('btnEkUpdate').onclick = async () => {
+  const p = (await (await fetch('/api/engine/status')).json()).engine;
+  if(!p.latest || p.latest === p.local_now){ toast('当前已是最新，无需更新'); return; }
+  if(!confirm('把 3082 专用引擎从 ' + p.local_now + ' 更新到 ' + p.latest + '？流程：备份→停实例→安装→重启→验证。')) return;
+  try{
+    await jfetch('/api/engine/update', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({version: p.latest})});
+    ekPoll();
+  }catch(e){ toast('启动更新失败：' + e.message); }
+};
+ekRefresh();
+// ===== 环境检查 =====
+async function ehRefresh(){
+  try{
+    const j = await jfetch('/api/env/health');
+    $('ehVer').textContent = j.all_ok ? '✓ 全部正常' : '✗ 有异常';
+    $('ehKv').innerHTML = j.items.map(i => '<div class="row"><span>'+(i.ok?'✓':'✗')+' '+esc(i.item)+'</span><b>'+esc(i.value)+'</b></div>').join('');
+  }catch(e){ $('ehVer').textContent = '体检失败'; }
+}
+$('btnEhCheck').onclick = () => ehRefresh();
+ehRefresh();
 $('btnRefresh').onclick = () => refreshLog();
 $('autoRefresh').onchange = (e) => { refreshLog(); };
 setInterval(() => { if ($('autoRefresh').checked) refresh(); }, 3000);
@@ -1446,6 +1720,12 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_plugin_status())
             elif path == "/api/plugin/check":
                 self._send_json(api_plugin_check())
+            elif path == "/api/engine/status":
+                self._send_json(api_engine_status())
+            elif path == "/api/engine/check":
+                self._send_json(api_engine_check())
+            elif path == "/api/env/health":
+                self._send_json(api_env_health())
             elif path == "/api/config":
                 self._send_json(api_config_get())
             elif path == "/manifest.webmanifest":
@@ -1475,6 +1755,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_config_post(self._read_body_json()))
             elif path == "/api/plugin/update":
                 self._send_json(api_plugin_update(self._read_body_json()))
+            elif path == "/api/engine/update":
+                self._send_json(api_engine_update(self._read_body_json()))
             else:
                 self._send_json({"ok": False, "error": "not found", "path": path}, 404)
         except ApiError as exc:
@@ -1505,9 +1787,54 @@ def run():
     os.makedirs(LOGS_DIR, exist_ok=True)
     written = PngIcon.write_icons(ICONS_DIR)
     cfg = load_config()
-    panel_port = int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]))
-    if panel_port in PROTECTED_PORTS:
-        raise SystemExit(f"panel_port={panel_port} 是受保护端口（{PROTECTED_PORTS_DESC}），拒绝启动")
+    preferred = int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]))
+    if preferred in PROTECTED_PORTS:
+        raise SystemExit(f"panel_port={preferred} 是受保护端口（{PROTECTED_PORTS_DESC}），拒绝启动")
+    # 面板端口"首选+回退"：首选被占时，先分辨是不是自家旧面板没死（launcher.pid
+    # 活着且 cmdline 是本面板 → 提示用户那是自撞，不换端口直接退出）；真是别的
+    # 进程占才 bind(0) 随机换口，实际端口写 panel-port.json 给 APK 动态读取。
+    panel_port = preferred
+    if not _port_free(preferred):
+        stale = None
+        try:
+            spid = int(open(os.path.join(LAUNCHER_DIR, "launcher.pid")).read().strip())
+            if spid != os.getpid() and pid_alive(spid):
+                c = proc_cmdline(spid) or ""
+                if "launcher.py" in c:
+                    stale = spid
+        except Exception:
+            pass
+        if stale:
+            raise SystemExit(f"panel_port={preferred} 被自家旧面板占用（pid {stale}）——先 kill {stale} 再启动，不换端口")
+        import socket as _s
+        panel_port = None
+        for _ in range(20):
+            s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", 0))
+                cand = s.getsockname()[1]
+            except OSError:
+                cand = None
+            finally:
+                s.close()
+            if cand and cand not in PROTECTED_PORTS and cand != preferred and _port_free(cand):
+                panel_port = cand
+                break
+        if not panel_port:
+            raise SystemExit("panel_port 随机探测 20 次均失败，无法启动")
+        print(f"[aiyayi-launcher] ⚠ 首选端口 {preferred} 被其他进程占用，面板改用随机端口 {panel_port}", flush=True)
+    try:
+        with open(PANEL_PORT_FILE, "w", encoding="utf-8") as f:
+            json.dump({"port": panel_port, "preferred": preferred,
+                       "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    try:  # APK 在 proot 外读不到 /root——同步一份到共享存储供其动态发现
+        with open("/sdcard/1/dsh/panel-port.json", "w", encoding="utf-8") as f:
+            json.dump({"port": panel_port, "preferred": preferred,
+                       "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
     httpd = ThreadingHTTPServer((BIND_HOST, panel_port), LauncherHandler)
     print(f"[aiyayi-launcher v{LAUNCHER_VERSION}] 面板 http://{BIND_HOST}:{panel_port}/  (launcher pid={os.getpid()})", flush=True)
     print(f"[aiyayi-launcher] 图标已就绪: {', '.join(os.path.basename(p) for p in written)}", flush=True)

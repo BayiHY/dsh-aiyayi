@@ -23,6 +23,8 @@
 
 一期 MVP 已验收，2026-11-28 起代码入仓：本仓 `pwa/` 为正本（真实 `config.json` 不入仓，入库的是 `config.template.json` 键结构模板；运行位 `/root/workspace/aiyayi-launcher/` 继续在跑，同步方向=运行位 → 仓）。
 
+配置键说明（v0.4.1）：`remote_hosts` 键保留=APP 同步通道数据落点；`instance_port_actual` 为动态端口回写键（首选端口被占自动换随机口时由 launcher 写回，勿手填）；面板端口动态化走 `panel-port.json` 双份记账（launcher 目录 + /sdcard/1/dsh/，随机回退时写入），APK 侧动态读取发现实际端口。
+
 二期 APK 工程源码入仓 `apk/`（src / res / AndroidManifest.xml / build.sh / README）；**APK 编译产物不进源码仓**（二进制膨胀仓库）。APK 分发：本机装机包放 `/sdcard/Download/DSH-Go/`，将来按需上两端（gitcode/gitee）Release 页。
 
 ## ★ 红线（不可违反）

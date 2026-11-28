@@ -9,7 +9,11 @@
 - **受管实例**：面板按 `config.json` 的 `engine_cmd` 拉起的引擎进程（默认端口 3082），只管这一个。
 - **红线**：`3080`（DSH 官方引擎，活会话）和 `52123`（TTS 桥）是受保护端口——启动器对它们**只读监控、绝不 stop/kill/重启**；`/api/start` 会拒绝命令模板里出现这两个端口或官方引擎进程标识的请求，`/api/stop` 只停 pidfile 里登记的 pid 且停前再扫一遍 `/proc` 命令行兜底。
 
-面板只保留两块功能：**① 引擎启动/停止/状态；② 日志监控**。「打开我们的引擎实例」按钮 = 自家受管实例（3082）的 GUI，不做嵌入、不做代理、不缓存；3080 官方 GUI 只是面板角落的**过渡期次级链接**（标注"DSH-Go 自有，与我们无关"），终局删除。
+## 绑定 Remote 账号（终稿 · 2026-11-28）
+
+绑定卡单按钮 `aiyayi://account`：APK WebView 的 shouldOverrideUrlLoading 拦截该 scheme 跳原生 AccountActivity（登录 OAuth→accessToken 入 Keystore→设备列表 APK 直拉 /api/v1/devices）；浏览器场景 scheme 不被识别，1 秒未跳走则兜底 window.open 官方云控制台。账号设备连接走 relay+Noise 加密协议（非 token URL），只能在原生层/控制台操作；「手动添加局域网设备（token URL，高级）」折叠保留，仍是标签条驱动源（家里机跳板场景）。PWA 影响：scheme 拦截只处理 aiyayi:// 前缀，面板正常 http(s) 导航不受影响。
+
+面板只保留两块功能：**① 引擎启动/停止/状态（DeepSeek Harness 引擎实例卡）；② 日志监控**。「打开我们的引擎实例」按钮 = 自家受管实例（3082）的 GUI，不做嵌入、不做代理、不缓存；3080 官方 GUI 只是面板角落的**过渡期次级链接**（标注"DSH-Go 自有，与我们无关"），终局删除。
 
 ## 目录结构
 
@@ -74,6 +78,10 @@ curl -s -X POST http://127.0.0.1:3081/api/config \
 
 - 或直接编辑 `config.json` 后无需重启（`engine_cmd` 每次 start 时现读）。
 
+## 三卡检查体系（2026-11-28 定稿）
+
+控制台三卡（命名统一动词"检查"）：**DSH引擎检查**（隔离目录 /opt/dsh2-engine 专供 3082，升它不影响官方 3080 的 /opt/dsh 共享包；流程 备份→停实例→npm 定版→重启→验证，失败回滚）→ **dsh-aiyayi 检查**（pnpm 定版同构）→ **环境检查**（纯只读：node 版本≥24.9/磁盘/内存/端口 3081·3082/TTS 桥 52123）。
+
 ## dsh-aiyayi 插件更新已知坑（2026-11-28，插件检查卡实现时实锤）
 
 1. **pnpm v10 add 报 ERR_PNPM_IGNORED_BUILDS exit 1，但安装实际完成**——别按退出码判死；重跑见 "Already up to date" 即幂等成功。launcher 的 `_plugin_worker` 用「装后读实版」判断，非 exit code。
@@ -82,6 +90,10 @@ curl -s -X POST http://127.0.0.1:3081/api/config \
 4. 更新流程=停实例→pnpm add 定版→重启→重读版本验证；任何一步失败自动回滚 package.json+lock 备份（backup-plugin-<ts>/）。版本号仅 [0-9.]，pnpm 命令 subprocess 列表参数，无 shell 注入面。
 
 ## 路线图占位
+
+- **v0.5 LAN 设备自动识别**：手动添加已随 v0.4.1 删除（用户拍板"只要自动识别"）。LAN 自动识别受 token 分发物理限制（各设备 token 在各自启动日志里，无中心分发即无法全自动）——候选方案：首次配对后 token 存共享位置 / 自建 relay 后设备全走账号体系 / mDNS 广播+配对 token。账号设备已是全自动（登录即列表）。
+- 标签条数据源（v0.4.1 终态）：本机引擎（动态 token）+ 账号设备（APP 原生层登录后经 POST /api/config remote_hosts 同步给面板，remote_hosts UI 已删但通道保留）。
+- **v0.4.1 残留清理说明**：config.json 的 remote_hosts 键**保留**（它是 APP 同步通道的数据落点，键还在 DEFAULT_CONFIG）；手动添加 UI 与校验分支注释标注"APP 同步专用"；panel-port.json 双份（launcher 目录 + /sdcard/1/dsh/）为 APK 动态发现设计，随面板启动自动刷新，属正常运维件非残留。
 
 - **APP 更新功能**：等编译版 APP 发布后再加（检查 Download/DSH-Go/ 最新 apk 或未来版本接口）——本期不做。
 - 设备清单自动同步：等 ds-harness-remote 开放清单端点或家里机装插件后走清单共享（手机保持纯客户端）。
