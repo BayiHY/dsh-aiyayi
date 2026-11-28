@@ -25,11 +25,13 @@ public class AdbManager {
         public Boolean wirelessDebugging; // null = unknown (API 36+)
         public String lastError = "";
         public long lastAliveTs;
+        public String addr = ""; // v0.4.3: 已连接端点 host:port（未连接为空）
     }
 
     private final Context context;
     private final AdbKeyStore keys;
     private final File pairedFlag;
+    private final android.content.SharedPreferences prefs; // "adb"：auto 开关 + 上次成功地址缓存
     private final Object guard = new Object();
 
     private AdbMdns connectMdns;
@@ -41,6 +43,7 @@ public class AdbManager {
     private volatile boolean transportAlive = false;
     private volatile Status lastStatus = new Status();
     private volatile long lastAliveTs = 0;
+    private volatile String connectedAddr = "";
 
     public AdbManager(Context context) {
         this.context = context.getApplicationContext();
@@ -48,6 +51,7 @@ public class AdbManager {
         File dir = new File(this.context.getFilesDir(), "phone-adb");
         if (!dir.exists()) dir.mkdirs();
         this.pairedFlag = new File(dir, "paired");
+        this.prefs = this.context.getSharedPreferences("adb", Context.MODE_PRIVATE);
         refreshWirelessDebugging();
     }
 
@@ -72,9 +76,24 @@ public class AdbManager {
         s.connected = transportAlive && wantConnection.get();
         s.wirelessDebugging = wirelessDebugging();
         s.lastAliveTs = lastAliveTs;
+        s.addr = connectedAddr;
         Status l = lastStatus;
         s.lastError = l == null ? "" : l.lastError;
         return s;
+    }
+
+    /** 保活模式：tls=mDNS 无线调试；classic5555=adbd 经典 TCP 5555（重启手机失效）。 */
+    public String keepMode() { return prefs.getString("mode", "tls"); }
+
+    private void setKeepMode(String mode) {
+        prefs.edit().putString("mode", mode).apply();
+    }
+
+    /** 上次成功连接的地址（prefs 缓存，"host:port" 或空）。 */
+    public String lastAddr() {
+        String h = prefs.getString("lastHost", "");
+        int p = prefs.getInt("lastPort", -1);
+        return (h.isEmpty() || p <= 0) ? "" : h + ":" + p;
     }
 
     /** mDNS discovery of _adb-tls-connect._tcp; callback stores the newest endpoint. */
@@ -119,8 +138,14 @@ public class AdbManager {
         t.start();
     }
 
-    /** One connect attempt: cached mDNS port first, autoConnect fallback, manual port override. */
-    public boolean connectOnce(int manualPort) {
+    /**
+     * One connect attempt. v0.4.3 双模式：
+     *  - classic5555：直连缓存/手动 host:port（adbd 经典 TCP，无线调试关了也活着）；
+     *  - tls（默认）：mDNS 缓存端点 → autoConnect 兜底 → 手动地址兜底。
+     *    手动路径不再硬编码 127.0.0.1——本机 adbd 只监听 wlan0（2026-11-28 实测口径），
+     *    回环连不上，必须用真实 wlan0 IP。
+     */
+    public boolean connectOnce(String manualAddr, int manualPort) {
         if (!wantConnection.get()) return false;
         if (!pairedFlag.exists()) {
             lastStatus.lastError = "notPaired";
@@ -131,20 +156,46 @@ public class AdbManager {
             m.disconnect();
         } catch (Exception ignore) {}
         boolean ok = false;
+        String usedHost = null;
+        int usedPort = -1;
         try {
-            if (manualPort > 0) {
-                ok = m.connect("127.0.0.1", manualPort);
-            } else if (mdnsAddress != null && mdnsPort > 0) {
-                ok = m.connect(mdnsAddress.getHostAddress(), mdnsPort);
-                if (!ok) {
-                    // Port rotated: discard cache and rediscover.
-                    mdnsAddress = null;
-                    mdnsPort = -1;
-                    m.disconnect();
-                    ok = m.autoConnect(context, TimeUnit.SECONDS.toMillis(8));
+            if ("classic5555".equals(keepMode())) {
+                String[] hp = splitHostPort(manualAddr, manualPort,
+                        prefs.getString("lastHost", ""), prefs.getInt("lastPort", 5555));
+                usedHost = hp[0];
+                usedPort = Integer.parseInt(hp[1]);
+                if (usedHost.isEmpty()) {
+                    lastStatus.lastError = "noAddress";
+                } else {
+                    ok = m.connect(usedHost, usedPort);
                 }
             } else {
-                ok = m.autoConnect(context, TimeUnit.SECONDS.toMillis(8));
+                if (mdnsAddress != null && mdnsPort > 0) {
+                    usedHost = mdnsAddress.getHostAddress();
+                    usedPort = mdnsPort;
+                    ok = m.connect(usedHost, usedPort);
+                    if (!ok) {
+                        // Port rotated: discard cache and rediscover.
+                        mdnsAddress = null;
+                        mdnsPort = -1;
+                        usedHost = null; usedPort = -1;
+                        m.disconnect();
+                        ok = m.autoConnect(context, TimeUnit.SECONDS.toMillis(8));
+                    }
+                } else {
+                    ok = m.autoConnect(context, TimeUnit.SECONDS.toMillis(8));
+                }
+                if (!ok && manualAddr != null && !manualAddr.trim().isEmpty()) {
+                    // 手动兜底：真实 IP（不能用回环，adbd 不监听 127.0.0.1）
+                    String[] hp = splitHostPort(manualAddr, manualPort, "", -1);
+                    String h = hp[0];
+                    int p = Integer.parseInt(hp[1]);
+                    if (!h.isEmpty() && p > 0) {
+                        m.disconnect();
+                        ok = m.connect(h, p);
+                        if (ok) { usedHost = h; usedPort = p; }
+                    }
+                }
             }
         } catch (Exception e) {
             ok = false;
@@ -154,11 +205,35 @@ public class AdbManager {
         if (transportAlive) {
             lastAliveTs = System.currentTimeMillis();
             lastStatus.lastError = "";
+            connectedAddr = (usedHost != null && usedPort > 0)
+                    ? usedHost + ":" + usedPort : "";
+            if (!connectedAddr.isEmpty()) {
+                prefs.edit().putString("lastHost", usedHost)
+                        .putInt("lastPort", usedPort).apply();
+            }
+        } else {
+            connectedAddr = "";
         }
         return transportAlive;
     }
 
-    public boolean connectOnce() { return connectOnce(0); }
+    public boolean connectOnce() { return connectOnce(null, 0); }
+
+    /** "host" / "host:port" / (host,port) 归一：显式 port 缺省时用 defPort。 */
+    private static String[] splitHostPort(String addr, int port, String fallbackHost, int fallbackPort) {
+        String host = addr == null ? "" : addr.trim();
+        int p = port;
+        if (host.contains(":")) {
+            int i = host.lastIndexOf(':');
+            try {
+                p = Integer.parseInt(host.substring(i + 1));
+                host = host.substring(0, i);
+            } catch (Exception ignore) { /* 冒号后不是数字：整体当 host */ }
+        }
+        if (host.isEmpty()) host = fallbackHost == null ? "" : fallbackHost.trim();
+        if (p <= 0) p = fallbackPort;
+        return new String[]{host, String.valueOf(p)};
+    }
 
     public void disconnectTransport() {
         transportAlive = false;
@@ -200,12 +275,16 @@ public class AdbManager {
         return out.toString();
     }
 
-    /** Pairing with a 6-digit code; optional manual port (design doc 4.2 pair flow). */
-    public boolean pair(String code, Integer port) {
+    /** Pairing with a 6-digit code; host:port 可手动（design doc 4.2 pair flow）。
+     *  v0.4.3 修：手动路径原硬编码 127.0.0.1——本机 adbd 只监听 wlan0（2026-11-28 实测），
+     *  回环配对永远失败；现在显式传 host:port。 */
+    public boolean pair(String code, Integer port) { return pair(code, null, port); }
+
+    public boolean pair(String code, String host, Integer port) {
         if (code == null || !code.matches("\\d{6}")) return false;
         try {
             Integer target = port;
-            InetAddress host = null;
+            InetAddress foundHost = null;
             if (target == null) {
                 // Discover the pairing service on demand.
                 final Object[] found = new Object[2];
@@ -226,10 +305,12 @@ public class AdbManager {
                 }
                 runQuietly(new Runnable() { @Override public void run() { pairMdns.stop(); } });
                 if (found[1] == null) { lastStatus.lastError = "pairingPortMissing"; return false; }
-                host = (InetAddress) found[0];
+                foundHost = (InetAddress) found[0];
                 target = (Integer) found[1];
             }
-            boolean ok = manager().pair(host == null ? "127.0.0.1" : host.getHostAddress(), target, code);
+            String pairHost = host != null && !host.trim().isEmpty() ? host.trim()
+                    : (foundHost != null ? foundHost.getHostAddress() : "127.0.0.1");
+            boolean ok = manager().pair(pairHost, target, code);
             if (ok) {
                 try { new FileOutputStream(pairedFlag).write("ok".getBytes("UTF-8")); } catch (Exception ignore) {}
                 try { android.system.Os.chmod(pairedFlag.getPath(), 0600); } catch (Exception ignore) {}
@@ -239,6 +320,29 @@ public class AdbManager {
             return ok;
         } catch (Exception e) {
             lastStatus.lastError = "pairing:" + e.getClass().getSimpleName();
+            return false;
+        }
+    }
+
+    /**
+     * v0.4.3 保活分支（用户实测点名的永续需求）：经**当前已连接**的 TLS 会话向 adbd 发
+     * "tcpip:5555" 服务请求，adbd 转经典 TCP 监听 5555——此后无线调试开关关掉也保持连接。
+     * 重启手机失效需重新激活（adbd 恢复 USB 模式），卡片文案如实写此边界。
+     */
+    public boolean tcpipActivate(int port) {
+        try {
+            if (!transportAlive) {
+                lastStatus.lastError = "notConnected";
+                return false;
+            }
+            io.github.muntashirakon.adb.AdbStream st = manager().openStream("tcpip:" + port);
+            // adbd 收到 tcpip: 会回 "restarting in TCP mode port: 5555" 然后关流（重启 adbd）
+            byte[] buf = new byte[256];
+            try { st.openInputStream().read(buf); } catch (Exception ignore) {}
+            try { st.close(); } catch (Exception ignore) {}
+            return true;
+        } catch (Exception e) {
+            lastStatus.lastError = "tcpip:" + e.getClass().getSimpleName();
             return false;
         }
     }

@@ -101,6 +101,7 @@ public class PhoneBridgeServer {
         m.put("wirelessDebugging", s.wirelessDebugging);
         m.put("lastError", s.lastError);
         m.put("lastAliveTs", s.lastAliveTs);
+        m.put("addr", s.addr); // v0.4.3：已连接端点 host:port（未配对/未连接也照常落盘）
         m.put("bridgeRunning", running);
         BridgeConfig.writeAll(context, "status.json", Json.write(m) + "\n");
     }

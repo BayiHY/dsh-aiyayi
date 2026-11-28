@@ -51,10 +51,11 @@ public class AdbKeepService extends Service {
         startForegroundCompat();
         acquireWakeLock();
         bridge.start();
-        if (adb.status().paired) {
-            adb.enable();
-            startFallbackLoop();
-        }
+        // v0.4.3 修（11-28 19:19 设计缺口）：原来只在已配对时才起循环——未配对手机
+        // status.json 永不落盘，proot 读不到健康度。现在无条件起循环（循环内自判
+        // notPaired 只写状态不重试连接），配对与否都有心跳状态文件。
+        startFallbackLoop();
+        bridge.writeStatus();
         registerNetworkCallback();
         AuditLog.write("_service", "created", "", "started", null, 0);
     }
@@ -108,7 +109,9 @@ public class AdbKeepService extends Service {
                 try {
                     long now = System.currentTimeMillis();
                     boolean alive = adb.status().connected;
-                    if (!alive && adb.isEnabled() && now >= nextAttempt) {
+                    if (!alive && adb.isEnabled() && adb.status().paired && now >= nextAttempt) {
+                        // v0.4.3：enable() 由配对/卡片触发，循环只负责已启用者的重连
+                        //（connectOnce 模式分支内选 tls mDNS 或 classic5555 缓存地址）
                         boolean ok = adb.connectOnce();
                         // 5s backoff after failure (PrivilegedKeepState.kt:74), else 30s cadence.
                         nextAttempt = now + (ok ? FALLBACK_INTERVAL_MS : FAIL_BACKOFF_MS);

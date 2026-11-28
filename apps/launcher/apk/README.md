@@ -34,6 +34,7 @@ DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎�
 | v0.4.0 | P1：serverUrl 可配置 + providers 动态登录方式 + 解析失败落盘 | 3.81 MB |
 | v0.4.1 | 授权"成功无状态"根修（localStorage 收割）+ 删悬浮账号按钮 | 3.81 MB |
 | v0.4.2 | 删邮箱密码登录（认证只留知乎 OAuth 扫码）+ 绑定状态行 + 悬浮「朗读」按钮 | 3.81 MB |
+| v0.4.3 | ADB 配置卡落地（配对/连接/自动重连/状态行）+ tcpip 5555 保活 + status.json 常写修复 | 3.81 MB |
 
 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
 
@@ -174,6 +175,34 @@ UI 线程调（后台线程调 WebView 方法会崩）。
 级核对：auth/login、邮箱密码表单串、doLogin/buildLogin/showLoginError 零残留，OAuth 链路
 类与字符串齐全；dex 中 password 字样仅剩 bouncycastle 库常量，与登录无关）；签名证书
 SHA-256 与 v0.4.1 一致（覆盖安装兼容）。运行时验证等用户装机实测。
+
+## v0.4.3：ADB 配置卡落地 + 5555 保活分支（2026-11-29，夜班第二批）
+
+用户实测反馈"ADB 配置在 APP 里没实现"——v0.2.x 的 ADB 栈（AdbKeepService FGS/AdbManager
+pair+connect+30s 兜底循环/AdbKeyStore 身份自管）一直在，缺的是 UI 入口与几处缺口。本批补 UI、
+不重造：
+
+1. **MainActivity 加「ADB 调试」卡**（左下角，WebView 壳层悬浮，不动 AccountActivity 的旧卡）：
+   状态行（读 AdbKeepService.sharedAdb 实时快照：未配对/已配对·待连/已连接 host:port，
+   附无线调试开关态与 lastError，3s 节拍刷新）；「配对」弹窗（IP:配对端口+6 位码，端口留空
+   走 mDNS _adb-tls-pairing 自动发现）；「一键连接」（手动地址可空=自动链）；「自动重连」
+   开关（prefs "adb/auto"，默认开，enable/disable AdbManager）；手动地址输入框。
+2. **AdbManager 补缺口**：
+   - 手动 connect/pair 原硬编码 127.0.0.1——本机 adbd 只监听 wlan0（2026-11-28 实测口径），
+     回环永远失败。改 connectOnce(manualAddr, manualPort) + pair(code, host, port)，支持
+     真实 IP；地址归一 splitHostPort（"host" / "host:port" 两形态）。
+   - **上次成功地址缓存**：连上即写 prefs "adb/lastHost"+"lastPort"，下次连接优先用。
+   - **保活模式双分支**：prefs "adb/mode" = tls（默认，mDNS 无线调试）/ classic5555；
+     tcpipActivate(port) 经**当前已连接会话**发 "tcpip:5555" 服务请求，adbd 转经典 TCP 监听，
+     无线调试开关关掉也保持连接。**重启手机失效需重新激活**（adbd 回 USB 模式）——卡片文案
+     如实写此边界，不承诺永活；MIUI 划卡 force-stop 会停保活，重开即可。
+3. **status.json 常写修复（11-28 19:19 设计缺口）**：原来 onCreate 只在已配对时才起 30s
+   兜底循环——未配对手机状态文件永不落盘，proot 读不到健康度。现在无条件起循环+立即写一次
+   （循环内自判 notPaired 只写状态不重试连接）；writeStatus 增加 addr 字段（已连接端点）。
+
+验证深度：静态三绿 + dex 字节级 ALL-GREEN（v0.4.2 删除项零回流 + v0.4.3 新增串全在 +
+签名证书 SHA-256 三版一致）；tcpip:5555 真机端点活性已由 proot 侧 mc_adb 连通坐实
+（192.168.0.106:5555 state=device）。运行时验证（APP 内配对/连接/保活切换）等用户装机实测。
 
 ### v0.3.2 候选
 - Custom Tab 深链回调 OAuth（省轮询）；

@@ -3,9 +3,12 @@ package com.aiyayi.launcher;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.Window;
 import android.webkit.WebResourceRequest;
@@ -123,6 +126,23 @@ public class MainActivity extends Activity {
         });
         root.addView(ttsBtn);
 
+        // v0.4.3: ADB 调试卡（用户实测反馈"ADB 配置在 APP 里没实现"）——
+        // 状态/配对/连接/自动重连/5555 保活全入口收进这张卡。
+        FrameLayout.LayoutParams abcp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        abcp.bottomMargin = dp(24);
+        abcp.leftMargin = dp(16);
+        root.addView(buildAdbCard(), abcp);
+
+        // ADB 卡状态行节拍刷新（连接由后台线程建立，快照会变；3s 足够）
+        adbUiHandler.postDelayed(adbCardTick = new Runnable() {
+            @Override public void run() {
+                updateAdbCard();
+                adbUiHandler.postDelayed(adbCardTick, 3000);
+            }
+        }, 3000);
+
         // v0.2: bring up the resident keep service (FGS) with the panel (design doc 4.2).
         startKeepService();
         requestNotifications();
@@ -234,6 +254,293 @@ public class MainActivity extends Activity {
         return box;
     }
 
+    // ---------- v0.4.3 ADB 调试卡 ----------
+
+    private TextView adbStatus;
+    private TextView adbPairMsg;
+    private android.widget.EditText adbPairInput;
+    private android.widget.EditText adbConnInput;
+    private android.widget.Switch adbAuto;
+    private android.widget.Switch adbKeep5555;
+    private Handler adbUiHandler;
+    private Runnable adbCardTick;
+
+    /** 卡片 UI：状态行 + 配对行 + 连接行 + 自动重连开关 + 5555 保活开关。
+     *  文案边界（如实，不承诺永活）：MIUI 划卡 force-stop 会杀常驻；5555 保活重启手机失效。 */
+    private LinearLayout buildAdbCard() {
+        adbUiHandler = new Handler(Looper.getMainLooper());
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xE6182031);
+        bg.setCornerRadius(dp(6));
+        card.setBackground(bg);
+        int p = dp(10);
+        card.setPadding(p, p, p, p);
+
+        TextView cap = new TextView(this);
+        cap.setText("ADB 调试（本机无线调试）");
+        cap.setTextColor(Color.WHITE);
+        cap.setTextSize(13);
+        cap.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(cap);
+
+        adbStatus = new TextView(this);
+        adbStatus.setTextColor(Color.parseColor("#AAAAAA"));
+        adbStatus.setTextSize(11);
+        adbStatus.setPadding(0, dp(4), 0, dp(4));
+        card.addView(adbStatus);
+
+        // 手动连接地址（可空：空=mDNS/缓存地址自动链；填 IP:端口=直接连）
+        adbConnInput = new android.widget.EditText(this);
+        adbConnInput.setHint("手动连接 IP:端口（可空）");
+        adbConnInput.setTextColor(Color.WHITE);
+        adbConnInput.setHintTextColor(Color.parseColor("#666666"));
+        adbConnInput.setTextSize(11);
+        adbConnInput.setSingleLine(true);
+        adbConnInput.setPadding(dp(6), 0, dp(6), 0);
+        card.addView(adbConnInput);
+
+        // 配对行：IP:配对端口 + 6 位码（弹窗收两个输入）
+        adbPairMsg = new TextView(this);
+        adbPairMsg.setTextColor(Color.parseColor("#3DDC84"));
+        adbPairMsg.setTextSize(11);
+        adbPairMsg.setPadding(0, dp(2), 0, 0);
+        adbPairMsg.setVisibility(View.GONE);
+        LinearLayout pairRow = new LinearLayout(this);
+        pairRow.setOrientation(LinearLayout.HORIZONTAL);
+        pairRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button pairBtn = new Button(this);
+        pairBtn.setText("配对");
+        pairBtn.setTextColor(Color.WHITE);
+        pairBtn.setTextSize(11);
+        pairBtn.setPadding(dp(8), 0, dp(8), 0);
+        pairBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showPairDialog(); }
+        });
+        Button connBtn = new Button(this);
+        connBtn.setText("一键连接");
+        connBtn.setTextColor(Color.WHITE);
+        connBtn.setTextSize(11);
+        connBtn.setPadding(dp(8), 0, dp(8), 0);
+        connBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { adbConnectManual(); }
+        });
+        pairRow.addView(pairBtn);
+        pairRow.addView(connBtn);
+        card.addView(pairRow);
+        card.addView(adbPairMsg);
+
+        // 自动重连开关（默认开；开=enable AdbManager，走 mDNS/缓存地址重连链）
+        adbAuto = new android.widget.Switch(this);
+        adbAuto.setText("自动重连");
+        adbAuto.setTextColor(Color.WHITE);
+        adbAuto.setTextSize(11);
+        adbAuto.setChecked(getSharedPreferences("adb", MODE_PRIVATE).getBoolean("auto", true));
+        adbAuto.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                getSharedPreferences("adb", MODE_PRIVATE).edit().putBoolean("auto", on).apply();
+                AdbManager m = AdbKeepService.sharedAdb;
+                if (m == null) { updateAdbCard(); return; }
+                if (on) m.enable(); else m.disable();
+                updateAdbCard();
+            }
+        });
+        card.addView(adbAuto);
+
+        // 保活 5555 开关：TLS 已连接时把 adbd 切到经典 TCP 5555（重启手机失效，如实标注）
+        adbKeep5555 = new android.widget.Switch(this);
+        adbKeep5555.setText("保活模式 tcpip 5555");
+        adbKeep5555.setTextColor(Color.WHITE);
+        adbKeep5555.setTextSize(11);
+        String mode = getSharedPreferences("adb", MODE_PRIVATE).getString("mode", "tls");
+        adbKeep5555.setChecked("classic5555".equals(mode));
+        adbKeep5555.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                handleKeep5555(on);
+            }
+        });
+        card.addView(adbKeep5555);
+
+        TextView foot = new TextView(this);
+        foot.setText("5555 保活重启手机失效；MIUI 划卡会停保活，重新打开即可");
+        foot.setTextColor(Color.parseColor("#777777"));
+        foot.setTextSize(9);
+        foot.setPadding(0, dp(2), 0, 0);
+        card.addView(foot);
+
+        updateAdbCard();
+        return card;
+    }
+
+    /** 配对弹窗：地址(IP:配对端口，可只填端口走 mDNS)+6 位码，后台线程跑 pair。 */
+    private void showPairDialog() {
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).create();
+        dlg.setTitle("ADB 配对");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = dp(16);
+        box.setPadding(p, dp(8), p, 0);
+        final android.widget.EditText addr = new android.widget.EditText(this);
+        addr.setHint("手机 IP:配对端口（留空自动发现）");
+        addr.setSingleLine(true);
+        final android.widget.EditText code = new android.widget.EditText(this);
+        code.setHint("6 位配对码");
+        code.setSingleLine(true);
+        box.addView(addr);
+        box.addView(code);
+        dlg.setButton(android.app.AlertDialog.BUTTON_POSITIVE, "配对",
+                new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        final String a = addr.getText().toString().trim();
+                        final String c = code.getText().toString().trim();
+                        String host = a;
+                        Integer port = null;
+                        if (a.contains(":")) {
+                            int i = a.lastIndexOf(':');
+                            try { port = Integer.valueOf(a.substring(i + 1)); } catch (Exception ig) {}
+                            host = a.substring(0, i);
+                        } else if (!a.isEmpty()) {
+                            try { port = Integer.valueOf(a); host = null; } catch (Exception ig) {}
+                        }
+                        final Integer fPort = port;
+                        final String fHost = host;
+                        pairInBackground(fHost, fPort, c);
+                    }
+                });
+        dlg.setButton(android.app.AlertDialog.BUTTON_NEGATIVE, "取消",
+                (android.content.DialogInterface.OnClickListener) null);
+        dlg.show();
+    }
+
+    private void pairInBackground(final String host, final Integer port, final String code) {
+        final AdbManager m = AdbKeepService.sharedAdb;
+        if (m == null) { setAdbPairMsg("服务未运行：稍候重试", false); return; }
+        setAdbPairMsg("配对中…", false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final boolean ok = m.pair(code, host, port);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (ok) {
+                            setAdbPairMsg("配对成功，连接中…", false);
+                            m.enable();
+                            // 5555 保活开着：TLS 连上后立即激活经典 TCP（进入保活分支）
+                            if (adbKeep5555 != null && adbKeep5555.isChecked()) {
+                                activateTcpip5555(m);
+                            }
+                            updateAdbCard();
+                        } else {
+                            AdbManager.Status s = m.status();
+                            setAdbPairMsg("配对失败：" + (s.lastError.isEmpty() ? "码或端口不对" : s.lastError), true);
+                        }
+                    }
+                });
+            }
+        }, "aiyayi-pair").start();
+    }
+
+    /** 一键连接：输入框有地址用手动，空则走 mDNS/缓存地址自动链。 */
+    private void adbConnectManual() {
+        final AdbManager m = AdbKeepService.sharedAdb;
+        if (m == null) { setAdbPairMsg("服务未运行：稍候重试", false); return; }
+        if (!m.status().paired) { setAdbPairMsg("未配对：先点「配对」", true); return; }
+        final String input = adbConnInput == null ? "" : adbConnInput.getText().toString().trim();
+        setAdbPairMsg("连接中…", false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String host = input;
+                int port = 0;
+                if (input.contains(":")) {
+                    int i = input.lastIndexOf(':');
+                    try { port = Integer.parseInt(input.substring(i + 1)); } catch (Exception ig) { port = 0; }
+                    host = input.substring(0, i);
+                }
+                final boolean ok = m.connectOnce(host, port);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        setAdbPairMsg(ok ? "已连接" : "连接失败，看状态行", false);
+                        updateAdbCard();
+                    }
+                });
+            }
+        }, "aiyayi-connect").start();
+    }
+
+    /** 保活 5555 开关处理：开=记模式+已连接则立即激活；关=回 tls 模式（不断现有连接）。 */
+    private void handleKeep5555(boolean on) {
+        AdbManager m = AdbKeepService.sharedAdb;
+        getSharedPreferences("adb", MODE_PRIVATE).edit()
+                .putString("mode", on ? "classic5555" : "tls").apply();
+        if (m == null) return;
+        if (on) {
+            activateTcpip5555(m);
+        } else {
+            // 关保活：adbd 回 USB/TLS 模式需要 root/USB 才能发 usb:——这里只切本端模式，
+            // adbd 侧 5555 监听保持到手机重启；重连走 tls 分支即可。
+            setAdbPairMsg("已切回无线调试模式（adbd 5555 监听保留到重启）", false);
+        }
+    }
+
+    /** 经已连接会话发 tcpip:5555，然后切模式重连到经典 TCP。 */
+    private void activateTcpip5555(final AdbManager m) {
+        if (!m.status().connected) {
+            setAdbPairMsg("5555 保活：需先连接（TLS 或 USB）再激活", true);
+            return;
+        }
+        setAdbPairMsg("正在把 adbd 切到 tcpip 5555…", false);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final boolean ok = m.tcpipActivate(5555);
+                if (ok) {
+                    // adbd 重启监听需要一两秒；切模式后经 5555 重连
+                    try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                    getSharedPreferences("adb", MODE_PRIVATE).edit()
+                            .putString("mode", "classic5555").apply();
+                    m.connectOnce(lastAdbAddr(m), 5555);
+                }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        setAdbPairMsg(ok ? "5555 保活已激活（重启手机失效）" : "激活失败（看状态行）", !ok);
+                        updateAdbCard();
+                    }
+                });
+            }
+        }, "aiyayi-tcpip").start();
+    }
+
+    private String lastAdbAddr(AdbManager m) {
+        String a = m.lastAddr();
+        return a.isEmpty() ? "192.168.0.106" : a.split(":")[0];
+    }
+
+    private void setAdbPairMsg(String s, boolean isErr) {
+        if (adbPairMsg == null) return;
+        adbPairMsg.setTextColor(isErr ? Color.parseColor("#FF5C5C") : Color.parseColor("#3DDC84"));
+        adbPairMsg.setText(s);
+        adbPairMsg.setVisibility(View.VISIBLE);
+    }
+
+    /** 状态行：读 sharedAdb 实时快照（未配对/已配对未连/已连接 host:port）。 */
+    private void updateAdbCard() {
+        if (adbStatus == null) return;
+        AdbManager m = AdbKeepService.sharedAdb;
+        if (m == null) {
+            adbStatus.setText("状态：服务未运行（通知栏「断开」或 force-stop 后如此）");
+            return;
+        }
+        AdbManager.Status s = m.status();
+        StringBuilder b = new StringBuilder("状态：");
+        if (s.connected) b.append("已连接 ").append(s.addr);
+        else if (s.paired) b.append("已配对·待连");
+        else b.append("未配对");
+        Boolean wd = s.wirelessDebugging;
+        if (wd != null) b.append(wd ? " · 无线调试开" : " · 无线调试关");
+        if (s.lastError != null && !s.lastError.isEmpty()) b.append(" · ").append(s.lastError);
+        adbStatus.setText(b.toString());
+    }
+
     private void showError() {
         mErrorView.setVisibility(View.VISIBLE);
     }
@@ -318,6 +625,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (adbUiHandler != null && adbCardTick != null) adbUiHandler.removeCallbacks(adbCardTick);
         if (mWebView != null) mWebView.destroy();
         super.onDestroy();
     }
