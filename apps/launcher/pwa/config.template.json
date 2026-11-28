@@ -1,0 +1,21 @@
+{
+  "engine_cmd": "<受管实例启动命令；需含 --host 127.0.0.1、独立 DSH_HOME 与 --port <instance_port>，且不得包含受保护端口 3080/52123>",
+  "instance_port": 3082,
+  "panel_port": 3081,
+  "dsh_url": "http://127.0.0.1:3082",
+  "exec_enabled": false,
+  "env_whitelist": [
+    "LANG",
+    "PATH",
+    "HOME",
+    "TERM",
+    "TMPDIR",
+    "DSH_HOME",
+    "NODE_OPTIONS"
+  ],
+  "env": {
+    "DSH_HOME": "<受管实例独立的 DSH_HOME 路径，与官方引擎实例隔离>",
+    "NODE_OPTIONS": "<node 启动参数，例如 --dns-result-order=ipv4first --max-old-space-size=512>"
+  },
+  "remote_hosts": []
+}

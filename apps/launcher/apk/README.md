@@ -1,26 +1,219 @@
-# apk/ — 二期规格占位：Android WebView 壳 APP
+# 娅伊面板（com.aiyayi.launcher）
 
-## 定位
+DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎用官方 `@deepseek-ai/dsh`，
+壳/面板/操控服务全自有。
 
-Android WebView 壳，唯一入口界面 = launcher 面板（`127.0.0.1:3081`）。
+## 产品定位
 
-## 功能按钮（全部）
+**娅伊面板 = "DSH-Go 蒸馏版"**：引擎用官方 @deepseek-ai/dsh，壳/面板/操控服务全自有。
 
-- 启动 / 停止引擎
-- 看日志
-- 跳转打开 DSH 页面：`ACTION_VIEW` intent 交给系统浏览器，打开 `127.0.0.1:3080`
+【引擎获取三级探测（未来模块，v0.3+）】
+1. **探测已有安装**：依次探测 `/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js` 存在性
+   （以及其他已知安装位）→ 有则复用，起实例只指定 `--port` 与独立 `DSH_HOME`；
+2. **有 proot+node（>=24.9）但无引擎**：bootstrap = `npm i @deepseek-ai/dsh` 到 DSH-Go 同款
+   默认目录布局（`/opt/dsh`），registry 用 npmmirror；
+3. **全新设备（无 proot/node）**：完整自举 = DSH-Go 首跑初始化逻辑的蒸馏复刻
+   （检查单文档另出：`/sdcard/1/dsh/docs/202611281650-DSH-Go首跑初始化环境逻辑.md`，
+   写好后在此链接），这是终局形态。
 
-**不嵌 DSH 界面**——壳只管引擎启动与日志监控，DSH 页面一律走系统 Chrome。
+**版本边界声明**：v0.2 的 APK **不含引擎也不含 proot/node**——它依赖 DSH-Go 提供的 proot
+环境（面板 3081 也在里面）。蒸馏版完全独立自举是终局路线，不是当前版本的承诺。
 
-## 权限
+## 版本
 
-- `INTERNET`
-- `FOREGROUND_SERVICE`（保活面板服务）
+| 版本 | 内容 | 大小 |
+|---|---|---|
+| v0.1 | 纯 WebView 壳（工具链验证） | 16.5 KB |
+| v0.2 | 壳 + ADB 保活 + 本地桥 + 动词集 v1 | 3.7 MB（**装机闪退，见事故记录**） |
+| v0.2.1 | v0.2 + FGS type 崩溃修复 + 崩溃日志兜底 + 错误页文案修正 | 3.7 MB |
+| v0.2.2 | 装机运行版（父会话侧同源构建） | 3.79 MB |
+| v0.3.0 | + 账号登录 + 设备列表（原生 AccountActivity，console API） | 3.80 MB |
+| v0.3.1 | + 知乎 OAuth 轮询流 + ADB 绑定卡（本 APP 服务管理） | 3.81 MB |
 
-## 参考项目
+交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
 
-DSH-Go 源码仓：App 侧 WebView 壳 + proot 拉起机制（考古进行中）。
+## v0.3.0：账号登录 + 设备列表（装机联调第一层）
 
-## 编译环境
+### 规格
+- **AccountActivity**（原生，非 WebView）：登录页（邮箱+密码+错误行）↔ 设备列表页（TokenStore 有 token 即列表态）自动切换；退出登录清 token。
+- **ApiClient**：base `https://dsh.r2049.cn`；POST `/api/v1/auth/login`、GET `/api/v1/devices`（Bearer）。401 → 单次 refresh 重试（`/api/v1/auth/refresh`，v0.3 预留，refresh 端点真实形态待实测）。
+- **TokenStore**：AndroidKeyStore AES-256-GCM 手工实现（等价 EncryptedSharedPreferences，少一个依赖），iv:ct hex 存 prefs。
+- **入口选择与理由**：原生悬浮「账号」按钮（右下角圆角胶囊）而非 `aiyayi://account` scheme——面板 WebView 内容属 PWA 侧（红线：不改 PWA），scheme 拦截要动 WebView 的 shouldOverrideUrlLoading 行为；原生浮层零侵入，WebView 逻辑零影响。
+- 权限：不加（INTERNET 已有）。
 
-家里机 / 单位机安装 Android SDK 编译；**不在手机 proot 里编译**。
+### API 协议探测实锤（2026-11-28 失败响应取证，无凭据未真调）
+- 错误 envelope：`{"error":{"code","message","requestId","retryable","details"}}`，HTTP 422 校验失败 / 401 AUTH_REQUIRED。
+- login 必填 `body.email`+`body.password`（JSON）；devices 必需 Bearer。
+- 响应成功字段名（accessToken/refreshToken/items 内字段）**未实锤**——解析器做了 camelCase/snake_case 双拼写容忍 + `data` 包裹层容忍，真实登录后按实际响应收窄并回写 README 字段映射表。
+
+### 字段映射表（响应 → UI；⚠ 待真实登录实测校准）
+| 响应字段（规格口径） | UI 元素 | 容忍拼写 |
+|---|---|---|
+| items[].name | 设备卡标题（粗体白） | deviceName/display_name/id |
+| items[].online | 状态点（绿#3DDC84/灰#5A6274） | 字符串 "true"/"false" |
+| items[].platform | 卡片右侧灰字 | os/type |
+| items[].clientVersion | 卡片第二行 "v…" | client_version/version |
+| items[].lastSeenAt | 卡片第二行 "最近活跃 …" | last_seen_at/lastSeen |
+| accessToken | TokenStore（Keystore 加密） | access_token |
+
+### UI 风格（与面板统一）
+底 #101623 / 卡 #182031 / 文 #E6EAF2 / 次 #8A93A6 / 强调 #4C8DFF / 在线绿 #3DDC84 / 错误红 #FF5C5C；直角小圆角(4-6dp)、紧凑间距、小字号（12-15sp）。
+
+### 验证深度声明（诚实边界）
+静态三绿：apksigner verify PASS、badging（versionCode 5 / versionName 0.3.0 / AccountActivity 注册 / label 图标对）、dex 字节核对（AccountActivity/TokenStore/ApiClient 类 + API URL + refreshToken 常量全在）。
+**运行时未验证**：真实登录、token 存储/恢复、设备列表渲染、401 refresh——等用户实测。已知风险：登录成功响应字段名是猜的（多拼写容忍兜底）；refresh 端点未探（401 重试可能失败返回 401 原样）。
+
+## v0.3.1：知乎 OAuth + ADB 绑定卡（2026-11-28 交付）
+
+### 知乎 OAuth（轮询版，协议考古实锤）
+流程：providers → **qr/start**（不是直连 start！实测 GET /oauth/start 是 303 cookie 流程，APP 拿不到 token；qr/start 才返回 JSON `{qrId,scanUrl,expiresIn:600}`）→ OAuthWebActivity 内嵌 WebView 开 scanUrl（303→知乎授权页）→ 授权完成回调落 dsh.r2049.cn 域 → WebView 检测域名自动收工 → AccountActivity 轮询 `qr/status?qrId=…`（2.5s 间隔、120s 上限）→ completed 拿 token 入 Keystore（与密码登录同存储）。
+- 探测实锤：providers 200 实锤（zhihu/github/google/qq 四家，qrStartUrl 相对路径）；qr/status 200 实锤返回 `{status:"expired"}`（qrId 失效形态）；completed 形态与 token 字段名**待真实授权实测**（解析器多拼写+statusClass 分类容忍：completed/failed/waiting）。
+- 轮询版 vs Custom Tab 深链回调：深链要动 manifest scheme + 官方回调 URL 配置，v0.3.2 再评估。
+
+### ADB 绑定卡（方向性修正，README 留痕）
+简报原案「APP 经桥 exec 调 proot 的 mc_adb」**方向不通**：桥动词是 proot→APP 单向（APP 的 exec 经 ADB 在手机侧执行，调不到 proot 侧工具）。v0.3.1 实现为 **APP 管自己 in-process 的 AdbKeepService**（`AdbKeepService.sharedAdb` 静态句柄）：状态行（已连接/已配对待连/未配对+上次错误）+「自动重连」开关（prefs，on=enable off=disable）+「一键连接」（enable+刷新状态）。proot 侧 mc_adb 永续归 proot 面板逻辑（mc_adb 也尚未固化进 toolbox.json——16 工具无 adb 条目，该说法待纠）。
+
+### v0.3.2 候选
+- Custom Tab 深链回调 OAuth（省轮询）；
+- 设备卡点击 → relay 连接层；
+- 真实登录/授权后字段校准 + refresh 端点实锤；
+- mc_adb 固化进 toolbox.json（若 proot 侧 ADB 路线还要用）。
+
+## 事故记录：v0.2 装机即闪退（2026-11-28）
+
+**现象**：v0.2 一打开就闪退；v0.1 正常。
+
+**根因**【坐实，代码+系统行为双核】：AdbKeepService.startForegroundCompat 在运行时以三参
+`startForeground(id, n, 1073741824)` 传 specialUse，但 **AndroidManifest 里 service 没有声明
+`android:foregroundServiceType`**。API 29+ 的前台服务有子集校验：传入 type 必须 ⊆ manifest
+声明——声明缺失（=0）时任何三参调用都抛
+`IllegalArgumentException: not a subset of foregroundServiceType attribute 0 in service
+element of manifest`。MainActivity.onCreate 第一行就 startForegroundService → Service.onCreate
+首行 startForegroundCompat → 必崩，静态验证（verify/badging/dex 核对）测不出。
+
+**教训**：API 34 新枚举在旧 compileSdk 下的"绕过编译"（数值直传）只是绕过了编译器，
+没有绕过运行时校验；任何"运行时才解析"的常量都要配对检查运行时的前置约束。
+
+**v0.2.1 修复**（三处）：
+1. `AndroidManifest.xml`：AdbKeepService 显式声明 `foregroundServiceType="specialUse|dataSync"`
+   （编译后实值 0x40000001 位组合齐全；aapt 用 android-34 框架表识别 specialUse 符号，
+   build.sh 的 aapt -I 顺序 = 34 在前、33 在后）；
+2. `AdbKeepService.startForegroundCompat`：SDK≥34 传 SPECIAL_USE(1<<30)、SDK 29-33 传
+   DATA_SYNC(1)、更低走两参——所有分支都 ⊆ manifest 声明；
+3. `MainActivity.installCrashGuard`：全局 UncaughtExceptionHandler 把崩溃摘要（含完整
+   stacktrace）追加写 `/sdcard/Download/DSH-Go/aiyayi-crash.log`，写不进（scoped storage）则
+   退 App filesDir；写完仍交回系统默认处理器。⚠ 注意：API 30+ 的 App 多半写不了公共
+   Download，真崩了日志大概率落在 filesDir（proot 读不到），下次闪退先说一句，我再出导出路径。
+
+另：WebView 错误页文案改为「引擎实例未运行：请回 DSH-Go 面板（127.0.0.1:3081）点
+『启动实例』后再打开」（v0.1/v0.2 的"先打开 DSH-Go App"文案有歧义，用户被误导过）。
+
+## 工具链（2026-11-28 走通的路径）
+
+| 组件 | 来源 | 备注 |
+|---|---|---|
+| java17/javac/keytool | proot 预装 JRE + `apt install openjdk-17-jdk-headless` | Ubuntu 24.04 |
+| aapt / aapt2 | proot 预装 | /usr/bin/aapt |
+| apksigner 31.0.2 | `apt install apksigner` | |
+| zipalign 10.0.0 | `apt install zipalign` | |
+| dx（dalvik-exchange 10.0.0+r36-4） | `apt install dalvik-exchange` | /usr/lib/android-sdk/build-tools/debian/dx |
+| android.jar (api-33) | Sable/android-platforms，经 **ghfast.top** 镜像断点续传 | ghproxy.net 限速 ~23KB/s 超时；aliyun maven 无此包 |
+| 签名密钥 | keytool 自签：`tools/aiyayi-debug.keystore`，storepass/keypass=`aiyayi2026`，alias=`aiyayi` | 仅本工程用，与 DSH-Go 密钥无关 |
+
+lib 依赖（全部 classes.jar 解包进编译 classpath，v0.2）：
+
+| 库 | 版本 | 来源 |
+|---|---|---|
+| libadb-android | 3.1.1（MuntashirAkon） | **jitpack.io** `com.github.MuntashirAkon/libadb-android`（aliyun/central 无此包） |
+| spake2-android | 2.2.1 | jitpack `com.github.MuntashirAkon/spake2-java/spake2-android` |
+| bcprov-jdk15to18 | 1.81 | aliyun central |
+| bcpkix-jdk15to18 | 1.81 | aliyun central（证书构建在 bcpkix 不在 bcprov——踩过） |
+| conscrypt-android | 2.5.2 | repo1.maven.org（注意后缀是 **.aar** 不是 .jar——踩过） |
+| androidx.annotation | 1.9.1 | aliyun google 仓 |
+
+native .so（jniLibs → APK lib/）：libspake2.so（arm64+v7a）、libconscrypt_jni.so（arm64+v7a）。
+
+## v0.2 规格（ADB 保活 + 桥）
+
+设计稿：`/sdcard/1/dsh/docs/202611281625-ADB保持与不打扰模式深挖-架构抉择.md` §4.1-4.7。
+dsh-Go 源码移植段（file:line 已核对原文）：
+- `bg/AdbKeyStore.kt:1-92` 全文逻辑 → `src/.../AdbKeyStore.java`（密钥存 `files/phone-adb/`，0600，复用身份保持配对）
+- `bg/AdbStarter.kt` connect/mDNS/pair 段（砍 appProcess 引擎）→ `AdbManager.java`（shell: 直开流）
+- `phone/PhoneBridge.kt:51-156/269-300` → `PhoneBridgeServer.java`（abstract socket `@aiyayi.bridge.<hex>` + token 恒时比对 + SO_PEERCRED 同 uid 放行）
+- `phone/McpServer.kt:34-110` → MCP 风格 newline JSON-RPC 分发（initialize/ping/tools/list/tools/call）
+- `runtime/DshService.kt:40-70/190-210` → `AdbKeepService.java`（specialUse FGS + 常驻通知带"断开"action + PARTIAL_WAKE_LOCK + START_STICKY）
+- `bg/PrivilegedKeepJob.kt:1-66` → `BootJob.java`（BOOT_COMPLETED/MY_PACKAGE_REPLACED → 一次性 WIFI-constraint job → startForegroundService）
+- mDNS TLS_CONNECT 常驻 + WiFi NetworkCallback + **30s 兜底重连循环**（DSH-Go 没有，设计稿 4.5#1）+ 失败 5s 退避（PrivilegedKeepState.kt:74）
+
+权限（8 项，设计稿 4.1 必须集）：INTERNET、ACCESS_NETWORK_STATE、FOREGROUND_SERVICE、
+FOREGROUND_SERVICE_SPECIAL_USE、POST_NOTIFICATIONS、WAKE_LOCK、RECEIVE_BOOT_COMPLETED、
+REQUEST_IGNORE_BATTERY_OPTIMIZATIONS。
+
+### 动词集 v1（信任模式出厂默认免确认；三条硬底线不可关）
+
+| 动词 | 说明 | 限额 |
+|---|---|---|
+| probe / status | 探活 / ADB+桥健康度 | - |
+| exec | shell 命令 | 2KB 命令 / 64KB 输出 / 60s / 并发 1 |
+| audit.tail / audit.query / audit.stats | 审计回放 | n≤500 |
+| apps / pkg.foreground / screen.size | 读类 | 15s 超时 |
+| notify | 系统通知 | - |
+| sms.send / dial | **轻确认一次（通知 action，10s 超时=拒）** | - |
+
+三条硬底线（任何模式/开关不可关闭）：
+1. **银行支付包名黑名单**（19 个内置 + 用户增补，结构化动词精确校验 + exec 自由文本 best-effort 正则预检）；
+2. **SMS/拨号轻确认**（ConfirmGate 通知 action，10s 超时=拒绝）；
+3. **强制审计**（`files/audit/audit-YYYYMMDD-<seq>.jsonl`，0600，按天+5MB 轮转，30 天/50MB 保留）。
+
+桥交付物：`bridge.json`（`@aiyayi.bridge.<hex8>` + per-launch token）与 `status.json`
+（connected/paired/lastAliveTs）写到三个位置：App external files、`/sdcard/aiyayi-bridge/`、
+`/sdcard/Download/DSH-Go/`（scoped storage 下部分位置可能拒绝，App 目录必有）。
+
+### 与设计稿的偏差（诚实交代）
+
+- `foregroundServiceType="specialUse"` 在 manifest **未声明**：android-33 的 aapt 不认 API 34
+  枚举（字符串与数值都拒绝）。targetSdk=33 下系统不强制声明，运行时代码以
+  `startForeground(id, n, 1073741824)`（specialUse 数值）三参调用。若设备升 targetSdk 34+
+  需要补声明（换 aapt2 高版本或 compileSdk 34 重编）。
+- minSdk 从 24 提到 **26**：libadb-android 3.1.1 字节码含 invokedynamic，dx 要求
+  `--min-sdk-version 26`（Java 8 lambda 脱糖边界）。本机 Android 15 无影响。
+- conscrypt 是 2.5.2（设计稿点名版本未指明，2.10.0 的 central 目录只列 javadoc/sources，
+  2.5.2 是最后带二进制 aar 的稳定版之一）。
+- sms.send 走 `service call isms 7` 事务（v1 简化，机型相关，装机验证后再换
+  `SmsManager` 权限路径或 shell `content insert` 更稳通道）。
+
+### 验收边界（诚实交代）
+
+proot 里能做且已做：apksigner verify PASS、aapt badging（包名/label/icon/权限）核对、
+dex 类清单核对（自研 17 类 + libadb/bouncycastle/conscrypt/spake2 关键类全在，
+method_ids 38889 < 64K）、native .so 四文件在 lib/<abi>/。
+**跑不了的**：ADB 真连、TLS 配对、mDNS 发现、桥连通、动词真执行——全部待装机验证。
+静态全绿无预测力（汉化项目老教训），装机后按"配对→连上→probe→exec 一条"顺序实测。
+
+## v0.3 计划
+
+- ADB 保活模块运行时打磨（装机实测反馈回来修）；
+- 引擎模块（三级探测，见"引擎获取三级探测"节）；
+- libadb-android 升级通道 + conscrypt 版本对齐验证。
+
+## 如何重编
+
+```bash
+# 一条龙（v0.1 口径时把 lib/ 与 jniLibs/ 移走即可出纯壳）
+cd /root/workspace/aiyayi-launcher-apk
+VERSION=v0.2 ./build.sh
+# 产物：build/v0.2.apk → 手动 cp 到 /sdcard/Download/DSH-Go/
+```
+
+build.sh 步骤：javac（bootclasspath android.jar + lib/*.jar）→ dx（--min-sdk-version 26，
+输入=classes+全部 lib jar）→ aapt package（res+manifest）→ aapt add dex → jniLibs staging 成
+`lib/<abi>/` 打入 → zipalign 4 → apksigner（aiyayi-debug.keystore）→ 自验 verify+badging。
+
+## 装机步骤（用户手动）
+
+1. 文件管理器打开 `/sdcard/Download/DSH-Go/娅伊面板-v0.2.apk`；
+2. 系统安装器：**允许安装未知来源**（首次会跳设置页授权）→ 点安装 → 打开；
+3. 首启弹"通知"权限请求 → 允许（ADB 保活常驻通知 + 轻确认都靠它）；
+4. 面板页应显示 DSH-Go 面板内容（3081 未启动时显示"面板未启动"+重试按钮，正常）；
+5. 配对 ADB：手机「开发者选项 → 无线调试」保持开启 → 对面板发 pair 动词
+   （或 v0.3 的设置页），输入配对码；此后服务常驻自动连。
