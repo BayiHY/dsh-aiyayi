@@ -757,7 +757,8 @@ def api_stop(self=None):
         except OSError:
             pass
         return {"ok": True, "self_mode": True, "pid": pid,
-                "message": "自家引擎已停止（runtime.pid 已清；APP 侧探活自然感知）"}
+                "message": "自家引擎已停止（runtime.pid 已清；APP 侧探活自然感知）。"
+                           "注意：停止将同时关闭管理页（3091 与引擎同一环境），重新拉起请打开 APP。"}
     with START_LOCK:
         rec = read_pidfile()
         if not rec:
@@ -2239,7 +2240,11 @@ async function act(url){
   await refresh();
 }
 $('btnStart').onclick = () => act('/api/start');
-$('btnStop').onclick = () => act('/api/stop');
+$('btnStop').onclick = () => {
+  // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
+  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
+  act('/api/stop');
+};
 $('btnDsh').onclick = async (e) => {
   e.preventDefault();
   if (!instRunning) { toast('实例未运行：先「启动实例」再打开'); return; }   // 置灰拦截保留
