@@ -7,6 +7,7 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -131,6 +132,40 @@ public final class EngineManager {
                     .apply();
         } catch (Exception ignore) {}
         writeRuntimeUrlFile(ctx);
+        announceRuntimeUrl(ctx); // vc40 ①：自报家门给 3091（账本方案，绕开全部文件权限雷区）
+    }
+
+    /**
+     * vc40 ①：POST /api/runtime_announce 到 3091（APP 自报家门——token 不经文件权限
+     * 雷区，3091 写 proot 内本地账本）。失败静默（3091 未起/网络抖动都不挡拉起链）。
+     * EngineManager 判活前缀拉起 3091 后本方法被调（拉起链顺序 引擎→面板→announce，
+     * 天然闭环）；3091 若晚于 announce 起来，靠「账本空+TCP 活=unknown 提示重拉」兜底。
+     */
+    private static void announceRuntimeUrl(Context ctx) {
+        try {
+            final String tok = token == null ? "" : token;
+            if (tok.isEmpty()) return; // 死机 tombstone 不 announce（面板走 unknown/managed 口径）
+            Thread t = new Thread(new Runnable() { @Override public void run() {
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new URL("http://127.0.0.1:" + GuestSetup.PANEL_PORT + "/api/runtime_announce")
+                                    .openConnection();
+                    c.setConnectTimeout(2500);
+                    c.setReadTimeout(4000);
+                    c.setRequestMethod("POST");
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    c.setDoOutput(true);
+                    java.io.OutputStream o = c.getOutputStream();
+                    o.write(("{\"port\":" + ENGINE_PORT + ",\"token\":\"" + tok + "\"}")
+                            .getBytes("UTF-8"));
+                    o.flush(); o.close();
+                    c.getResponseCode(); // 触发发送；响应不关心
+                    c.disconnect();
+                } catch (Throwable ignore) {}
+            } }, "mig-announce");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable ignore) {}
     }
 
     /**

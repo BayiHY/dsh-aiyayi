@@ -56,6 +56,20 @@ done
 "$TOOL_DX" --dex --min-sdk-version 26 $MULTIDEX_ARGS --output="$BUILD" $DX_INPUTS 2>&1 | grep -vE '^$|warning' || true
 ls "$BUILD"/classes*.dex >/dev/null 2>&1 && echo "[ok] dx ($(ls "$BUILD"/classes*.dex | wc -l) dex, $(du -ck "$BUILD"/classes*.dex | tail -1 | cut -f1)KB)"
 
+# ---- 2.5 vc40：workspace vs assets launcher.py 快照一致性比对（防"修复没进包"再犯——
+#      vc39 的 urllib 修复就因 APK 内 assets 是旧快照而漏装）----
+WS_PY=/root/workspace/aiyayi-launcher/launcher.py
+AS_PY=$PROJ/assets/rootfs/launcher.py
+if [ -f "$WS_PY" ] && [ -f "$AS_PY" ]; then
+  WS_MD=$(md5sum "$WS_PY" | cut -d" " -f1)
+  AS_MD=$(md5sum "$AS_PY" | cut -d" " -f1)
+  if [ "$WS_MD" != "$AS_MD" ]; then
+    echo "[FATAL] launcher.py 快照漂移：workspace=$WS_MD assets=$AS_MD——先 cp -p 同步再打包（vc39 教训）" >&2
+    exit 1
+  fi
+  echo "[ok] launcher.py 快照一致 ($WS_MD)"
+fi
+
 # ---- 3. 资源+manifest+assets 打包（v0.5.0：-A assets 带上 rootfs/launcher.py 等自举物料）----
 aapt package -f -m -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" \
   -A "$PROJ/assets" \

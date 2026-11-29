@@ -890,40 +890,50 @@ def api_boot_log():
 #     函数体从 git 759a7d6 原样回归。
 # ======================================================================
 
-RUNTIME_URL_FILES = [
-    "/sdcard/1/dsh/runtime-url.json",   # 主落点（APP vc37 起 EngineManager 双写，proot 可读实证区）
-    "/storage/emulated/0/Android/data/com.aiyayi.launcher/files/runtime-url.json",
-]  # 次落点 proot 读不到（scoped storage 读向也挡，BP1 实测），保留兜底兼容
+# vc40 ①：runtime-url 账本改为 proot 内本地文件（APP 自报家门 POST /api/runtime_announce
+# 写入；/sdcard 与 external 双落点权限根坐实已废，两头堵死不留死代码）。
+RUNTIME_URL_LEDGER = LAUNCHER_DIR + "/runtime-url.json"
+_RUNTIME_MEM = {"data": None}   # 内存缓存（账本文件读失败的降级源）
+
+
+def api_runtime_announce(body):
+    """vc40 ①：APP EngineManager 拉起成功后自报家门（port/token）。
+    写 proot 内本地账本 + 内存缓存。零落日志（token 值不进任何日志）。"""
+    if not isinstance(body, dict):
+        raise ApiError("请求体必须是 JSON 对象")
+    port = int(body.get("port") or 3090)
+    token = str(body.get("token") or "")
+    if port != 3090:
+        raise ApiError("port 必须是 3090（自家引擎口）")
+    doc = {"port": port, "token": token, "running": bool(token),
+           "url": "http://127.0.0.1:%d/?token=%s" % (port, token) if token
+                  else "http://127.0.0.1:%d/" % port,
+           "announced_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _RUNTIME_MEM["data"] = doc
+    try:
+        tmp = RUNTIME_URL_LEDGER + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False)
+        os.replace(tmp, RUNTIME_URL_LEDGER)  # 原子换入
+    except OSError:
+        pass  # 内存缓存已兜底
+    return {"ok": True, "message": "runtime-url 已登记", "running": doc["running"]}
 
 
 def _mig_runtime_url():
-    """读 APP 落盘的自家环境实时地址（runtime-url.json）。返回 dict 或 None。
-    只 CONNECT 探活 3090 确认文件没过期（token 换代/引擎死时 APP 会刷新）。"""
+    """读自家环境实时地址（vc40 ①）：账本文件→内存缓存→None。
+    alive=TCP connect 3090 实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
     d = None
-    for p in RUNTIME_URL_FILES:
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            break
-        except Exception:
-            continue
+    try:
+        with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = _RUNTIME_MEM.get("data")
     if d is None:
         return None
     port = int(d.get("port") or 3090)
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(1.2)
-    alive = False
-    try:
-        s.connect(("127.0.0.1", port))
-        alive = True
-    except OSError:
-        pass
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
-    d["alive"] = alive
+    d = dict(d)
+    d["alive"] = _tcp_alive(port, 1.2)  # vc40：统一走 _tcp_alive（可测/可复用）
     return d
 
 
@@ -953,6 +963,11 @@ def api_instance_url(target=None):
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
                     "port": rt.get("port", 3090)}
+        if rt is None and _tcp_alive(3090, 1.2):
+            # vc40 ①：账本空+引擎端口活=3091 重启后账本丢失（等 APP 重报/用户重拉）
+            return {"ok": False, "runtime_alive": "unknown", "port": 3090,
+                    "error": "自家引擎 3090 在运行但面板没有它的地址账本（3091 可能刚重启）"
+                             "——等 APP 重报，或在 APP 重新拉起一次"}
         base_res = _api_instance_url_managed()
         if isinstance(base_res, dict):
             base_res["runtime_alive"] = False
@@ -1496,7 +1511,7 @@ def api_plugin_update(body):
             "target": target}
 
 
-ENGINE_DIR = "/opt/dsh2-engine"
+ENGINE_DIR = "/opt/dsh" if SELF_MODE else "/opt/dsh2-engine"  # vc40 ②：self=APP rootfs 内引擎包（/usr/local/bin/dsh shim 的实包路径，与 DSH-Go 模板同款）
 ENGINE_STATE = {"phase": "idle", "step": "", "error": None,
                 "local": None, "latest": None, "updated_to": None, "compat": None, "ts": None}
 
@@ -2454,6 +2469,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_stop(self))
             elif path == "/api/exec":
                 self._send_json(api_exec(self._read_body_json()))
+            elif path == "/api/runtime_announce":
+                self._send_json(api_runtime_announce(self._read_body_json()))
             elif path == "/api/migrate/run":
                 self._send_json(api_migrate_run(self._read_body_json()))
             elif path == "/api/config":
