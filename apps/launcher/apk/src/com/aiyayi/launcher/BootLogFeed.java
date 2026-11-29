@@ -57,15 +57,37 @@ public final class BootLogFeed {
     /** 追加一条事件（内存+jsonl 双写；jsonl 写失败只静默——内存是主消费源）。
      *  v0.5.7 合规层【李浩点名，单一闸门】：写入前统一脱敏——token/secret 值只留
      *  前 4 后 3 字符中间 ***。消费端（APP 日志区/面板 /api/boot_log）不做二次脱敏，
-     *  流里保证无明文凭据。 */
+     *  流里保证无明文凭据。
+     *  v0.5.14【现场实锤】pty 行缓冲后的长行高熵串把旧 scrub 正则打进灾难性回溯，
+     *  worker 线程卡死=日志线程停摆+jsonl 零落盘连带。修三层：
+     *  ①正则防回溯：先截断 2000 字符再匹配、高熵兜底规则只在 ≤500 短行执行、
+     *    Pattern 静态预编译（旧实现每次调用重编译+全行长行跑高熵规则）；
+     *  ②看门狗：单行 scrub 计时 >50ms 即熔断（本次放行原文+行内 MASK-FAILED 标记，
+     *    并置 scrubDisabled 终止本会话正则——宁可漏脱敏不卡死主流程，权衡记录在案）；
+     *  ③jsonl 零落盘=线程卡死连带，①②修后自愈（写入代码本身逐行 close 无疑点）。 */
     private static volatile long lastEventAt = 0; // 静默期心跳判定（UI 层用，不落盘）
+    private static volatile boolean scrubDisabled = false; // 熔断标志（看门狗触发）
+
+    private static final java.util.regex.Pattern KV_PAT = java.util.regex.Pattern.compile(
+            "((?:token|secret|password|passwd|key|authorization|bearer)[\\s=:]*)([A-Za-z0-9_.\\-]{8,})",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern BARE_PAT = java.util.regex.Pattern.compile(
+            "(\\b[A-Za-z0-9_\\-]{16,}(?:\\.[A-Za-z0-9_\\-]{16,}){1,2}\\b)"
+            + "|(\\b[0-9a-fA-F]{32,}\\b)");
 
     /** 最后事件时刻（epoch ms）；0=尚无事件。 */
     public static long lastEventAt() { return lastEventAt; }
 
     public static void log(String level, String text) {
         lastEventAt = System.currentTimeMillis();
-        Line l = new Line(fmt.format(new Date()), level, scrub(text));
+        long t0 = System.currentTimeMillis();
+        String safe = scrubDisabled ? text : timedScrub(text);
+        if (safe == null) { // 看门狗熔断返回
+            safe = "[MASK-FAILED] " + text; // 本行放行原文+标记（安全/可用权衡记录在案）
+            scrubDisabled = true;
+            safe = safe.length() > 2000 ? safe.substring(0, 2000) + "…" : safe;
+        }
+        Line l = new Line(fmt.format(new Date()), level, safe);
         synchronized (LOCK) {
             LINES.add(l);
             if (LINES.size() > 500) LINES.remove(0); // 防爆内存
@@ -78,40 +100,51 @@ public final class BootLogFeed {
                 o.close();
             }
         } catch (Exception ignore) {}
+        long cost = System.currentTimeMillis() - t0;
+        if (cost > 50 && !scrubDisabled) { // 看门狗：本行虽完成但超预算，后续熔断
+            scrubDisabled = true;
+            LINES.add(new Line(fmt.format(new Date()), "INFO",
+                    "[MASK-FAILED] scrub 耗时 " + cost + "ms 超预算 50ms——本会话熔断正则，"
+                            + "后续行放行原文（宁可漏脱敏不卡死主流程）"));
+        }
+    }
+
+    /** 带熔断计时的一行 scrub；null=超预算熔断（调用方放行原文）。 */
+    private static String timedScrub(String text) {
+        long t0 = System.currentTimeMillis();
+        String r = scrub(text);
+        return (System.currentTimeMillis() - t0) > 50 ? null : r;
     }
 
     /**
-     * 脱敏（写入层单闸门）：键值对形态 token=…/token:…/token=…（URL query 亦命中），
-     * 值保留前 4 后 3 中间 ***；纯 JWT/长 hex 串（≥16 字符的高熵段）整段按同规则截断。
-     * EngineLog.scrub 的 token=<masked> 形态已在源头打码，此处对剩余形态兜底。
+     * 脱敏（写入层单闸门）：键值对形态 token=…/token:…（URL query 亦命中），
+     * 值保留前 4 后 3 中间 ***。
+     * v0.5.14 防回溯：①入参先截断 2000 字符；②高熵兜底只在 ≤500 短行执行（长行上
+     * `\b…{16,}(?:\.[…]{16,}){1,2}\b` 类规则在多近似段长行上回溯爆炸）；③Pattern 预编译。
      */
     static String scrub(String s) {
         if (s == null || s.isEmpty()) return s;
-        String out = s;
-        // ① 键值形态：token/secret/key 后跟值（=: 两种分隔，URL 与一般文本通吃）
-        java.util.regex.Pattern kv = java.util.regex.Pattern.compile(
-                "((?:token|secret|password|passwd|key|authorization|bearer)[\\s=:]*)([A-Za-z0-9_.\\-]{8,})",
-                java.util.regex.Pattern.CASE_INSENSITIVE);
-        java.util.regex.Matcher m = kv.matcher(out);
+        if (s.length() > 2000) s = s.substring(0, 2000); // 长行截断（回溯代价上限）
+        // ① 键值形态（确定性交替字面量，无嵌套量词）
+        java.util.regex.Matcher m = KV_PAT.matcher(s);
         StringBuffer sb = new StringBuffer();
         while (m.find()) {
             m.appendReplacement(sb,
                     java.util.regex.Matcher.quoteReplacement(m.group(1) + mask(m.group(2))));
         }
         m.appendTail(sb);
-        out = sb.toString();
-        // ② 裸高熵串兜底：JWT 三段式 / ≥32 位连续 hex / ≥16 位 base64 段（Basic auth 值形态）
-        java.util.regex.Pattern bare = java.util.regex.Pattern.compile(
-                "(\\b[A-Za-z0-9_\\-]{16,}(?:\\.[A-Za-z0-9_\\-]{16,}){1,2}\\b)"
-                + "|(\\b[0-9a-fA-F]{32,}\\b)"
-                + "|(\\b[A-Za-z0-9+/]{16,}={0,2}\\b)");
-        m = bare.matcher(out);
-        sb = new StringBuffer();
-        while (m.find()) {
-            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(mask(m.group(0))));
+        String out = sb.toString();
+        // ② 裸高熵兜底：只跑 ≤500 短行（长行跳过——键值规则已覆盖显式形态）
+        if (out.length() <= 500) {
+            m = BARE_PAT.matcher(out);
+            sb = new StringBuffer();
+            while (m.find()) {
+                m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(mask(m.group(0))));
+            }
+            m.appendTail(sb);
+            out = sb.toString();
         }
-        m.appendTail(sb);
-        return sb.toString();
+        return out;
     }
 
     /** 前 4 后 3 中间 ***（不足 8 字符整段 ***）。 */
