@@ -28,6 +28,9 @@ public final class BootLogFeed {
         public String render() {
             return "[" + ts + "] [" + level + "] " + text;
         }
+
+        /** 是否 RAW 级（真日志混排行，终端区淡灰显示与绿字事件行区分）。 */
+        public boolean isRaw() { return "RAW".equals(level); }
     }
 
     private static final Object LOCK = new Object();
@@ -130,6 +133,13 @@ public final class BootLogFeed {
             List<String> out = new ArrayList<>(LINES.size());
             for (Line l : LINES) out.add(l.render());
             return out;
+        }
+    }
+
+    /** 结构化快照（RAW 分色用）。 */
+    public static java.util.List<Line> snapshotLines() {
+        synchronized (LOCK) {
+            return new java.util.ArrayList<>(LINES);
         }
     }
 

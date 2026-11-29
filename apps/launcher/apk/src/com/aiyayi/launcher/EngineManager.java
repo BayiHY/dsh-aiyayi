@@ -255,6 +255,7 @@ public final class EngineManager {
         BootLogFeed.stage("② proot 拉起（五件套 argv）");
         proc = pb.start();
         BootLogFeed.ok("② proot 进程已起（pid=" + pidOf() + "）");
+        startLogTailer(ctx); // v0.5.11：engine-boot.log 实时 tail（拉起链+历史行双保险）
         pid = pidOf();
 
         // ---- token 轮询（180s）+ 端口探测（90s），口径照 DshProcess.kt:512/:417 ----
@@ -331,11 +332,13 @@ public final class EngineManager {
             BootLogFeed.ok("⑤ 引擎就绪（总耗时 "
                     + (System.currentTimeMillis() - startedAt) / 1000 + "s，pid=" + pid + "）");
             // v0.5.11：stdout 已实时进流（RAW），成功路径不再重复 feed 尾部 20 行
+            stopLogTailer();
             persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
             return token;
         } catch (Exception e) {
+            stopLogTailer();
             BootLogFeed.fail("拉起失败：" + e.getMessage());
             BootLogFeed.feedFromEngineLog(ctx);
             EngineLog.append(ctx, "engine start FAILED: " + e.getMessage() + "\n---- log tail ----\n" + logTail);
@@ -405,6 +408,55 @@ public final class EngineManager {
         // proot 是 argv[0]：Process.pid 无公开 API（API 26 无 Process.pid()），
         // 反射拿；拿不到靠 stop 链的 pidfile 兜底。
         return pidValue();
+    }
+
+
+    // ==================== v0.5.11：engine-boot.log 实时 tail ====================
+    // 【李浩问"node 内部的日志能拉出来么"——能】①stdout 逐行喂（v0.5.11 已做，redirectErrorStream
+    // 合流含 stderr）；②本 tailer 对 EngineLog 落盘文件实时 tail（拉起链+历史行双保险），
+    // 文件轮转/暂缺重试（1s 间隔），偏移超文件长自动回末尾。RAW 级进流过 scrub 闸门，
+    // 终端区淡灰显示与绿字事件行视觉区分。
+
+    private static volatile Thread logTailer;
+
+    private static void startLogTailer(final Context ctx) {
+        if (logTailer != null && logTailer.isAlive()) return;
+        logTailer = new Thread(new Runnable() {
+            @Override public void run() {
+                long offset = -1; // -1=首次定位到文件末尾（不回灌历史）
+                java.io.File f = new File(ctx.getFilesDir(), "engine-boot.log");
+                int miss = 0;
+                while (running && miss < 10) {
+                    try {
+                        if (!f.isFile()) { miss++; Thread.sleep(1000); continue; }
+                        long len = f.length();
+                        if (offset < 0 || offset > len) offset = len; // 首挂/轮转回末尾
+                        if (len > offset) {
+                            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+                            raf.seek(offset);
+                            byte[] buf = new byte[(int) (len - offset)];
+                            raf.readFully(buf);
+                            raf.close();
+                            offset = len;
+                            for (String ln : new String(buf, "UTF-8").split("\n")) {
+                                if (!ln.trim().isEmpty()) BootLogFeed.raw(ln);
+                            }
+                        }
+                        miss = 0;
+                    } catch (InterruptedException e) { return; }
+                    catch (Exception e) { miss++; }
+                    try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+                }
+            }
+        }, "aiyayi-boot-tailer");
+        logTailer.setDaemon(true);
+        logTailer.start();
+    }
+
+    private static void stopLogTailer() {
+        Thread t = logTailer;
+        logTailer = null;
+        if (t != null) t.interrupt();
     }
 
     private static void stopQuietly() {

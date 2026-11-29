@@ -415,12 +415,17 @@ public class MainActivity extends Activity {
     /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
     private void refreshTerminal() {
         if (bootTerm == null) return;
-        java.util.List<String> lines = BootLogFeed.snapshot();
-        StringBuilder sb = new StringBuilder();
+        java.util.List<BootLogFeed.Line> lines = BootLogFeed.snapshotLines();
+        StringBuilder plain = new StringBuilder();
+        java.util.List<Integer> colorOf = new java.util.ArrayList<>(); // 每行色值（v0.5.12 RAW 分色）
         String lastFail = null;
-        for (String l : lines) {
-            sb.append(l).append('\n');
-            if (l.contains("[FAIL]")) lastFail = l;
+        for (BootLogFeed.Line l : lines) {
+            String text = l.render();
+            int color = l.isRaw() ? Color.parseColor("#9AA49B") // RAW 真日志淡灰
+                    : "FAIL".equals(l.level) ? Color.parseColor("#FF5C5C")
+                    : Color.parseColor("#33FF66");
+            colorOf.add(color);
+            if ("FAIL".equals(l.level)) lastFail = text;
         }
         // v0.5.10 静默期心跳：>5s 无新事件时插淡色等待行（只渲染不落盘，防日志膨胀）；
         // node 冷探活那种 150s 长沉默让等待期"活着"。
@@ -428,14 +433,29 @@ public class MainActivity extends Activity {
         if (last > 0 && relaunchTickerOn) {
             long silence = System.currentTimeMillis() - last;
             if (silence > 5000) {
-                sb.append("[+").append(silence / 1000)
+                plain.append("[+").append(silence / 1000)
                   .append("s] 等待中…（无新事件；node 冷探活可达 150s，属正常）\n");
             }
         }
         if (lastFail != null) {
-            sb.insert(0, lastFail + "\n↑ 最近失败（详情见下方时序）\n\n");
+            plain.insert(0, lastFail + "\n↑ 最近失败（详情见下方时序）\n\n");
         }
-        bootTerm.setText(sb.toString());
+        for (BootLogFeed.Line l : lines) plain.append(l.render()).append('\n');
+        // 逐行着色（SpannableString 一次构建；头部心跳/失败头不着色）
+        int evtStart = (lastFail != null
+                ? lastFail.length() + "\n↑ 最近失败（详情见下方时序）\n\n".length() : 0);
+        android.text.SpannableString sp = new android.text.SpannableString(plain.toString());
+        int idx = evtStart;
+        for (int color : colorOf) {
+            int nl = plain.indexOf("\n", idx);
+            if (nl < 0) nl = plain.length();
+            if (nl > idx) {
+                sp.setSpan(new android.text.style.ForegroundColorSpan(color),
+                        idx, nl, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            idx = nl + 1;
+        }
+        bootTerm.setText(sp);
         bootTermScroll.post(new Runnable() {
             @Override public void run() { bootTermScroll.fullScroll(android.view.View.FOCUS_DOWN); }
         });
