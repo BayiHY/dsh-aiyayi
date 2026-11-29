@@ -359,7 +359,8 @@ public final class EngineManager {
             BootLogFeed.fail("② 管理页 python3 缺失（不静默）："
                     + (pyMiss.getMessage() == null ? "" : pyMiss.getMessage()));
         }
-        innerCmd = "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
+        innerCmd = "find /root/.dsh-launch -name \"*.lock\" -delete 2>/dev/null; "  // vc48：残留 .lock 清障（幂等零风险，与守卫同款位置）
+                + "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
                 + "if [ -f /root/workspace/aiyayi-launcher/launcher.py ]"
                 + " && ! (exec 3<>/dev/tcp/127.0.0.1/3091) 2>/dev/null; then"
                 + " (cd /root/workspace/aiyayi-launcher"
@@ -606,7 +607,10 @@ public final class EngineManager {
                 lastAlive = alive;
                 if (alive) {
                     String snap = grabGradientSnapshot();
-                    if (snap != null) EngineLog.append(ctx, "[obs] " + snap);
+                    if (snap != null) {
+                        EngineLog.append(ctx, "[obs] " + snap);
+                        BootLogFeed.log("INFO", "[obs] " + snap); // vc48：梯度行进 jsonl（数据采到流错地方的修正）
+                    }
                 }
                 try { Thread.sleep(10_000); } catch (InterruptedException ie) { return; }
             }
