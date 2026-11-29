@@ -239,12 +239,19 @@ public final class EngineManager {
         // tailer 无米下锅。外包 util-linux script（rootfs usr/bin/script 实锤在包，67KB）
         // 让 stdout/stderr 变行缓冲，pnpm 子进程继承终端行为每行即出。
         // 原命令含双引号/分号：外包层用单引号包裹+内部单引号转义（'\''）。
+        // v0.5.17【pty 副作用根修，证据链：script 起效后 node 自报 URL 即挂起——
+        // 3090 LISTEN(owner=launcher)+TCP 通+HTTP 零响应+stdout 静默，头号嫌疑=
+        // dsh 检测到真 controlling TTY 走交互分支而非 serve】修=保输出、去控制终端：
+        // ①setsid 剥离 controlling terminal（script 仍提供 pty 行缓冲）；
+        // ②stdin 重定向 /dev/null（交互分支探测 stdin=tty 判 false）——两层叠加。
+        // 判定：3090 出现 HTTP 401/200 应答+RAW 仍成串滚动=成功；仍挂起=TTY 检测更深
+        //（TERM//proc fd），如实回报再查。
         String innerCmd = "echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"
-                + " && script -qfec '" + escaped + "' /dev/null"
+                + " && setsid script -qfec '" + escaped + "' /dev/null </dev/null"
                 + " || { echo $$ > /tmp/dsh-web.pid; " + innerCmd + "; }"
                 + " # aiyayi-launcher/second-instance");
 
