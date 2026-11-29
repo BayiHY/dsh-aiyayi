@@ -1,6 +1,7 @@
 package com.aiyayi.launcher;
 
 import android.app.Activity;
+import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -417,7 +418,8 @@ public class MigrationActivity extends Activity {
                     if (!fr.firstMigration && fr.membersSkippedNewer > 0)
                         log("幂等保护命中（目标比包内新，未覆盖）：" + fr.conflictsDetail, WARN);
                     if (!fr.errorFiles.isEmpty()) log("坏件（未落位）：" + fr.errorFiles, RED);
-                    phase("deps", "ok", "依赖安装标志位已落（引擎下次拉起先 pnpm install，不挡启动）");
+                    // vc36：依赖安装阶段行读守卫状态文件（真实判定），无状态=待引擎拉起执行
+                    refreshDepsLine();
                     finishOk();
                 } });
             } catch (final Exception e) {
@@ -450,6 +452,60 @@ public class MigrationActivity extends Activity {
         // 状态清零），不再卡死在完成态；重跑走同一 startMigration（幂等设计）。
         migrateBtn.setText("重新迁移");
         migrateBtn.setEnabled(true);
+    }
+
+    /**
+     * vc36：依赖安装阶段行读守卫状态文件（.mig-guard-status.json，rootfs 内——
+     * APP 侧经 filesDir 直读，proot/3081 不可达故读它的是 APP 不是 3081）。
+     * 无文件=守卫未跑过（待引擎拉起执行）；文件内容=phase/pnpm_path/install/fail。
+     */
+    private void refreshDepsLine() {
+        phase("deps", "run", "依赖安装：标志位已落，待引擎拉起执行守卫");
+        final MigrationActivity self = this;
+        new Thread(new Runnable() { @Override public void run() {
+            // 拉起链守卫执行窗口给几秒（拉起后守卫秒级完成/失败）
+            for (int i = 0; i < 10; i++) {
+                try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
+                String st = readGuardStatus(self);
+                if (st != null) {
+                    final String s = st;
+                    ui.post(new Runnable() { @Override public void run() { paintDeps(s); } });
+                    return;
+                }
+            }
+            ui.post(new Runnable() { @Override public void run() {
+                phase("deps", "run", "依赖安装：守卫未执行（引擎未拉起；拉起后自动跑，状态文件落 DSH_HOME/.mig-guard-status.json）");
+            } });
+        } }, "mig-guard-watch").start();
+    }
+
+    private void paintDeps(String st) {
+        try {
+            JSONObject o = new JSONObject(st);
+            String install = o.optString("install", "?");
+            String path = o.optString("pnpm_path", "?");
+            String fail = o.optString("fail", "");
+            if ("success".equals(install)) {
+                phase("deps", "ok", "依赖安装成功（pnpm 获取路径：" + path + "）");
+            } else {
+                phase("deps", "fail", "依赖安装失败（pnpm 路径：" + path
+                        + (fail.isEmpty() ? "" : "；原因：" + fail) + "）——标志位保留，下次拉起重试");
+            }
+        } catch (Exception e) {
+            phase("deps", "fail", "依赖安装：状态文件解析失败（" + safe(e.getMessage()) + "）");
+        }
+    }
+
+    private static String readGuardStatus(Context ctx) {
+        try {
+            File f = new File(ctx.getFilesDir(),
+                    "runtime/rootfs/root/.dsh-launch/.mig-guard-status.json");
+            if (!f.isFile()) return null;
+            byte[] b = java.nio.file.Files.readAllBytes(f.toPath());
+            return new String(b, "UTF-8");
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     // ==================== 完成回调拉起 ====================

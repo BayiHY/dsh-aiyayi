@@ -233,18 +233,26 @@ public final class MigImporter {
             java.util.List<String> conflicts = new java.util.ArrayList<>();
             java.util.List<String> firstOver = new java.util.ArrayList<>();
             java.util.List<String> errs = new java.util.ArrayList<>();
+            java.util.List<String> conflictsAll = new java.util.ArrayList<>();
+            java.util.List<String> firstOverAll = new java.util.ArrayList<>();
+            java.util.List<String> errsAll = new java.util.ArrayList<>();
+            java.util.List<String> mtimeLines = new java.util.ArrayList<>();
             long ts = System.currentTimeMillis();
             int done = 0;
             for (String name : new java.util.TreeSet<>(expect.keySet())) {
                 JSONObject ef = expect.get(name);
                 File src = new File(staging, name);
                 File dst = mapTarget(filesDir, name);
-                if (dst == null) { errs.add(name + " (未知布局段)"); done++; continue; }
+                if (dst == null) { errs.add(name + " (未知布局段)"); errsAll.add(name + " (未知布局段)"); done++; continue; }
                 try {
                     String decision = decide(dst, src, ef);
                     if ("same".equals(decision)) {
                         r.membersSkippedSame++;
                     } else if ("target-newer".equals(decision)) {
+                        long dstM = dst.lastModified();
+                        long srcM = ef.optLong("mtime_ns", 0) / 1_000_000L;
+                        mtimeLines.add(name + " target_mtime=" + dstM + " src_mtime=" + srcM
+                                + " delta_ms=" + (dstM - srcM));
                         if (first) {
                             // vc36 首迁：备份后覆盖（模板解包时刻的 mtime 必然新于源，
                             // 首迁场景 target-newer 系统性误判——备份保底后用包内版本）
@@ -254,9 +262,11 @@ public final class MigImporter {
                             chmod(bak, (int) parseMode(ef.optString("mode", "644")));
                             applyOne(dst, src, (int) parseMode(ef.optString("mode", "644")));
                             r.membersFirstOverwrite++;
+                            firstOverAll.add(name);
                             if (firstOver.size() < 6) firstOver.add(name);
                         } else {
                             r.membersSkippedNewer++;
+                            conflictsAll.add(name);
                             if (conflicts.size() < 6) conflicts.add(name);
                         }
                     } else {
@@ -264,7 +274,9 @@ public final class MigImporter {
                         r.membersApplied++;
                     }
                 } catch (Exception e) {
-                    if (errs.size() < 6) errs.add(name + " (" + e.getMessage() + ")");
+                    String line = name + " (" + e.getMessage() + ")";
+                    errsAll.add(line);
+                    if (errs.size() < 6) errs.add(line);
                 }
                 done++;
                 if (cb != null && done % 40 == 0)
@@ -274,6 +286,11 @@ public final class MigImporter {
             r.conflictsDetail = join(conflicts);
             r.firstOverwriteDetail = join(firstOver);
             r.errorFiles = join(errs);
+
+            // ---- vc36 结果落盘（APP external dir；失败静默不影响导入）----
+            String pkgSha = "";
+            try { pkgSha = MigImporter.sha256File(tar); } catch (Exception ignore) { }
+            writeResultFile(ctx, r, conflictsAll, firstOverAll, errsAll, mtimeLines, pkgSha);
 
             // ---- 首迁标记（成员落位成功后写；再迁模式幂等重写）----
             try {
@@ -296,6 +313,11 @@ public final class MigImporter {
             return r;
         } catch (Exception e) {
             r.error = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            // vc36：失败也落盘（结果文件=排查唯一黑匣子）
+            writeResultFile(ctx, r, new java.util.ArrayList<String>(),
+                    new java.util.ArrayList<String>(),
+                    new java.util.ArrayList<String>(),
+                    new java.util.ArrayList<String>(), "");
             rmrfQuiet(staging);
             return r;
         }
@@ -371,7 +393,7 @@ public final class MigImporter {
         return s;
     }
 
-    /** 依赖安装标志位 + 守卫脚本（幂等重写）。 */
+    /** 依赖安装标志位 + 守卫脚本（幂等重写）。vc36：三级 pnpm 获取链+状态文件。 */
     static void writeFlagAndHook(File filesDir) throws Exception {
         File flag = new File(filesDir, PNPM_FLAG);
         File parent = flag.getParentFile();
@@ -383,22 +405,95 @@ public final class MigImporter {
         File hook = new File(filesDir, PNPM_HOOK);
         File hp = hook.getParentFile();
         if (hp != null) hp.mkdirs();
+        // vc36 三级获取链：①直接 pnpm ②corepack pnpm ③corepack enable 后 pnpm；
+        // 每级失败原因进日志；全程写 DSH_HOME/.mig-guard-status.json
+        // （phase/pnpm获取路径/install结果/失败原因）——迁移页"依赖安装"阶段行读它。
         String sh = "#!/bin/sh\n"
                 + "# vc35 B批迁移：迁移包落位后的依赖安装守卫（EngineManager innerCmd 前缀调用）。\n"
-                + "# 幂等：无标志位直接退出；pnpm 失败保留标志位（下次拉起重试，不阻断引擎）。\n"
-                + "[ -f /root/.dsh-launch/.mig-pending ] || exit 0\n"
-                + "echo '[mig] pnpm install (migrated deps)'\n"
-                + "if (cd /root/.dsh-launch/profiles/web && pnpm install >> /tmp/ay-mig-pnpm.log 2>&1); then\n"
-                + "  rm -f /root/.dsh-launch/.mig-pending\n"
-                + "  echo '[mig] pnpm install ok'\n"
+                + "# vc36：三级 pnpm 获取链（直接pnpm / corepack pnpm / corepack enable）+\n"
+                + "# 状态文件 DSH_HOME/.mig-guard-status.json（每次执行覆盖写）。\n"
+                + "LOG=/tmp/ay-mig-pnpm.log\n"
+                + "ST=/root/.dsh-launch/.mig-guard-status.json\n"
+                + "FLAG=/root/.dsh-launch/.mig-pending\n"
+                + "[ -f \"$FLAG\" ] || exit 0\n"
+                + "wr() { printf '{\"ts\":\"%s\",\"phase\":\"%s\",\"pnpm_path\":\"%s\",\"install\":\"%s\",\"fail\":\"%s\"}\\n' "
+                + "\"$(date -u '+%Y-%m-%dT%H:%M:%SZ')\" \"$1\" \"$2\" \"$3\" \"$4\" > \"$ST.tmp\" 2>/dev/null "
+                + "&& mv \"$ST.tmp\" \"$ST\" 2>/dev/null; }\n"
+                + "wr running none pending -\n"
+                + "echo '[mig] pnpm install (migrated deps)' >> \"$LOG\" 2>/dev/null\n"
+                + "PNPM=\"\"; WHY=\"\"\n"
+                + "if command -v pnpm >/dev/null 2>&1; then\n"
+                + "  PNPM=\"pnpm\"\n"
                 + "else\n"
-                + "  echo '[mig] pnpm install FAILED (flag kept, retry next launch)'\n"
+                + "  WHY=\"no pnpm in PATH\"\n"
+                + "  if command -v corepack >/dev/null 2>&1; then\n"
+                + "    if corepack pnpm --version >/dev/null 2>&1; then\n"
+                + "      PNPM=\"corepack pnpm\"\n"
+                + "    else\n"
+                + "      echo \"[mig] tier2 corepack pnpm failed:\" $(corepack pnpm --version 2>&1 | tail -1) >> \"$LOG\" 2>/dev/null\n"
+                + "      if corepack enable >> \"$LOG\" 2>&1 && command -v pnpm >/dev/null 2>&1; then\n"
+                + "        PNPM=\"pnpm\"\n"
+                + "      else\n"
+                + "        WHY=\"corepack pnpm failed and corepack enable did not yield pnpm\"\n"
+                + "      fi\n"
+                + "    fi\n"
+                + "  else\n"
+                + "    WHY=\"$WHY; no corepack either\"\n"
+                + "  fi\n"
+                + "fi\n"
+                + "if [ -n \"$PNPM\" ]; then\n"
+                + "  if (cd /root/.dsh-launch/profiles/web && $PNPM install >> \"$LOG\" 2>&1); then\n"
+                + "    rm -f \"$FLAG\"\n"
+                + "    wr done \"$PNPM\" success -\n"
+                + "    echo '[mig] pnpm install ok'\n"
+                + "  else\n"
+                + "    wr done \"$PNPM\" failed \"pnpm install exited nonzero (see LOG)\"\n"
+                + "    echo '[mig] pnpm install FAILED (flag kept, retry next launch)'\n"
+                + "  fi\n"
+                + "else\n"
+                + "  wr done none failed \"$WHY\"\n"
+                + "  echo \"[mig] pnpm unavailable: $WHY (flag kept, retry next launch)\"\n"
                 + "fi\n"
                 + "exit 0\n";
         FileOutputStream ho = new FileOutputStream(hook);
         ho.write(sh.getBytes("UTF-8"));
         ho.close();
         chmod(hook, 0755);
+    }
+
+    /**
+     * vc36 结果落盘：每次导入结束（成功或失败）把完整结果写到
+     * APP external dir / aiyayi-mig-result-<ts>.json —— 计数+全量清单（非 UI 截断版）+
+     * 冲突/覆盖件的 mtime 对比，排查不再抓瞎。失败静默（不影响导入结果）。
+     */
+    static void writeResultFile(Context ctx, Result r, java.util.List<String> conflictsAll,
+                                java.util.List<String> firstOverAll, java.util.List<String> errsAll,
+                                java.util.List<String> mtimeLines, String pkgSha) {
+        try {
+            File ext = ctx.getExternalFilesDir(null);
+            if (ext == null) return;
+            java.util.Map<String, Object> doc = new java.util.LinkedHashMap<>();
+            doc.put("ts", System.currentTimeMillis());
+            doc.put("package", r.packageName);
+            doc.put("package_sha256", pkgSha == null ? "" : pkgSha);
+            doc.put("ok", r.ok);
+            doc.put("error", r.error);
+            doc.put("mode", r.firstMigration ? "first-migration" : "re-migration");
+            java.util.Map<String, Object> counts = new java.util.LinkedHashMap<>();
+            counts.put("applied", r.membersApplied);
+            counts.put("skippedSame", r.membersSkippedSame);
+            counts.put("firstOverwrite", r.membersFirstOverwrite);
+            counts.put("rejectedTargetNewer", r.membersSkippedNewer);
+            doc.put("counts", counts);
+            doc.put("conflicts_all", conflictsAll);
+            doc.put("first_overwrite_all", firstOverAll);
+            doc.put("errors_all", errsAll);
+            doc.put("mtime_compare", mtimeLines);
+            File out = new File(ext, "aiyayi-mig-result-" + System.currentTimeMillis() + ".json");
+            FileOutputStream fo = new FileOutputStream(out);
+            fo.write(Json.write(doc).getBytes("UTF-8"));
+            fo.close();
+        } catch (Throwable ignore) { }
     }
 
     // ==================== 工具 ====================

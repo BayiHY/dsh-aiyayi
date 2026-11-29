@@ -1063,12 +1063,66 @@ def _mig_worker():
                           "finished_ts": time.strftime("%Y-%m-%d %H:%M:%S")})
 
 
+def _mig_fresh_package(max_age_s=300):
+    """vc36：staging 内 <max_age_s 的最新包对（tar.gz+同名 manifest 齐备且自检过）。
+    有则 run 直接复用（防手滑连点产生同 sha 包堆积），无则 None。"""
+    try:
+        best = None
+        for fn in os.listdir(MIG_STAGING_DIR):
+            if not (fn.startswith("aiyayi-mig-pack-") and fn.endswith(".tar.gz")):
+                continue
+            p = os.path.join(MIG_STAGING_DIR, fn)
+            age = time.time() - os.path.getmtime(p)
+            if age > max_age_s:
+                continue
+            base = p[:-7]
+            if not os.path.isfile(base + ".manifest.json"):
+                continue
+            if best is None or os.path.getmtime(p) > os.path.getmtime(best):
+                best = p
+        if best is None:
+            return None
+        # 只复用 delivery.json 显示 push 过/或自检过的包（没有记录的不复用，宁重打）
+        base = best[:-7]
+        ok = False
+        dj = base + ".delivery.json"
+        if os.path.isfile(dj):
+            try:
+                with open(dj, "r", encoding="utf-8") as f:
+                    ok = bool(json.load(f).get("delivery", {}).get("pushed"))
+            except Exception:
+                ok = False
+        return best if ok else None
+    except OSError:
+        return None
+
+
 def api_migrate_run(body):
     """POST /api/migrate/run：触发 mig_pack.py pack。幂等：running 中重复请求原样返回；
     同名包已存在时 mig_pack 自动 -rN 换名，绝不覆盖旧包。凭证值零读取零返回。
-    name 由 mig_pack 自带时间戳，API 层不接收外部 name（防目录穿越）。"""
+    name 由 mig_pack 自带时间戳，API 层不接收外部 name（防目录穿越）。
+    vc36：5min 内已有推送过的同 sha 新鲜包直接复用（防手滑连点包堆积）。"""
     if not os.path.isfile(MIG_PACK_SCRIPT):
         return {"ok": False, "error": f"打包器不存在: {MIG_PACK_SCRIPT}"}
+    fresh = _mig_fresh_package()
+    if fresh:
+        try:
+            with open(fresh[:-7] + ".manifest.json", "r", encoding="utf-8") as f:
+                man = json.load(f)
+            MIG_STATE.update({"phase": "done", "step": "复用 %d 秒前的新鲜包（未重新打包）"
+                              % int(time.time() - os.path.getmtime(fresh)),
+                              "error": None,
+                              "package": fresh,
+                              "package_bytes": os.path.getsize(fresh),
+                              "package_sha256": man.get("archive", {}).get("sha256"),
+                              "manifest": fresh[:-7] + ".manifest.json",
+                              "started_ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                              "finished_ts": time.strftime("%Y-%m-%d %H:%M:%S")})
+            return {"ok": True, "reused": True,
+                    "message": "5 分钟内已有打包产物，直接复用（未重新打包）",
+                    "state": _mig_state_snapshot()}
+        except (OSError, ValueError):
+            pass  # 读 manifest 失败就老实重打
     with _MIG_LOCK:
         if MIG_STATE.get("phase") == "running":
             return {"ok": False, "busy": True,
