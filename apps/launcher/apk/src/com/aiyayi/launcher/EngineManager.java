@@ -235,9 +235,17 @@ public final class EngineManager {
         // ---- /bin/sh -c ...（argv[49..51]）----
         argv.add("/bin/sh");
         argv.add("-c");
-        argv.add("echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web"
+        // v0.5.13：pty 强制行缓冲——node 对管道是块缓冲（4KB 堵积，pnpm 探活输出全憋着），
+        // tailer 无米下锅。外包 util-linux script（rootfs usr/bin/script 实锤在包，67KB）
+        // 让 stdout/stderr 变行缓冲，pnpm 子进程继承终端行为每行即出。
+        // 原命令含双引号/分号：外包层用单引号包裹+内部单引号转义（'\''）。
+        String innerCmd = "echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
-                + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open"
+                + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";
+        String escaped = innerCmd.replace("'", "'\\''");
+        argv.add("command -v script >/dev/null 2>&1"
+                + " && script -qfec '" + escaped + "' /dev/null"
+                + " || { echo $$ > /tmp/dsh-web.pid; " + innerCmd + "; }"
                 + " # aiyayi-launcher/second-instance");
 
         ProcessBuilder pb = new ProcessBuilder(argv);
