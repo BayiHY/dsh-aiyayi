@@ -348,11 +348,15 @@ public final class EngineManager {
         // pgrep -f '[l]auncher\.py' 在 proot /proc 共享命名空间下撞宿主 3081 的
         // launcher.py 进程（李浩 3091 装死至今的真根因；宿主进程常驻→判活恒真→永不拉起）。
         // /dev/tcp 设备文件 connect 是 sh 内建零依赖；launcher.pid 记账照写（供 3091 自我描述）。
+        // vc41（规格①主判据）：拉起 3091 时显式注入 AY_SELF_MODE=1——launcher.py
+        // _detect_self_mode 主判据吃这个 env（次判据 panel_port==3091 兜底），
+        // 面板 self 分支（ENGINE_DIR 三元/env_health 自家口径/instance_status 自家账）从此
+        // 不靠猜。env 放在 launcher.py 前缀（python 进程继承）。
         innerCmd = "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
                 + "if [ -f /root/workspace/aiyayi-launcher/launcher.py ]"
                 + " && ! (exec 3<>/dev/tcp/127.0.0.1/3091) 2>/dev/null; then"
                 + " (cd /root/workspace/aiyayi-launcher"
-                + " && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 &); fi; "
+                + " && AY_SELF_MODE=1 nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 &); fi; "
                 + innerCmd;
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"

@@ -57,23 +57,6 @@ PYTHON_BIN = sys.executable or "/opt/python/bin/python3"
 BIND_HOST = "127.0.0.1"
 
 
-def _detect_self_mode():
-    """vc38：3091 自家环境模式检测（面板只描述/管理自家环境，不碰 3081 账本）。
-    判据链：①AY_SELF_MODE 环境变量（显式开关，launcher-patch/兜底脚本可置）；
-    ②pidfile 端口=3091（config 首选 3091 且本进程绑的就是 3091）。
-    自家口径常量：DSH_HOME=/root/.dsh-launch、引擎 3090、runtime pidfile。"""
-    forced = os.environ.get("AY_SELF_MODE", "").strip()
-    if forced:
-        return forced == "1"
-    try:
-        cfg = load_config()
-        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == 3091:
-            return True
-    except Exception:
-        pass
-    return False
-
-
 # ★ 受保护端口：本启动器永远不会对它们做任何写操作（start 拒绝 / stop 拒绝）
 PROTECTED_PORTS = {3080, 52123}
 PROTECTED_PORTS_DESC = "3080=DSH官方引擎(活会话，绝不能动), 52123=TTS桥"
@@ -85,8 +68,10 @@ SELF_ENGINE_PORT = 3090
 SELF_PANEL_PORT = 3091
 
 def _detect_self_mode():
-    """判据链：①AY_SELF_MODE=1 环境变量（显式开关）；②pidfile 端口=3091（config 首选
-    3091 且本进程绑的就是 3091）。3081 宿主面板永远 False（⑥宿主不动）。"""
+    """vc41 双保险判据（双定义清理合一，本函数为唯一权威）：主判据=EngineManager 判活
+    前缀拉 3091 时显式注入 AY_SELF_MODE=1 env（vc41 起拉起链注入，env 在则 env 说了算）；
+    次判据=config panel_port==3091（兜底）。3081 宿主面板永远 False（⑥宿主不动）。
+    这条是"引擎卡未知"的根治——ENGINE_DIR 三元（vc40）随判据活。"""
     forced = os.environ.get("AY_SELF_MODE", "").strip()
     if forced:
         return forced == "1"
@@ -559,6 +544,10 @@ def _self_instance_status():
     else:
         info["uptime"] = None
         info["message"] = "自家环境未拉起（runtime.pid 无活账 + 3090 无监听）——在 APP 迁移页点「拉起环境」"
+    # vc41 ③【挂账·本轮不修】：3090 挂起案——TCP LISTEN 在（宿主 netstat 见 3090/3091 监听+CLOSE_WAIT
+    # 积压）但 HTTP 零应答（recv timeout，宿主侧 curl 同 000），形态=node event loop 冻死/
+    # accept 积压不消费。本轮不修，复现后取证（jstack 不可用→node 场景用 kill -USR1/
+    # clinic 或 engine 内核诊断）。台账已记。
     return info
 
 
@@ -1639,8 +1628,9 @@ def api_engine_update(body):
     return {"ok": True, "message": "引擎更新任务已启动（隔离目录 /opt/dsh2-engine，不影响 3080）", "target": target}
 
 
-def api_env_health():
-    """环境健康：只读体检，不装包不更新。五项：node/磁盘/内存/端口/TTS 桥。"""
+def _env_health_impl():
+    """vc41 ②：env_health 实际体（原体，抽出来给 8s 总时限线程跑）。
+    单线程 HTTPServer 的 handler 严禁无时限外呼（vc40 双进程挂起案教训）。"""
     items = []
     if SELF_MODE:
         # vc38 ②：自家口径——面板 3091/引擎 3090/rootfs 磁盘/node/内存，全从自家环境实测
@@ -1725,7 +1715,7 @@ def api_env_health():
     try:
         import urllib.request as _ur
         try:
-            with _ur.urlopen("http://127.0.0.1:52123/health", timeout=5) as _resp:
+            with _ur.urlopen("http://127.0.0.1:52123/health", timeout=3) as _resp:  # vc41：3s 时限
                 code = str(_resp.status)
         except _ur.HTTPError as _he:   # 非 2xx 也算"有应答"，HTTPError 带状态码
             code = str(_he.code)
@@ -1737,6 +1727,25 @@ def api_env_health():
             "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
+
+def api_env_health():
+    """vc41 ②：总时限壳——8s 内必返回；超时项标「探测超时」不全卡死。"""
+    import threading as _th
+    box = {}
+    def _run():
+        try:
+            box["res"] = _env_health_impl()
+        except Exception as exc:
+            box["res"] = {"ok": False, "items": [{"item": "环境检查", "ok": False,
+                          "value": f"检查线程异常: {exc.__class__.__name__}"}], "all_ok": False}
+    t = _th.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout=8.0)
+    if t.is_alive():
+        return {"ok": True, "items": [{"item": "环境检查", "ok": False,
+                "value": "探测超时（>8s，某项外呼卡死被总时限拦下；不影响面板其他功能）"}],
+                "all_ok": False, "timed_out": True}
+    return box.get("res") or {"ok": False, "items": [], "all_ok": False}
 def api_config_get():
     cfg = load_config()
     return {"ok": True, "config": cfg, "config_path": CONFIG_PATH,
