@@ -58,6 +58,9 @@ public class AdbKeepService extends Service {
         bridge.writeStatus();
         registerNetworkCallback();
         AuditLog.write("_service", "created", "", "started", null, 0);
+        // vc49 ④：FGS 在岗进黑匣子流（MIUI 杀进程前后对照锚点；obs/drain 线程挂在进程
+        // 生死上——FGS START_STICKY+startForeground 是它们唯一的保活伞）。
+        try { BootLogFeed.log("INFO", "[keepalive] FGS AdbKeepService 在岗（START_STICKY，obs/drain 线程保活伞）"); } catch (Throwable ignore) {}
     }
 
     @Override

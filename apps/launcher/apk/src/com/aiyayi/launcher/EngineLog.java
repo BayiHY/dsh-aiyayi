@@ -20,7 +20,13 @@ public final class EngineLog {
     public static void append(Context ctx, String event) {
         StringBuilder b = new StringBuilder();
         b.append("[").append(ts()).append("] ").append(scrub(event)).append('\n');
-        byte[] data = b.toString().getBytes();
+        String line = b.toString();
+        byte[] data = line.getBytes();
+        // vc49 ③：EngineLog→jsonl 全量镜像（filesDir engine-boot.log adb 读不到，
+        // 23:28 案梯度数据流失教训——obs/消失/exitCode 等关键事件双写保险）。
+        // vc49 ③：EngineLog→jsonl 全量镜像（防 filesDir 单点丢失；23:28 案梯度数据
+        // 流失教训——obs/消失/exitCode 等关键事件双写保险；脱敏已在 scrub 出口做过）。
+        try { BootLogFeed.raw(scrub(event)); } catch (Throwable ignore) {}
         boolean filesOk = false;
         try {
             FileOutputStream o = new FileOutputStream(new File(ctx.getFilesDir(), NAME), true);

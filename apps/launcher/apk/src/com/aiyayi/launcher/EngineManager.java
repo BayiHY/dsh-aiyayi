@@ -586,18 +586,27 @@ public final class EngineManager {
 
     private static void startHangObserver(final Context ctx) {
         if (hangObs != null && hangObs.isAlive()) return;
+        BootLogFeed.log("INFO", "[obs] 观察线程启动（30s 后每 10s 梯度采样；①②③黑匣子在岗）");
         hangObs = new Thread(new Runnable() { @Override public void run() {
             try { Thread.sleep(30_000); } catch (InterruptedException ie) { return; }
             boolean lastAlive = true;
             while (running) {
                 long obsAt = System.currentTimeMillis();
                 boolean alive = false;
+                String how = "http";
                 try {
-                    java.net.Socket s = new java.net.Socket();
-                    s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1500);
-                    s.close();
-                    alive = true;
-                } catch (Exception ignore) { }
+                    // vc49 ②：挂起侦测探活改 HTTP——TCP connect 在挂起态仍成功（内核 backlog
+                    // 代答）=alive 误判根因；真实 HTTP 请求收 401/任何应答=活，超时/拒连=死。
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("http://127.0.0.1:" + ENGINE_PORT + "/").openConnection();
+                    c.setConnectTimeout(1500);
+                    c.setReadTimeout(1500);
+                    int code = c.getResponseCode();   // 401/200/任何 HTTP 应答都算活
+                    c.disconnect();
+                    alive = (code > 0);
+                } catch (Exception tcpOrTimeout) {
+                    alive = false;
+                }
                 if (lastAlive && !alive) {
                     // ③进程消失侦测：上轮活→本轮死（时差+EOF 归因线索）
                     EngineLog.append(ctx, "[obs] 引擎消失事件：observeAt=" + obsAt
