@@ -87,6 +87,18 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         mWebView.setWebChromeClient(new android.webkit.WebChromeClient()); // v0.3.3 积压项：console/弹窗等 chrome 行为支持
+        // v0.6.0-alpha：CDP 断言通道——WebContents 远程调试开关（prefs "test/cdp"，
+        // 与勿扰屏开关同域；release 不默认开）。chrome devtools 经 localabstract
+        // webview_<pid> socket 读副屏 WebView DOM+截图。
+        if (getSharedPreferences("test", MODE_PRIVATE).getBoolean("cdp", false)
+                || VirtualScreenManager.isEnabled(this)) {
+            try {
+                android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+                EngineLog.append(this, "cdp debug enabled (test switch)");
+            } catch (Throwable t) {
+                EngineLog.append(this, "cdp enable fail: " + t.getClass().getSimpleName());
+            }
+        }
         mWebView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {

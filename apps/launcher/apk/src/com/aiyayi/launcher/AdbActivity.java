@@ -178,6 +178,28 @@ public class AdbActivity extends Activity {
         foot.setPadding(0, dp(4), 0, 0);
         card.addView(foot);
 
+        // v0.6.0-alpha：测试勿扰屏开关（虚拟屏流水线工作台；默认关，开=造屏常驻）
+        android.widget.Switch vdisp = new android.widget.Switch(this);
+        vdisp.setText("测试勿扰屏（隐形虚拟屏 · 流水线工作台）");
+        vdisp.setTextColor(FG);
+        vdisp.setTextSize(12);
+        vdisp.setChecked(VirtualScreenManager.isEnabled(this));
+        vdisp.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                VirtualScreenManager.setEnabled(AdbActivity.this, on);
+                setPairMsg(on ? "勿扰屏已开（displayId=" + VirtualScreenManager.get(AdbActivity.this).displayId() + "）"
+                              : "勿扰屏已关", !on);
+            }
+        });
+        card.addView(vdisp);
+
+        TextView foot2 = new TextView(this);
+        foot2.setText("勿扰屏=无实体呈现的虚拟屏（主屏零占用）；smoke 流水线经 am start --display 在其上跑 U1-U9，断言走 CDP。");
+        foot2.setTextColor(SUB);
+        foot2.setTextSize(9);
+        foot2.setPadding(0, dp(2), 0, 0);
+        card.addView(foot2);
+
         updateAdbCard();
         return card;
     }
