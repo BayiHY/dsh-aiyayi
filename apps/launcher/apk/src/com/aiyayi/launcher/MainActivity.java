@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         AppCtx.init(this); // v0.5.0：GuestSetup 的 asset 拷贝需要应用级 Context
+        BootLogFeed.init(this); // v0.5.7：拉起日志事件流（面板 /api/boot_log 共享源）
         installCrashGuard();
         Window w = getWindow();
         if (w != null) {
@@ -327,51 +328,89 @@ public class MainActivity extends Activity {
     }
 
     /** v0.5.6 案4：拉起链逐级状态文案（三行滚动+耗时标注+超时提示），案1 同链统一入口。 */
+
+    private TextView bootTerm;          // 终端风日志区
+    private android.widget.ScrollView bootTermScroll;
     private volatile boolean relaunchTickerOn = false;
 
     private void doRelaunch(final Button go, final TextView st) {
         go.setEnabled(false);
+        st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("拉起流程开始（用户点击「拉起环境」）");
+        BootLogFeed.feedFromEngineLog(this); // 上一段真日志尾部 20 行打底
+        buildTerminalIntoPage((LinearLayout) st.getParent());
         relaunchTickerOn = true;
-        final long t0 = System.currentTimeMillis();
         final Runnable ticker = new Runnable() {
-            private int phase = 0; // 0=进程拉起 1=token 捕获 2=面板应答
             @Override public void run() {
-                long el = (System.currentTimeMillis() - t0) / 1000;
-                String[] names = {"① 进程拉起中（proot+node，约 5-15s）",
-                        "② token 捕获中（引擎起名号，约 10-30s）",
-                        "③ 面板应答确认（3090 连通，约 3-10s）"};
-                String line = names[Math.min(phase, 2)] + " · 已用 " + el + "s";
-                if (el > 270) line += "（超预期 1.5 倍——仍在工作中，未卡死）";
-                st.setTextColor(Color.parseColor("#DDDDDD"));
-                st.setText(line + "\n完成自动进面板；失败原因会显示在下一行");
-                phase = el > 15 ? 1 : 0;
-                if (el > 45) phase = 2;
-                if (!isFinishing() && relaunchTickerOn) st.postDelayed(this, 1000);
+                refreshTerminal();
+                if (!isFinishing() && relaunchTickerOn) {
+                    bootTerm.postDelayed(this, 500);
+                }
             }
         };
-        ticker.run();
+        bootTerm.post(ticker);
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
                     EngineManager.start(MainActivity.this,
                             EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                     EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
+                    relaunchTickerOn = false;
                     runOnUiThread(new Runnable() {
                         @Override public void run() { switchToPanelAfterBoot(); }
                     });
                 } catch (final Exception e) {
-                    relaunchTickerOn = false; // 停轮播
+                    relaunchTickerOn = false;
                     EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
+                            refreshTerminal(); // 失败行已由 fail() 写入流（红色置顶复述）
                             go.setEnabled(true);
-                            st.setTextColor(Color.parseColor("#FF5C5C"));
-                            st.setText("✗ 拉起失败：" + e.getMessage());
                         }
                     });
                 }
             }
         }, "aiyayi-relaunch").start();
+    }
+
+    /** v0.5.7：把终端风日志区插进插页（st 位置），深底/等宽/绿字，可上滑自动滚底。 */
+    private void buildTerminalIntoPage(LinearLayout page) {
+        if (bootTerm != null && bootTerm.getParent() != null) return; // 已在
+        bootTermScroll = new android.widget.ScrollView(this);
+        bootTermScroll.setVerticalScrollBarEnabled(true);
+        bootTerm = new TextView(this);
+        bootTerm.setTypeface(android.graphics.Typeface.MONOSPACE);
+        bootTerm.setTextSize(10);
+        bootTerm.setTextColor(Color.parseColor("#33FF66"));
+        bootTerm.setBackgroundColor(Color.parseColor("#0A0F0A"));
+        int p = dp(8);
+        bootTerm.setPadding(p, p, p, p);
+        bootTermScroll.addView(bootTerm);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(180));
+        lp.topMargin = dp(8);
+        page.addView(bootTermScroll, 3, lp); // 插在状态行原位置附近（go 之后）
+        refreshTerminal();
+    }
+
+    /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
+    private void refreshTerminal() {
+        if (bootTerm == null) return;
+        java.util.List<String> lines = BootLogFeed.snapshot();
+        StringBuilder sb = new StringBuilder();
+        String lastFail = null;
+        for (String l : lines) {
+            sb.append(l).append('\n');
+            if (l.contains("[FAIL]")) lastFail = l;
+        }
+        if (lastFail != null) {
+            sb.insert(0, lastFail + "\n↑ 最近失败（详情见下方时序）\n\n");
+        }
+        bootTerm.setText(sb.toString());
+        bootTermScroll.post(new Runnable() {
+            @Override public void run() { bootTermScroll.fullScroll(android.view.View.FOCUS_DOWN); }
+        });
     }
 
     /** 自举引导页（v0.5.0）：检测 DSH-Go → 展示状态 → 用户主动点「拉起环境」才开跑（绝不静默自动）。 */

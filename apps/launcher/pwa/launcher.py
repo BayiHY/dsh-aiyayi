@@ -740,7 +740,24 @@ ENGINE_CMD_EXAMPLES = [
 ]
 
 
-def api_instance_url(target=None):
+def api_boot_log():
+    """v0.5.7：APP 拉起链事件流（Download/DSH-Go/boot-log.jsonl，APK BootLogFeed 双写）。
+    面板控制台围观用：终端深色系渲染，与 APP 内日志区同款风格。"""
+    path = "/sdcard/Download/DSH-Go/boot-log.jsonl"
+    events = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    events.append(json.loads(line))
+                except Exception:
+                    events.append({"ts": "?", "level": "RAW", "text": line[:120]})
+    except OSError as exc:
+        return {"ok": False, "error": f"boot-log.jsonl 读不到（{exc}）", "events": []}
+    return {"ok": True, "count": len(events), "events": events[-200:]}
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
 
     target=runtime（v0.5.3 案1）：优先返回"拉起环境创建的新实例"（面板文件账 instance.pid
@@ -1353,6 +1370,9 @@ body.view-console #viewDsh{display:none}
     <button id="btnStop" class="btn danger">停止实例</button>
   </div>
   <div class="kv" id="kv"></div>
+  <div class="loghead" style="margin-top:10px"><span class="logmeta">自家环境拉起日志（APP 侧事件流）</span><span class="logmeta" id="bootLogCount"></span></div>
+  <div class="log" id="bootLog" style="color:#33ff66;background:#0a0f0a;max-height:180px">（暂无事件——APP 内点「拉起环境」后此处实时围观）</div>
+</div>
 </div>
 
 <div class="card">
@@ -1441,6 +1461,16 @@ async function refresh(){
     $('btnStart').disabled = running;
     $('btnStop').disabled = !running;
     instRunning = running;
+    // v0.5.7：自家环境拉起日志围观（APK BootLogFeed 的 jsonl 事件流）
+    try{
+      const bl = await jfetch('/api/boot_log');
+      const el = $('bootLog');
+      if (bl.ok && bl.events.length){
+        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\\n');
+        $('bootLogCount').textContent = bl.count + ' 条';
+        el.scrollTop = el.scrollHeight;
+      }
+    }catch(e){ /* 无日志文件时静默保持占位 */ }
     const bd = $('btnDsh');
     if (running) {
       bd.classList.remove('disabled');
@@ -1760,6 +1790,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
             elif path == "/api/instance_url":
                 q = parse_qs(urlparse(self.path).query)
                 self._send_json(api_instance_url(target=q.get("target", [None])[0]))
+            elif path == "/api/boot_log":
+                self._send_json(api_boot_log())
             elif path == "/api/plugin/status":
                 self._send_json(api_plugin_status())
             elif path == "/api/plugin/check":

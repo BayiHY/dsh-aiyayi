@@ -169,6 +169,8 @@ public final class EngineManager {
                 proc = null; // 进程句柄不在本进程：stop 链走 pidfile 兜底（设计内）
                 EngineLog.append(ctx, "orphan takeover: engine alive on " + ENGINE_PORT
                         + ", token restored from prefs");
+                BootLogFeed.resetSession();
+                BootLogFeed.ok("孤儿接管：引擎已在 3090 活着，token 从盘上恢复（未重新拉起）");
                 return token;
             }
             // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
@@ -176,8 +178,11 @@ public final class EngineManager {
             if (portUp) EngineLog.append(ctx, "engine alive on " + ENGINE_PORT
                     + " but no saved token; relaunching");
         }
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("① 前置清扫（孤儿 proot / 运行时核对）");
         GuestSetup.prepareAll(ctx, rootfs, null);
         reapOrphanProots(ctx); // v0.5.6 案3：拉起前清自家 uid 孤儿 proot（3090 撞端口的因）
+        BootLogFeed.ok("① 前置清扫完成（" + ((System.currentTimeMillis() - startedAt) / 1000) + "s 内）");
 
         File bin = new File(filesDir, RuntimeExtractor.BIN_DIR);
         String nativeLib = bin.getAbsolutePath();           // {NATIVE_LIB_DIR}
@@ -247,7 +252,9 @@ public final class EngineManager {
         pb.environment().put("LD_LIBRARY_PATH", nativeLib);
         running = true;
         startedAt = System.currentTimeMillis();
+        BootLogFeed.stage("② proot 拉起（五件套 argv）");
         proc = pb.start();
+        BootLogFeed.ok("② proot 进程已起（pid=" + pidOf() + "）");
         pid = pidOf();
 
         // ---- token 轮询（180s）+ 端口探测（90s），口径照 DshProcess.kt:512/:417 ----
@@ -272,10 +279,13 @@ public final class EngineManager {
                 if (m.find()) {
                     baseUrl = m.group(1);
                     token = m.group(2);
+                    BootLogFeed.ok("③ token 捕获完成（耗时 "
+                            + (System.currentTimeMillis() - startedAt) / 1000 + "s）");
                     break;
                 }
             }
             if (running && token == null) {
+                BootLogFeed.fail("③ token 捕获超时（180s 预算用尽）");
                 throw new Exception("180s 内未捕获 token URL（超时）");
             }
             // 端口探测 90s（250ms 间隔）
@@ -293,14 +303,23 @@ public final class EngineManager {
                 }
                 Thread.sleep(250);
             }
-            if (running && !up) throw new Exception("token 已出但 90s 内端口 3090 未连通");
+            if (running && !up) {
+                BootLogFeed.fail("④ 端口 3090 连通失败（90s 预算）");
+                throw new Exception("token 已出但 90s 内端口 3090 未连通");
+            }
+            BootLogFeed.ok("④ 端口 3090 连通（引擎应答正常）");
             EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
                     + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
+            BootLogFeed.ok("⑤ 引擎就绪（总耗时 "
+                    + (System.currentTimeMillis() - startedAt) / 1000 + "s，pid=" + pid + "）");
+            BootLogFeed.feedFromEngineLog(ctx); // 真日志尾部 20 行混排
             persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
             return token;
         } catch (Exception e) {
+            BootLogFeed.fail("拉起失败：" + e.getMessage());
+            BootLogFeed.feedFromEngineLog(ctx);
             EngineLog.append(ctx, "engine start FAILED: " + e.getMessage() + "\n---- log tail ----\n" + logTail);
             stopQuietly();
             throw e;
