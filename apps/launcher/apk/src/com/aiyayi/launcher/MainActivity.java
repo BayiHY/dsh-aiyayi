@@ -149,7 +149,25 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 boolean up = engineUp();
-                if (up || EngineManager.isRunning()) return; // 活着/正在拉：不打扰
+                if (up) {
+                    // v0.5.5：孤儿接管场景——引擎活着、token 已落盘：直接载 3090 token 页，
+                    // 不进插页也不空载 3081 面板（那不是自家环境的主页）。
+                    String t = EngineManager.token();
+                    for (int i = 0; i < 10 && (t == null || t.isEmpty()); i++) {
+                        EngineManager.tryOrphanTakeover(MainActivity.this);
+                        try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+                        t = EngineManager.token();
+                    }
+                    if (t != null && !t.isEmpty()) {
+                        final String u = "http://127.0.0.1:3090/?token=" + t;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() { mWebView.loadUrl(u); }
+                        });
+                        return;
+                    }
+                    return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
+                }
+                if (EngineManager.isRunning()) return; // 正在拉：不打扰
                 runOnUiThread(new Runnable() {
                     @Override public void run() { if (!isFinishing()) showEngineDown(); }
                 });
@@ -220,7 +238,24 @@ public class MainActivity extends Activity {
         back.setBackgroundColor(Color.TRANSPARENT);
         back.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                // v0.5.5 案1 闪退实修：原实现 new FrameLayout 后 addView(mWebView)——插页
+                // 已 setContentView 挂过 mWebView，再挂=IllegalStateException
+                // "child already has a parent" 进程崩（还连带杀死 token 捕获窗线程=案2断点）。
+                // 正确姿势：ContentView 换层=把旧 ContentView 整体摘下换新，WebView 不重复挂。
+                android.view.ViewGroup content = findViewById(android.R.id.content);
+                android.view.View cur = content.getChildAt(0);
                 FrameLayout root = new FrameLayout(MainActivity.this);
+                if (cur != mWebView && cur != mErrorView && cur != null) {
+                    // 插页在位：先摘插页（它没有复用价值，直接丢弃）
+                    content.removeView(cur);
+                }
+                // WebView/ErrorView 仍挂在某个旧 FrameLayout 里：先从旧父摘下再挂新层
+                if (mWebView.getParent() instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) mWebView.getParent()).removeView(mWebView);
+                }
+                if (mErrorView.getParent() instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) mErrorView.getParent()).removeView(mErrorView);
+                }
                 root.addView(mWebView);
                 root.addView(mErrorView);
                 setContentView(root);
@@ -404,38 +439,36 @@ public class MainActivity extends Activity {
 
     /** 引擎就绪：恢复 WebView 视图（v0.5.1：悬浮控件全撤，纯净 WebView）；先探 3091 自家面板（2s），可达加载面板，否则直载引擎 token URL。 */
     private void switchToPanelAfterBoot() {
+        // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
+        android.view.ViewGroup content = findViewById(android.R.id.content);
+        android.view.View cur = content.getChildAt(0);
+        if (cur != null && cur != mWebView && cur != mErrorView
+                && cur.getParent() == content) content.removeView(cur);
+        if (mWebView.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) mWebView.getParent()).removeView(mWebView);
+        }
+        if (mErrorView.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) mErrorView.getParent()).removeView(mErrorView);
+        }
         FrameLayout root = new FrameLayout(this);
         root.addView(mWebView);
         root.addView(mErrorView);
         setContentView(root);
-        postBoot("✓ 解包完成，拉起引擎…", 100);
+        postBoot("✓ 引擎会话就绪，打开面板…", 100);
         new Thread(new Runnable() {
             @Override public void run() {
-                // v0.5.2 修（Bug1）：完成判据=引擎 web 可达（3090，401/200 均算活）+ token 捕获成功。
-                // 原判据等 bridge socket connected=true，但 A 批设计就不挂 aiyayi-bridge
-                // （import map 槽位未供，判死在案）——判据与设计矛盾，卡死根因。
-                // bridge connected 降级为状态信息行（"桥接：B 批接入"），绝不阻塞。
-                String tokenUrl = null;
-                for (int i = 0; i < 90; i++) { // 最多 ~180s
-                    try {
-                        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                                new java.net.URL("http://127.0.0.1:3090/").openConnection();
-                        c.setConnectTimeout(1500);
-                        c.setReadTimeout(1500);
-                        int code = c.getResponseCode();
-                        c.disconnect();
-                        if (code == 200 || code == 401) { // 引擎活着（401=等 token 的正常形态）
-                            String t = EngineManager.token();
-                            if (t != null && !t.isEmpty()) {
-                                tokenUrl = "http://127.0.0.1:3090/?token=" + t;
-                                break;
-                            }
-                        }
-                    } catch (Exception ignore) {}
-                    try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                // v0.5.5 案2 同修：EngineManager.start() 返回即已保证「token 捕获+3090 连通」
+                //（内部两道门），此处不再二次 180s 轮询——孤儿接管/正常拉起都直达加载。
+                // 理论上 token 已在手；仍防御一层：5s 内轮询 token 防时序竞态，超时也照载
+                //（cookie 换不了就撞 401 页，用户点重试）。
+                String t = EngineManager.token();
+                for (int i = 0; i < 10 && (t == null || t.isEmpty()); i++) {
+                    try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+                    t = EngineManager.token();
                 }
-                final String url = tokenUrl != null ? tokenUrl
-                        : (panelProbe() ? "http://127.0.0.1:3091/" : "http://127.0.0.1:3090/");
+                final String url = (t == null || t.isEmpty())
+                        ? (panelProbe() ? "http://127.0.0.1:3091/" : "http://127.0.0.1:3090/")
+                        : "http://127.0.0.1:3090/?token=" + t;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         postBoot("✓ 引擎就绪，打开面板…", 100);
@@ -443,7 +476,7 @@ public class MainActivity extends Activity {
                     }
                 });
             }
-        }, "aiyayi-engine-probe").start();
+        }, "aiyayi-engine-load").start();
     }
 
     /** 3091 自家面板可达性（2s 探测）。 */

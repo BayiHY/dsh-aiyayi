@@ -41,6 +41,54 @@ public final class EngineManager {
     private static volatile long pid = -1;
     private static volatile long startedAt = 0;
 
+    // ==================== v0.5.5 案2：token 落盘 + 孤儿接管 ====================
+    // 【断点钉死】v0.5.4 真机"永远拉起中"链：插页「先回主面板」addView 已挂 view 闪退
+    // （IllegalStateException）→ 进程死 → start() 线程死在 token 捕获窗 → token 静态字段
+    // 随进程蒸发 → 但 proot/node 是孤儿继续活（3090=401 应答）→ APP 重启后 statics 清零、
+    // onCreate 判活跳过插页 → token 无处取回，UI 卡死。修：token/startedAt 落 prefs，
+    // start() 入口发现"进程活着（3090 可达）但自己没有 token"→ 读盘接管，不再重启。
+
+    private static final String PREFS = "engine";
+    private static final String K_TOKEN = "token";
+    private static final String K_PID = "pid";
+
+    private static android.content.SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** v0.5.5：探测式接管（不拉起、不阻塞）——引擎活着且盘里有 token 就恢复内存态。
+     *  @return 恢复成功（token 已在手）true；否则 false（未拉起/无盘 token）。 */
+    public static synchronized boolean tryOrphanTakeover(Context ctx) {
+        if (running && token != null && !token.isEmpty()) return true;
+        String saved = prefs(ctx).getString(K_TOKEN, "");
+        if (saved.isEmpty()) return false;
+        boolean portUp = false;
+        try {
+            java.net.Socket s = new java.net.Socket();
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
+            s.close();
+            portUp = true;
+        } catch (Exception ignore) {}
+        if (!portUp) return false;
+        token = saved;
+        baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";
+        running = true;
+        startedAt = System.currentTimeMillis();
+        pid = prefs(ctx).getLong(K_PID, -1);
+        proc = null;
+        EngineLog.append(ctx, "orphan takeover (probe): token restored");
+        return true;
+    }
+
+    private static void persistToken(Context ctx) {
+        try {
+            prefs(ctx).edit()
+                    .putString(K_TOKEN, token == null ? "" : token)
+                    .putLong(K_PID, pid)
+                    .apply();
+        } catch (Exception ignore) {}
+    }
+
     private EngineManager() {}
 
     public static synchronized boolean isRunning() { return running; }
@@ -58,6 +106,33 @@ public final class EngineManager {
     /** 拉起引擎（阻塞至 token 捕获 + 端口连通，或超时失败）。回调均在调用线程。 */
     public static synchronized String start(Context ctx, File rootfs, File filesDir) throws Exception {
         if (running) return token;
+        // v0.5.5 孤儿接管：proot/node 还活着（3090 可达）但本进程 statics 已清（覆盖装/
+        // 闪退重启）——prefs 里有 token 就直接恢复，绝不重复拉起（会撞端口/杀孤儿的坑）。
+        {
+            String saved = prefs(ctx).getString(K_TOKEN, "");
+            boolean portUp = false;
+            try {
+                java.net.Socket s = new java.net.Socket();
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
+                s.close();
+                portUp = true;
+            } catch (Exception ignore) {}
+            if (portUp && !saved.isEmpty()) {
+                token = saved;
+                baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";
+                running = true;
+                startedAt = System.currentTimeMillis();
+                pid = prefs(ctx).getLong(K_PID, -1);
+                proc = null; // 进程句柄不在本进程：stop 链走 pidfile 兜底（设计内）
+                EngineLog.append(ctx, "orphan takeover: engine alive on " + ENGINE_PORT
+                        + ", token restored from prefs");
+                return token;
+            }
+            // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
+            //（proot --kill-on-exit 会顶掉旧实例）
+            if (portUp) EngineLog.append(ctx, "engine alive on " + ENGINE_PORT
+                    + " but no saved token; relaunching");
+        }
         GuestSetup.prepareAll(ctx, rootfs, null);
 
         File bin = new File(filesDir, RuntimeExtractor.BIN_DIR);
@@ -177,6 +252,7 @@ public final class EngineManager {
             if (running && !up) throw new Exception("token 已出但 90s 内端口 3090 未连通");
             EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
                     + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
+            persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
             return token;
@@ -223,6 +299,7 @@ public final class EngineManager {
             try { proc.destroy(); } catch (Exception ignore) {}
         }
         token = null; baseUrl = null;
+        try { prefs(ctx).edit().remove(K_TOKEN).remove(K_PID).apply(); } catch (Exception ignore) {} // v0.5.5 同步清盘
         EngineLog.append(ctx, "engine stopped");
     }
 
