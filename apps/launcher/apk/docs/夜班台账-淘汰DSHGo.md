@@ -176,3 +176,4 @@
 - 【判死】「APK 保持 targetSdk 33 同时 proot 拉起」——W^X 前提下不成立，已降 28（DSH-Go 同款）。
 - 【判死】「A 批挂 aiyayi-bridge」——auth/bridge 源不在 launcher 仓（在 DSH-Go 侧），import map 槽位未供给，挂载必炸启动；ai.patch.yml 降为纯 registry 兜底。
 - 【环境纪要】实施班演练曾把共享 panel-port.json 写成 3091（旧 stage 的 launcher.py 无跳过开关）+ 演练面板杀残留——已全部清理复原，3081 现役面板全程无扰。
+- [2026-11-29 08:52] apk-auth-trim（修复批 v0.5.1）：诊断定案引用 app-crash-diag-report.md——主案=v0.5.0-alpha 哈希 procedure 错位（量了解压流，manifest 锚定压缩流），已改回压缩流校验+verify 每4MB回调；v0.4.3 无崩溃（4连FATAL归v0.2）。本批同时：权限首启申请+EngineLog反序+panel-port重试+WebView第三方cookie、悬浮控件全撤（朗读/ADB移入面板scheme入口，AdbActivity独立页，一键连接127.0.0.1:5555第一顺位）、launcher.py控制台页加朗读/手机调试按钮（运行位已备份重启，3081 200验过，备份launcher.py.bak-pre-v051-004950）。versionCode 14，三绿+dex ALL-GREEN，产物娅伊面板-v0.5.1.apk。

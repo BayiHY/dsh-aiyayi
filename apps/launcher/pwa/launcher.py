@@ -1291,6 +1291,11 @@ body.view-console #viewDsh{display:none}
 <div class="card">
   <a class="btn dsh" id="btnDsh" href="#">进入 DSH →</a>
   <p class="note">进入全屏标签视图：每个标签一台设备的 DSH 界面（同机内嵌、跨机 ↗ 外开；标签随远程主机自动增删）。实例停止时置灰。</p>
+  <div class="actions" style="margin-top:8px">
+    <a class="btn ghost" id="btnRead" href="aiyayi://read">朗读 ↗</a>
+    <a class="btn ghost" id="btnAdb" href="aiyayi://adb">手机调试 ↗</a>
+    <span class="note" style="margin-left:6px">APP 内经原生层外开/调试；浏览器打开时无动作。</span>
+  </div>
 </div>
 
 <div class="card">

@@ -16,8 +16,9 @@ import java.util.zip.ZipFile;
  * 运行时抽取器（v0.5.0 A 批）：从 DSH-Go base.apk 流式抽取 rootfs tar.xz 与 proot 四件套。
  *
  * 数据流（台账「过渡路线」定版，逻辑对齐 docs/夜班附件-流式抽取校验脚本.py）：
- *   ZipFile.open(rootfs asset) → XZInputStream（边解压边流） → sha256 逐块核对 manifest.rootfsSha256
- *   → 先整流校验通过 → 再 TarInputStream 落位（staging，最后 rename 原子换入）。
+ *   ZipFile.open(rootfs asset) → sha256 逐块核对压缩原始流（manifest.rootfsSha256 锚点，
+ *   v0.5.1 修复：v0.5.0-alpha 误量解压流）→ 校验通过 → XZInputStream 解包
+ *   → TarInputStream 落位（staging，最后 rename 原子换入）。
  *   ★先校验后落位：sha 不匹配即停即报，绝不把未验证的半截数据写进目标目录。
  *   流量=0（本机读 APK）、条目数≈31603、未压 781.6MB（侦察实测 27.9s 量级，Java 侧略慢属正常）。
  *
@@ -42,7 +43,7 @@ public final class RuntimeExtractor {
         public boolean ok;
         public String error = "";
         public long entries;       // 落位条目数
-        public long bytes;         // 解压后总字节
+        public long bytes;         // v0.5.1：压缩流字节（与 manifest.rootfsBytes 同口径）
         public String version;     // 写入 rootfs.version 的内容（runtimeVersion）
     }
 
@@ -86,7 +87,12 @@ public final class RuntimeExtractor {
             return r;
         }
         try {
-            // ---- 阶段①：流式 sha256 校验（边解压边算，零中间落盘）----
+            // ---- 阶段①：流式 sha256 校验（v0.5.1 修复：哈希对象=zip 压缩原始流）----
+            // 【坐实 2026-11-29 诊断】v0.5.0-alpha 先过 XZInputStream 再 update，哈希的是解压
+            // 后 tar 流；而 manifest.rootfsSha256 锚定 xz 压缩流（实跑：压缩流
+            // 155,637,032B/39c974c5…==manifest，解压流 805,877,760B/9c3385f7…≠manifest），
+            // 造成"对方包不一致"误报。本版与 docs/夜班附件-流式抽取校验脚本.py 逐行对齐：
+            // 先对压缩流 update 完整校验，通过后才建 XZInputStream 解包。
             lastCbEntries = 0; // 进度节流计数器归零（重试场景从 0 重走）
             long t0 = System.currentTimeMillis();
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
@@ -94,26 +100,31 @@ public final class RuntimeExtractor {
             ZipEntry asset = zip.getEntry("assets/runtime/" + dsh.rootfsAssetName);
             if (asset == null) { zip.close(); r.error = "对方 APK 内无 assets/runtime/" + dsh.rootfsAssetName; return r; }
             InputStream raw = zip.getInputStream(asset);
-            // dictSize=8MiB（构建期 XZ_PRESET=6，build-runtime.sh L59 注释明写为 xz-java 手机端设计），
-            // 默认构造自动适配该字典，无需显式内存参数。
-            XZInputStream xz = new XZInputStream(raw);
             byte[] buf = new byte[1 << 20];
-            long plain = 0;
+            long compressed = 0;
+            long lastVerifyCb = 0;
+            long total = dsh.rootfsBytes > 0 ? dsh.rootfsBytes : asset.getSize();
             int n;
-            while ((n = xz.read(buf)) > 0) {
+            while ((n = raw.read(buf)) > 0) {
                 sha.update(buf, 0, n);
-                plain += n;
+                compressed += n;
+                // v0.5.1：verify 进度回调（每 4MB 一次）——v0.5.0 校验期零更新，
+                // UI 停"准备中"十几秒才突然失败，用户无从判断卡死还是正常。
+                if (cb != null && compressed - lastVerifyCb >= (4L << 20)) {
+                    lastVerifyCb = compressed;
+                    cb.on("verify", "sha256 流式（压缩流）", compressed, total,
+                            total > 0 ? (int) Math.min(99, compressed * 100 / total) : 0);
+                }
             }
-            xz.close();
             raw.close();
             String got = hex(sha.digest());
             if (!got.equalsIgnoreCase(dsh.rootfsSha256)) {
                 zip.close();
-                r.error = "rootfs sha256 不匹配：expect=" + dsh.rootfsSha256.substring(0, 12)
-                        + "… got=" + got.substring(0, 12) + "…（对方包与官方发布物不一致，停）";
+                r.error = "rootfs sha256 不匹配：expect=" + dsh.rootfsSha256.substring(0, 16)
+                        + "… got=" + got.substring(0, 16) + "…（对方包与官方发布物不一致，停）";
                 return r;
             }
-            if (cb != null) cb.on("verify", "sha256 一致", plain, plain, 100);
+            if (cb != null) cb.on("verify", "sha256 一致（压缩流锚点）", compressed, compressed, 100);
             zip.close();
 
             // ---- 阶段②：整包解包（校验已过，直接流式解压落位）----
@@ -128,7 +139,7 @@ public final class RuntimeExtractor {
             zip = new ZipFile(dsh.sourceDir);
             asset = zip.getEntry("assets/runtime/" + dsh.rootfsAssetName);
             raw = zip.getInputStream(asset);
-            xz = new XZInputStream(raw);
+            XZInputStream xz = new XZInputStream(raw); // 校验已过（压缩流锚点），此刻才开解压
             org.apache.commons.compress.archivers.tar.TarArchiveInputStream tar =
                     new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(
                             new BufferedInputStream(xz, 1 << 20));
@@ -236,7 +247,7 @@ public final class RuntimeExtractor {
             if (cb != null) cb.on("done", "四件套就位", 4, 4, 100);
             r.ok = true;
             r.entries = entries;
-            r.bytes = plain;
+            r.bytes = compressed; // v0.5.1：口径=压缩流字节数（与 manifest.rootfsBytes 同锚点）
             r.version = version;
             return r;
         } catch (Exception e) {

@@ -35,6 +35,8 @@ DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎�
 | v0.4.1 | 授权"成功无状态"根修（localStorage 收割）+ 删悬浮账号按钮 | 3.81 MB |
 | v0.4.2 | 删邮箱密码登录（认证只留知乎 OAuth 扫码）+ 绑定状态行 + 悬浮「朗读」按钮 | 3.81 MB |
 | v0.4.3 | ADB 配置卡落地（配对/连接/自动重连/状态行）+ tcpip 5555 保活 + status.json 常写修复 | 3.81 MB |
+| v0.5.0-alpha | 环境自举 A 批（RuntimeExtractor/EngineManager/GuestSetup） | 4.4 MB |
+| v0.5.1 | 指纹修复（压缩流锚点）+ verify 进度 + 权限/日志 + 悬浮全撤 + 面板 scheme 入口 | 4.47 MB |
 | v0.5.0-alpha | **环境自举 A 批**：检测 DSH-Go → 流式 sha256 校验直取 rootfs → 解包落位 → proot 拉起自家引擎 3090/面板 3091 | 4.47 MB |
 
 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
@@ -242,6 +244,37 @@ pair+connect+30s 兜底循环/AdbKeyStore 身份自管）一直在，缺的是 U
 验证深度：静态三绿 + dex 字节级 ALL-GREEN（v0.4.2 删除项零回流 + v0.4.3 新增串全在 +
 签名证书 SHA-256 三版一致）；tcpip:5555 真机端点活性已由 proot 侧 mc_adb 连通坐实
 （192.168.0.106:5555 state=device）。运行时验证（APP 内配对/连接/保活切换）等用户装机实测。
+
+## v0.5.1：修复批（2026-11-29，诊断定案落地）
+
+诊断依据：`/tmp/app-crash-diag-report.md`（app-crash-diag 完整取证，2026-11-29 CST 晨）。
+
+1. **指纹修复（主案，最高优先）**：RuntimeExtractor 校验哈希对象从解压流改回**压缩原始流**
+   ——v0.5.0-alpha 先过 XZInputStream 再 update，量的是解压后 tar 流；manifest.rootfsSha256
+   锚定 xz 压缩流（实跑：压缩流 155,637,032B/39c974c5…==manifest，解压流
+   805,877,760B/9c3385f7…≠manifest），"对方包不一致"系 APP 量错对象。本版与
+   docs/夜班附件-流式抽取校验脚本.py 逐行对齐：先对压缩流 update 完整校验，通过后才建
+   XZInputStream 解包；r.bytes 口径同步改压缩字节数；expect/got 前 16 位。
+2. **verify 进度回调**：校验循环每 4MB on("verify")——v0.5.0 校验期零更新，UI 停
+   "准备中"十几秒才突然失败。
+3. **权限+日志**：MainActivity 首启主动 requestPermissions(READ/WRITE_EXTERNAL_STORAGE)
+   （拒绝不阻塞）；EngineLog 落盘反序——filesDir 为主落点（必成），Download 尽力，
+   Download 失败本身记一条进 filesDir（含原因，不再静默吞——诊断 §1.5 日志不可达根因）。
+4. **v0.4.3 显示问题防御修复**：panel-port.json 读取重试 3 次×1s（launcher 重启竞态窗口，
+   诊断 §3①旁证）；WebView 补 CookieManager.setAcceptThirdPartyCookies+setAcceptCookie
+   （iframe 嵌 3082 登录态 cookie 立不住=高概率根因 §3③）。
+5. **UI 整改（李浩晨间定稿戒律）**：悬浮控件全撤（v0.4.2 朗读钮/v0.4.3 ADB 卡删除），
+   壳层回归纯净 WebView。朗读→面板控制台页 aiyayi://read（APK 拦截走原 instance_url→
+   Chrome 逻辑）；ADB→独立原生页 AdbActivity（卡片整体迁入，入口 aiyayi://adb）。
+   一键连接策略：127.0.0.1:5555 第一顺位（诊断 §4 实测 tcpip 模式回环真通，免疫 IP 漂移），
+   LAN 降为手动输入，mDNS/缓存链保留。
+6. **面板侧**：launcher.py 控制台页加「朗读 ↗/手机调试 ↗」两按钮（scheme 形式，浏览器打开
+   无动作）；运行位已同步（备份 launcher.py.bak-pre-v051-004950）+ 重启 3081（curl 200 +
+   按钮内容验证）。
+
+验证深度：静态三绿 + dex ALL-GREEN（MainActivity 悬浮件专属文案零残留、AdbActivity 功能
+文案/压缩流校验串全在、签名证书 SHA-256 与历史各版一致）；哈希 procedure 与夜班附件脚本
+同锚点（压缩流/155,637,032B/39c974c5…）。运行时验证等用户装机实测。
 
 ### v0.3.2 候选
 - Custom Tab 深链回调 OAuth（省轮询）；

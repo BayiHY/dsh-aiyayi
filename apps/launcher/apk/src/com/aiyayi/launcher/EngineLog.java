@@ -6,8 +6,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 
 /**
- * 自举黑匣子（v0.5.0）：抽取/拉起/探活全程留痕，双落点沿 OauthDebug 模式——
- * App filesDir 必成 + Download/DSH-Go/ 尽力（用户可读、proot 可读）。
+ * 自举黑匣子（v0.5.0/v0.5.1）：抽取/拉起/探活全程留痕。
+ * v0.5.1 修（诊断报告 §1.5）：0.5.0 全新安装后存储授权被清 → Download 落点永远失败，
+ * 原实现把它静默吞掉、filesDir 那份又是私有目录读不到=日志不可达。反序：filesDir 为主
+ * 落点（必成），Download 尽力；Download 写失败本身记一条进 filesDir（不再静默）。
  * 值纪律：token/credentials 值绝不写日志（拉起日志里 token 行以 mask 形态出现）。
  */
 public final class EngineLog {
@@ -19,17 +21,32 @@ public final class EngineLog {
         StringBuilder b = new StringBuilder();
         b.append("[").append(ts()).append("] ").append(scrub(event)).append('\n');
         byte[] data = b.toString().getBytes();
+        boolean filesOk = false;
         try {
             FileOutputStream o = new FileOutputStream(new File(ctx.getFilesDir(), NAME), true);
             try { o.write(data); } finally { o.close(); }
+            filesOk = true;
         } catch (Exception ignore) {}
+        // Download 尽力落点（用户/proot 可读）：失败记进 filesDir（含原因类别，不静默）
+        String dlErr = null;
         try {
             File dir = new File(Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_DOWNLOADS), "DSH-Go");
             if (!dir.exists()) dir.mkdirs();
             FileOutputStream o = new FileOutputStream(new File(dir, NAME), true);
             try { o.write(data); } finally { o.close(); }
-        } catch (Exception ignore) {}
+        } catch (Exception e) {
+            dlErr = e.getClass().getSimpleName();
+        }
+        if (!filesOk || dlErr != null) {
+            try {
+                String note = "[" + ts() + "] [engine-log] filesDir=" + (filesOk ? "ok" : "FAIL")
+                        + " download=" + (dlErr == null ? "ok" : "FAIL(" + dlErr + ")"
+                        + "（多见=存储权限未授，首启弹窗授权后恢复）") + '\n';
+                FileOutputStream o = new FileOutputStream(new File(ctx.getFilesDir(), NAME), true);
+                try { o.write(note.getBytes()); } finally { o.close(); }
+            } catch (Exception ignore) {}
+        }
     }
 
     /** 日志脱敏：token= 之后的长串一律打码。 */
