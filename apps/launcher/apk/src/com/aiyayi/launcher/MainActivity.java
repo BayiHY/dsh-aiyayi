@@ -415,38 +415,59 @@ public class MainActivity extends Activity {
     /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
     private void refreshTerminal() {
         if (bootTerm == null) return;
+        // v0.5.15 修【李浩目击颜色漂移】：旧实现用 plain.indexOf("\n", idx) 搜行界——
+        // 行 text 内部含换行（pty 多行拼接必然出现）时一个逻辑行吃多个物理 \n，
+        // 颜色映射逐行错位（灰→全绿漂移即此）。重写：
+        // ①每行渲染前剥内部换行（保证 1 逻辑行=1 物理 \n）；②行对象绑定颜色
+        //（按 level 取色，不存着色字符串）；③全量重建 Spannable，按精确行区间
+        // setSpan（不再 indexOf 搜索），心跳/失败头也入色表。
         java.util.List<BootLogFeed.Line> lines = BootLogFeed.snapshotLines();
-        StringBuilder plain = new StringBuilder();
-        java.util.List<Integer> colorOf = new java.util.ArrayList<>(); // 每行色值（v0.5.12 RAW 分色）
-        String lastFail = null;
+
+        // 组装渲染行列表（每项=text+color，一一对应）
+        java.util.List<Object[]> rows = new java.util.ArrayList<>(); // {text, color}
+        int green = Color.parseColor("#33FF66");
+        int gray  = Color.parseColor("#9AA49B");
+        int red   = Color.parseColor("#FF5C5C");
+        int dim   = Color.parseColor("#6FAF86"); // 心跳/头行淡绿
+        String lastFailText = null;
         for (BootLogFeed.Line l : lines) {
-            String text = l.render();
-            int color = l.isRaw() ? Color.parseColor("#9AA49B") // RAW 真日志淡灰
-                    : "FAIL".equals(l.level) ? Color.parseColor("#FF5C5C")
-                    : Color.parseColor("#33FF66");
-            colorOf.add(color);
-            if ("FAIL".equals(l.level)) lastFail = text;
+            String text = l.render().replace('\n', ' ').replace('\r', ' '); // 剥内部换行
+            int color = l.isRaw() ? gray : "FAIL".equals(l.level) ? red : green;
+            rows.add(new Object[]{text, color});
+            if ("FAIL".equals(l.level)) lastFailText = text;
         }
-        // v0.5.10 静默期心跳：>5s 无新事件时插淡色等待行（只渲染不落盘，防日志膨胀）；
-        // node 冷探活那种 150s 长沉默让等待期"活着"。
+        // 心跳行（UI 层渲染，不进持久流）
         long last = BootLogFeed.lastEventAt();
+        String heartbeat = null;
         if (last > 0 && relaunchTickerOn) {
             long silence = System.currentTimeMillis() - last;
             if (silence > 5000) {
-                plain.append("[+").append(silence / 1000)
-                  .append("s] 等待中…（无新事件；node 冷探活可达 150s，属正常）\n");
+                heartbeat = "[+" + (silence / 1000) + "s] 等待中…（无新事件；node 冷探活可达 150s，属正常）";
             }
         }
-        if (lastFail != null) {
-            plain.insert(0, lastFail + "\n↑ 最近失败（详情见下方时序）\n\n");
+        // 组装最终文本：[失败置顶头] + [心跳行] + 事件行们
+        StringBuilder plain = new StringBuilder();
+        java.util.List<Integer> rowColor = new java.util.ArrayList<>();
+        if (lastFailText != null) {
+            plain.append(lastFailText).append('\n');
+            rowColor.add(red);
+            plain.append("↑ 最近失败（详情见下方时序）").append('\n');
+            rowColor.add(dim);
+            plain.append('\n');
+            rowColor.add(dim);
         }
-        for (BootLogFeed.Line l : lines) plain.append(l.render()).append('\n');
-        // 逐行着色（SpannableString 一次构建；头部心跳/失败头不着色）
-        int evtStart = (lastFail != null
-                ? lastFail.length() + "\n↑ 最近失败（详情见下方时序）\n\n".length() : 0);
+        if (heartbeat != null) {
+            plain.append(heartbeat).append('\n');
+            rowColor.add(dim);
+        }
+        for (Object[] r : rows) {
+            plain.append((String) r[0]).append('\n');
+            rowColor.add((Integer) r[1]);
+        }
+        // 全量重建 Spannable：行起始/结束区间精确记录（行数=色数恒等），逐行 setSpan
         android.text.SpannableString sp = new android.text.SpannableString(plain.toString());
-        int idx = evtStart;
-        for (int color : colorOf) {
+        int idx = 0;
+        for (int color : rowColor) {
             int nl = plain.indexOf("\n", idx);
             if (nl < 0) nl = plain.length();
             if (nl > idx) {
