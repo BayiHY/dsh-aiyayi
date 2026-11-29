@@ -1705,11 +1705,15 @@ def api_env_health():
                 items.append({"item": "端口 " + label, "ok": True, "value": "监听中"})
         except Exception:
             items.append({"item": "端口 " + label, "ok": False, "value": "无监听"})
-    # 5. TTS 桥探活
+    # 5. TTS 桥探活（vc39：curl→urllib——APP rootfs 无 curl 二进制实锤，subprocess 必
+    #    FileNotFoundError；宿主 52123 实际活，纯探活姿势错。urllib 标准库零依赖。）
     try:
-        r = subprocess.run(["curl", "-s", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:52123/health"],
-                           capture_output=True, text=True, timeout=10)
-        code = (r.stdout or "").strip()
+        import urllib.request as _ur
+        try:
+            with _ur.urlopen("http://127.0.0.1:52123/health", timeout=5) as _resp:
+                code = str(_resp.status)
+        except _ur.HTTPError as _he:   # 非 2xx 也算"有应答"，HTTPError 带状态码
+            code = str(_he.code)
         items.append({"item": "TTS 桥 52123", "ok": code == "200", "value": "HTTP " + (code or "无响应")})
     except Exception as exc:
         items.append({"item": "TTS 桥 52123", "ok": False, "value": str(exc)[:60]})
