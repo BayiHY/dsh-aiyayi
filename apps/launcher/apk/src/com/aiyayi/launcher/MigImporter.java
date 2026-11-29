@@ -236,6 +236,10 @@ public final class MigImporter {
             java.util.List<String> conflictsAll = new java.util.ArrayList<>();
             java.util.List<String> firstOverAll = new java.util.ArrayList<>();
             java.util.List<String> errsAll = new java.util.ArrayList<>();
+            // ---- vc44 ⑥：host 插件补装（改 staging 副本，随 apply 落位）----
+            String harnessNote = patchHarnessRemote(staging, "0.6.8");
+            if (harnessNote != null && errsAll != null) errsAll.add("[harness] " + harnessNote);
+
             java.util.List<String> mtimeLines = new java.util.ArrayList<>();
             long ts = System.currentTimeMillis();
             int done = 0;
@@ -459,6 +463,30 @@ public final class MigImporter {
         ho.write(sh.getBytes("UTF-8"));
         ho.close();
         chmod(hook, 0755);
+    }
+
+    /** vc44 ⑥：host 插件补装——对包内副本 dsh-home/profiles/web/package.json 补
+     *  ds-harness-remote@0.6.8 依赖（跟 .dsh2 版本对齐），守卫 pnpm 链导入后自动装。
+     *  rootfs 内 .dsh-launch 是迁移落位的活文件，补依赖=改包内副本（applyOne 落位自然生效）
+     *  + 每次导入都补（幂等；rootfs 整包换代不清 .dsh-launch=home.carry 语义，不丢）。
+     *  @return 补装动作说明（进结果日志；null=无该文件/已存在）。 */
+    static String patchHarnessRemote(File stagingRoot, String version) {
+        File pj = new File(stagingRoot, "dsh-home/profiles/web/package.json");
+        if (!pj.isFile()) return null;
+        try {
+            String s = new String(java.nio.file.Files.readAllBytes(pj.toPath()), "UTF-8");
+            org.json.JSONObject o = new org.json.JSONObject(s);
+            org.json.JSONObject deps = o.optJSONObject("dependencies");
+            if (deps == null) { deps = new org.json.JSONObject(); o.put("dependencies", deps); }
+            if (deps.has("ds-harness-remote")) return "已存在（跳过）";
+            deps.put("ds-harness-remote", version);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(pj);
+            fo.write(o.toString(2).getBytes("UTF-8"));
+            fo.close();
+            return "已补 ds-harness-remote@" + version + "（守卫 pnpm 链将安装）";
+        } catch (Throwable t) {
+            return "补装失败: " + t.getClass().getSimpleName();
+        }
     }
 
     /**

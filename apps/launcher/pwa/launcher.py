@@ -600,15 +600,35 @@ def _pick_instance_port(preferred):
     return None, "exhausted"
 
 
+def _self_engine_start():
+    """vc45 ①：自家引擎拉起（3091 面板放开的启停权）——dsh shim 同款命令，写 runtime.pid。
+    注意：rootfs 内跑（本面板就在 rootfs 内），无需 proot 包装。"""
+    cmd = ("echo $$ > /root/.dsh-launch/runtime.pid; "
+           "exec /usr/local/bin/dsh web --patch /opt/dsh-app/ai.patch.yml"
+           " --host 127.0.0.1 --port 3090 --no-open")
+    subprocess.Popen(["/bin/sh", "-c", cmd],
+                     cwd="/root/.dsh-launch",
+                     stdout=open("/tmp/ay-self-engine.out", "ab"),
+                     stderr=subprocess.STDOUT,
+                     start_new_session=True)
+    for _ in range(40):  # ≤20s 端口探测
+        if _tcp_alive(SELF_ENGINE_PORT, 1.0):
+            return {"ok": True, "self_mode": True, "port": SELF_ENGINE_PORT,
+                    "message": "自家引擎 3090 已拉起（端口就绪；token 由 APP 捕获后经 announce 同步）"}
+        time.sleep(0.5)
+    return {"ok": False, "self_mode": True,
+            "error": "自家引擎拉起后 20s 内 3090 未就绪（详情 /tmp/ay-self-engine.out）"}
+
+
 def api_start(self=None):
     if SELF_MODE:
-        # vc38 ①：3091 无权替 APP 拉引擎（架构边界）——检测 3090：活→提示已运行；
-        # 死→返回引导。控制页「启动实例」按钮吃这个响应，绝不越权。
+        # vc45 ①（李浩拍板 b 方向）：启停权交还 3091——自家面板就是自家环境的管理中枢，
+        # 有 runtime.pid 账本+TCP 探活，能力具备；停了之后 APP 侧探活自然感知状态。
+        # 更新仍禁（rootfs 资产整包，npm in-place=错误手段）。
         if _tcp_alive(SELF_ENGINE_PORT):
             return {"ok": False, "already_running": True, "self_mode": True,
                     "error": "自家环境引擎 3090 已在运行（无需启动）"}
-        return {"ok": False, "self_mode": True,
-                "error": "自家环境未拉起：请在 APP 迁移页点「拉起环境」（3091 面板无权直接拉起引擎）"}
+        return _self_engine_start()
     cfg = load_config()
     with START_LOCK:
         reap_active()
@@ -695,10 +715,49 @@ def pgrp_members(pgid):
 
 def api_stop(self=None):
     if SELF_MODE:
-        # vc38 ①：同 start 边界——停引擎走 APP（EngineManager.stop 链带清盘），
-        # 面板只读自家 pidfile 不发信号。
-        return {"ok": False, "self_mode": True,
-                "error": "自家引擎停止请在 APP 侧操作（迁移页「重启引擎使配置生效」/主壳 stop 链）——3091 面板无权发信号"}
+        # vc45 ①：启停权交还——按 runtime.pid 账本停自家引擎（SIGTERM 整组→等 3s→SIGKILL）。
+        # 红线复检：cmdline 必须是 3090 引擎特征（bin.js+port 3090），否则拒绝（绝不误杀）。
+        pid = None
+        try:
+            pid = int(open(SELF_RUNTIME_PID).read().strip())
+        except Exception:
+            pid = None
+        if not pid or pid <= 1 or pid == os.getpid():
+            if _tcp_alive(SELF_ENGINE_PORT):
+                return {"ok": False, "self_mode": True,
+                        "error": "3090 在监听但 runtime.pid 无有效账——请经 APP 侧停止（EngineManager 链）"}
+            return {"ok": True, "self_mode": True, "message": "自家引擎未运行（账与端口一致）"}
+        cmd_now = proc_cmdline(pid) or ""
+        ok_cmd = ("@deepseek-ai/dsh/lib/bin.js" in cmd_now
+                  and re.search(r"--port[ =]3090\b", cmd_now))
+        if not ok_cmd:
+            return {"ok": False, "self_mode": True,
+                    "error": f"runtime.pid 记的 pid {pid} 不是 3090 引擎特征（{cmd_trunc(cmd_now, 80)}），拒绝停止（红线）"}
+        pgid = proc_pgrp(pid)
+        try:
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        deadline = time.time() + 3.0
+        while time.time() < deadline and pid_alive(pid):
+            time.sleep(0.15)
+        if pid_alive(pid):
+            try:
+                if pgid == pid:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            os.remove(SELF_RUNTIME_PID)
+        except OSError:
+            pass
+        return {"ok": True, "self_mode": True, "pid": pid,
+                "message": "自家引擎已停止（runtime.pid 已清；APP 侧探活自然感知）"}
     with START_LOCK:
         rec = read_pidfile()
         if not rec:
@@ -2001,6 +2060,19 @@ __MIG_TILE__
   <p class="note">账号绑定与设备列表在 APP 原生层完成（登录后设备列表原生显示；浏览器打开面板时按钮跳官方云控制台 dsh.r2049.cn/app）。</p>
   <div class="actions">
     <a class="btn primary" id="btnBindRemote" href="aiyayi://account">绑定 Remote 账号</a>
+    <script>/* vc44 ⑤A：浏览器点绑定→引导回 APP（网页授权无人收割=今天根因，宁引导不白跳） */
+    (function(){
+      var a=document.getElementById('btnBindRemote');
+      if(!a) return;
+      a.addEventListener('click', function(ev){
+        var ua = navigator.userAgent;
+        var isAppWebView = (ua.indexOf('; wv)') >= 0); // Android WebView UA 特征 "; wv)"（避开正则转义）
+        if(!isAppWebView){
+          ev.preventDefault();
+          alert('请在「娅伊面板」APP 内完成账号绑定（浏览器网页授权无法回收令牌）');
+        }
+      });
+    })();</script>
   </div>
   <p class="note" style="margin-top:10px">登录后账号设备自动出现在「进入 DSH」标签条（APP 原生层登录后同步给面板）；LAN 设备自动识别在 v0.5 规划（需设备间 token 分发机制）。</p>
 </div>
@@ -2433,7 +2505,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
             # vc44 ③：迁移卡在自家页面整个隐藏（迁移=老世界→新世界单程票，SELF 世界无迁移需求；
             # 入口只保留在 APP 迁移页）
             page = page.replace("__MIG_TILE__", "")
-            page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。")
+            page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。"
+                " <a class=\"legacy\" href=\"aiyayi://migrate\">重新迁移（经 APP）</a>")
         else:
             page = page.replace("__FOOTER_EXTRA__",
                 '<a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a>'
