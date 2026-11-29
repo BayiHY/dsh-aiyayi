@@ -444,10 +444,25 @@ public final class EngineManager {
             while (running && System.currentTimeMillis() < deadline) {
                 line = r.readLine();
                 if (line == null) {
-                    if (proc.waitFor() == 0 && System.currentTimeMillis() - startedAt < 5_000) {
+                    // vc46 追加（引擎 15-20s 自杀案取证必做）：退出码+存活时长+RAW 尾巴
+                    // 全进 EngineLog/BootLogFeed——没有退出码=没有死因，两连复现不能白死。
+                    int exitCode = -999;
+                    String exitNote;
+                    try { proc.waitFor(); exitCode = proc.exitValue(); } catch (Throwable ignore) {}
+                    long aliveMs = System.currentTimeMillis() - startedAt;
+                    exitNote = "引擎进程退出：exitCode=" + exitCode
+                            + " 存活=" + (aliveMs / 1000) + "s"
+                            + " （15-20s 稳定窗嫌疑=环境内自杀/被杀，取证见 engine RAW 尾）";
+                    EngineLog.append(ctx, exitNote);
+                    BootLogFeed.fail(exitNote);
+                    if (logTail.length() > 0) {
+                        // stdout 尾 8KB 已在 logTail——RAW 复述最后一段供对表
+                        BootLogFeed.raw("---- 引擎 stdout 尾 ----\n" + logTail.toString());
+                    }
+                    if (exitCode == 0 && aliveMs < 5_000) {
                         throw new Exception("proot 立即退出（exit 0，五秒内）——检查 proot 五件套/argv");
                     }
-                    throw new Exception("引擎进程提前退出（stdout 关闭）");
+                    throw new Exception("引擎进程提前退出（stdout 关闭；" + exitNote + "）");
                 }
                 if (logTail.length() > 24_000) logTail.delete(0, logTail.length() - 8_000);
                 logTail.append(line).append('\n');
@@ -524,6 +539,7 @@ public final class EngineManager {
             persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
+            startHangObserver(ctx); // vc47 ②③：挂起梯度采样+消失侦测（黑匣子四形态之二三）
             return token;
         } catch (Exception e) {
             stopLogTailer();
@@ -561,8 +577,98 @@ public final class EngineManager {
 
     /** 优雅停机（manifest.launch.stop 语义）：SIGTERM→pidfile pid，兜底 SIGQUIT→proot。
      *  v0.6.0-alpha/vc33：排水线程同场收尾（running=false 先行→readLine 会被 interrupt 兜底）。 */
+    // ==================== vc47 ②③：挂起梯度采样 + 进程消失侦测 ====================
+    // 背景：引擎偶发失联家族四形态（①干净退出=退出码通道已备 ②挂起=HTTP 零应答
+    // 但 LISTEN 在 ③延迟全灭 ④??）。⑤就绪 30s 后每 10s 一轮梯度采样（全采纪律：
+    // 一把 shell 完成多值并采，不分步——今晚现场流失教训制度化），挂起发生时梯度自动在案。
+    private static volatile Thread hangObs;
+
+    private static void startHangObserver(final Context ctx) {
+        if (hangObs != null && hangObs.isAlive()) return;
+        hangObs = new Thread(new Runnable() { @Override public void run() {
+            try { Thread.sleep(30_000); } catch (InterruptedException ie) { return; }
+            boolean lastAlive = true;
+            while (running) {
+                long obsAt = System.currentTimeMillis();
+                boolean alive = false;
+                try {
+                    java.net.Socket s = new java.net.Socket();
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1500);
+                    s.close();
+                    alive = true;
+                } catch (Exception ignore) { }
+                if (lastAlive && !alive) {
+                    // ③进程消失侦测：上轮活→本轮死（时差+EOF 归因线索）
+                    EngineLog.append(ctx, "[obs] 引擎消失事件：observeAt=" + obsAt
+                            + " 距上轮存活<" + 10_000 + "ms（③延迟全灭形态候选）");
+                    BootLogFeed.fail("[obs] 引擎消失（观察线程 " + obsAt + "）——梯度采样见上一轮");
+                }
+                lastAlive = alive;
+                if (alive) {
+                    String snap = grabGradientSnapshot();
+                    if (snap != null) EngineLog.append(ctx, "[obs] " + snap);
+                }
+                try { Thread.sleep(10_000); } catch (InterruptedException ie) { return; }
+            }
+        } }, "engine-hang-observer");
+        hangObs.setDaemon(true);
+        hangObs.start();
+    }
+
+    /** vc47 ②：梯度采样一把 shell（全采纪律）：wchan 摘要+Recv-Q+STAT 摘要。 */
+    private static String grabGradientSnapshot() {
+        try {
+            StringBuilder sb = new StringBuilder("梯度采样 ");
+            // ① 各线程 wchan 计数去重（/proc/<pid>/task/*/wchan）
+            File td = new File("/proc/" + pid + "/task");
+            File[] th = td.listFiles();
+            if (th != null) {
+                java.util.Map<String, Integer> wc = new java.util.LinkedHashMap<>();
+                for (File t : th) {
+                    try {
+                        byte[] b = java.nio.file.Files.readAllBytes(new File(t, "wchan").toPath());
+                        String w = new String(b, "UTF-8").trim();
+                        if (w.isEmpty()) w = "0";
+                        Integer cur = wc.get(w);
+                        wc.put(w, cur == null ? 1 : cur + 1);
+                    } catch (Throwable ignore) { }
+                }
+                sb.append("wchan{");
+                boolean first = true;
+                for (java.util.Map.Entry<String, Integer> e : wc.entrySet()) {
+                    if (!first) sb.append(',');
+                    sb.append(e.getKey()).append(':').append(e.getValue());
+                    first = false;
+                }
+                sb.append("} ");
+            }
+            // ② TCP 3090 Recv-Q（/proc/net/tcp 解析 :0C12）
+            try {
+                for (String line : java.nio.file.Files.readAllLines(new File("/proc/net/tcp").toPath())) {
+                    String[] f = line.trim().split("\\s+");
+                    if (f.length > 4 && f[1].endsWith(":0C12")) {
+                        sb.append("RecvQ=").append(f[2]).append(' ');
+                        break;
+                    }
+                }
+            } catch (Throwable ignore) { }
+            // ③ 进程链 STAT 一行
+            try {
+                byte[] b = java.nio.file.Files.readAllBytes(
+                        new File("/proc/" + pid + "/stat").toPath());
+                String st = new String(b, "UTF-8");
+                int p1 = st.lastIndexOf(')');
+                if (p1 > 0 && st.length() > p1 + 2) sb.append("STAT=").append(st.charAt(p1 + 2));
+            } catch (Throwable ignore) { }
+            return sb.toString();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     public static synchronized void stop(Context ctx) {
         running = false;
+        if (hangObs != null) hangObs.interrupt(); // vc47：观察线程随 stop 收尾
         stopDrain(); // vc33：读端显式收尾（与引擎进程同生命周期）
         // 1) pidfile pid（dsh web 本体，SIGTERM=引擎优雅退出）
         long p = readPidFile(new File(rootfsDir(ctx), "tmp/dsh-web.pid"));
