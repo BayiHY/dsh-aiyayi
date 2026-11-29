@@ -36,7 +36,11 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
  *        dsh-home/<rel>   → filesDir/runtime/rootfs/root/.dsh-launch/<rel>
  *        overlay/etc/<abs> → filesDir/runtime/rootfs/etc/<abs>
  *        overlay/opt/<abs> → filesDir/runtime/rootfs/opt/<abs>
- *   ④ 幂等（李浩口径）：目标不存在或源更新才覆盖；目标比源新=拒绝该文件并记录（不阻断整批）。
+ *   ④ 幂等（vc36 双模式）：标记文件 /root/.dsh-launch/.aiyayi-mig-applied 不存在=首迁——
+ *      target-newer 件「备份后覆盖」（target 先复制为 <原路径>.pre-mig-bak-<ts> 留 rootfs
+ *      内，再包内覆盖；模板解包 mtime 必然新于源，首迁场景拒=拒反）；标记存在=再迁——
+ *      维持保护（target-newer 拒绝并记录，防引擎运行后重写的活件被旧包倒灌）。
+ *      内容一致件永远 same 跳过。
  *   ⑤ mode 按 manifest 逐文件恢复（凭证 0600 / 其余 0644， Os.chmod）。
  *   ⑥ 依赖安装：落 /root/.dsh-launch/.mig-pending 标志位 + /opt/dsh-app/ay-mig-pnpm.sh
  *     （受守卫脚本），引擎下次拉起时 EngineManager innerCmd 前缀先 pnpm install 再 exec——
@@ -52,6 +56,15 @@ public final class MigImporter {
     static final String STAGING_PREFIX = "mig-staging-";       // filesDir/mig-staging-<ts>
     static final String PNPM_HOOK = "runtime/rootfs/opt/dsh-app/ay-mig-pnpm.sh";
     static final String PNPM_FLAG = "runtime/rootfs/root/.dsh-launch/.mig-pending";
+    /**
+     * 首迁标记（vc36）：rootfs 内 /root/.dsh-launch/.aiyayi-mig-applied。
+     * 选型说明（报告口径）：选 rootfs 内标志文件而非 APP shared_prefs——标记语义属于
+     * 「这份 guest 数据是否被迁移写过年」，与 rootfs 生命周期一致（用户清数据/换 rootfs
+     * 时标记自然回到"未迁"态，重装 APP 也不会丢语义）；prefs 会在覆盖装时保留，反而可能
+     * 让新 rootfs 被误判为"再迁"。文件由导入器写入（成员落位后），不含敏感值。
+     */
+    static final String APPLIED_FLAG = "runtime/rootfs/root/.dsh-launch/.aiyayi-mig-applied";
+    static final String BAK_SUFFIX = ".pre-mig-bak";           // 备份件后缀：原名.pre-mig-bak-<ts>
 
     /** 进度回调（worker 线程调；phase: transfer|verify|place|deps|done）。 */
     public interface Progress {
@@ -64,10 +77,13 @@ public final class MigImporter {
         public String error = "";
         public String packageName = "";
         public long membersApplied;      // 落位文件数
-        public long membersSkippedNewer; // 目标更新被拒（幂等保护命中）
+        public long membersSkippedNewer; // 目标更新被拒（幂等保护命中；仅再迁模式）
         public long membersSkippedSame;  // 幂等重跑：内容一致跳过
-        public String conflictsDetail = ""; // 被拒清单（前 6 条）
+        public long membersFirstOverwrite; // vc36 首迁模式：备份后覆盖件数（target-newer 转 apply）
+        public String conflictsDetail = ""; // 被拒清单（前 6 条；仅再迁模式）
+        public String firstOverwriteDetail = ""; // vc36 首迁备份覆盖清单（前 6 条）
         public String errorFiles = "";      // sha 不符等坏件（前 6 条）
+        public boolean firstMigration;      // 本轮是否首迁模式
     }
 
     private MigImporter() {}
@@ -161,6 +177,10 @@ public final class MigImporter {
                 JSONObject f = farr.getJSONObject(i);
                 expect.put(f.getString("tar"), f);
             }
+            // ---- vc36 首迁判定：标记不存在=首迁（target-newer 件备份后覆盖）----
+            File appliedFlag = new File(filesDir, APPLIED_FLAG);
+            final boolean first = !appliedFlag.isFile();
+            r.firstMigration = first;
 
             // ---- 解包进 staging（流内逐成员 sha256）----
             if (cb != null) cb.on("verify", "逐成员 sha256", 10);
@@ -208,10 +228,12 @@ public final class MigImporter {
             if (seen != total)
                 throw new Exception("成员数 " + seen + " != manifest " + total);
 
-            // ---- 冲突预检 + apply（tmp→rename；幂等）----
-            if (cb != null) cb.on("place", "落位（幂等比对）", 45);
+            // ---- 冲突预检 + apply（tmp→rename；幂等；vc36 双模式）----
+            if (cb != null) cb.on("place", first ? "落位（首迁模式）" : "落位（幂等比对）", 45);
             java.util.List<String> conflicts = new java.util.ArrayList<>();
+            java.util.List<String> firstOver = new java.util.ArrayList<>();
             java.util.List<String> errs = new java.util.ArrayList<>();
+            long ts = System.currentTimeMillis();
             int done = 0;
             for (String name : new java.util.TreeSet<>(expect.keySet())) {
                 JSONObject ef = expect.get(name);
@@ -223,8 +245,20 @@ public final class MigImporter {
                     if ("same".equals(decision)) {
                         r.membersSkippedSame++;
                     } else if ("target-newer".equals(decision)) {
-                        r.membersSkippedNewer++;
-                        if (conflicts.size() < 6) conflicts.add(name);
+                        if (first) {
+                            // vc36 首迁：备份后覆盖（模板解包时刻的 mtime 必然新于源，
+                            // 首迁场景 target-newer 系统性误判——备份保底后用包内版本）
+                            File bak = new File(dst.getParentFile(),
+                                    dst.getName() + BAK_SUFFIX + "-" + ts);
+                            copyFile(dst, bak);
+                            chmod(bak, (int) parseMode(ef.optString("mode", "644")));
+                            applyOne(dst, src, (int) parseMode(ef.optString("mode", "644")));
+                            r.membersFirstOverwrite++;
+                            if (firstOver.size() < 6) firstOver.add(name);
+                        } else {
+                            r.membersSkippedNewer++;
+                            if (conflicts.size() < 6) conflicts.add(name);
+                        }
                     } else {
                         applyOne(dst, src, (int) parseMode(ef.optString("mode", "644")));
                         r.membersApplied++;
@@ -238,7 +272,19 @@ public final class MigImporter {
                             45 + (int) (done * 45L / Math.max(1, total)));
             }
             r.conflictsDetail = join(conflicts);
+            r.firstOverwriteDetail = join(firstOver);
             r.errorFiles = join(errs);
+
+            // ---- 首迁标记（成员落位成功后写；再迁模式幂等重写）----
+            try {
+                File fp = appliedFlag.getParentFile();
+                if (fp != null) fp.mkdirs();
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(appliedFlag);
+                fo.write(("applied-at=" + ts + "\npackage=" + tar.getName() + "\n")
+                        .getBytes("UTF-8"));
+                fo.close();
+                chmod(appliedFlag, 0644);
+            } catch (Exception ignore) { /* 标记写失败不阻断（下次仍按首迁，安全侧） */ }
 
             // ---- ⑥ 依赖安装标志位 + 守卫脚本（引擎下次拉起先 pnpm install）----
             if (cb != null) cb.on("deps", "落依赖安装标志位", 92);

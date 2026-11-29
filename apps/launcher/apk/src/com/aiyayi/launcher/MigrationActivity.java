@@ -231,6 +231,8 @@ public class MigrationActivity extends Activity {
             org.json.JSONArray ports = in.optJSONArray("engine_ports");
             if (ports != null && ports.length() > 0) {
                 try { line.append("  ·  端口 ").append(ports.join(",")); } catch (Exception ignore) {}
+            } else {
+                line.append("  ·  引擎未运行"); // vc36：空列表=归属不到端口，如实显示（vc35 误显示 3080）
             }
             String fp = in.optString("credentials_fingerprint", null);
             if (fp != null) line.append("\n凭证指纹 ").append(fp).append("…（值零读取）");
@@ -321,6 +323,7 @@ public class MigrationActivity extends Activity {
     private void startMigration() {
         busy = true;
         migrateBtn.setEnabled(false);
+        migrateBtn.setText("迁移"); // vc36：重跑入口统一文案（完成态改过「重新迁移」）
         phaseRows.setVisibility(View.VISIBLE);
         phase("pack", "run", "触发 3081 打包（mig_pack pack）");
         final MigrationActivity self = this;
@@ -403,10 +406,15 @@ public class MigrationActivity extends Activity {
                 }
                 final MigImporter.Result fr = r;
                 ui.post(new Runnable() { @Override public void run() {
-                    phase("place", "ok", "落位完成：新写 " + fr.membersApplied
+                    phase("place", "ok", "落位完成：" + (fr.firstMigration ? "首迁模式 · " : "再迁模式 · ")
+                            + "新写 " + fr.membersApplied
                             + " · 一致跳过 " + fr.membersSkippedSame
-                            + " · 目标更新拒 " + fr.membersSkippedNewer);
-                    if (fr.membersSkippedNewer > 0)
+                            + (fr.firstMigration
+                                ? " · 首迁覆盖 " + fr.membersFirstOverwrite
+                                : " · 目标更新拒 " + fr.membersSkippedNewer));
+                    if (fr.firstMigration && fr.membersFirstOverwrite > 0)
+                        log("首迁覆盖（原件已备份 *.pre-mig-bak-<ts>）：" + fr.firstOverwriteDetail, WARN);
+                    if (!fr.firstMigration && fr.membersSkippedNewer > 0)
                         log("幂等保护命中（目标比包内新，未覆盖）：" + fr.conflictsDetail, WARN);
                     if (!fr.errorFiles.isEmpty()) log("坏件（未落位）：" + fr.errorFiles, RED);
                     phase("deps", "ok", "依赖安装标志位已落（引擎下次拉起先 pnpm install，不挡启动）");
@@ -438,6 +446,10 @@ public class MigrationActivity extends Activity {
         busy = false;
         status("✅ 迁移完成。点「拉起环境」带家当启动（孤儿接管幂等，已拉起则直接复用）", GREEN);
         launchBtn.setEnabled(true);
+        // vc36：完成态允许重跑——「迁移」钮改「重新迁移」（重进页面语义：重跑检测+
+        // 状态清零），不再卡死在完成态；重跑走同一 startMigration（幂等设计）。
+        migrateBtn.setText("重新迁移");
+        migrateBtn.setEnabled(true);
     }
 
     // ==================== 完成回调拉起 ====================

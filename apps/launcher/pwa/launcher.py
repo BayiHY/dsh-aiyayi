@@ -891,8 +891,8 @@ def _mig_fingerprint16(path):
         return None
 
 
-def _mig_probe_home(home, home_kind):
-    """单实例探测：家底估算 + 可达端口。返回 dict（敏感值零返回，凭证只给指纹）。"""
+def _mig_probe_home(home, home_kind, env_map=None):
+    """单实例探测：家底估算 + 端口归属。返回 dict（敏感值零返回，凭证只给指纹）。"""
     info = {"home": home, "home_kind": home_kind, "exists": os.path.isdir(home),
             "bytes": 0, "plugins": 0, "plugin_names": [], "config_files": 0,
             "profiles": [], "credentials_fingerprint": None, "engine_ports": []}
@@ -929,21 +929,46 @@ def _mig_probe_home(home, home_kind):
     cred = os.path.join(home, ".credentials.yaml")
     if os.path.isfile(cred):
         info["credentials_fingerprint"] = _mig_fingerprint16(cred)
-    # 可达端口探测（只 CONNECT，零内容；全局可见、无法按 home 精确归属，单列参考）
-    for port in (3080, 3082):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(300)
-        try:
-            s.connect(("127.0.0.1", port))
-            info["engine_ports"].append(port)
-        except OSError:
-            pass
-        finally:
+    # 端口归属（vc36）：env_map 由 _mig_engine_port_map() 提供（DSH_HOME→port 精确映射）；
+    # 归属不到的实例 engine_ports 留空 =「未运行」，全局活端口单列 ports_running。
+    if env_map:
+        hp = env_map.get(home)
+        if hp:
+            info["engine_ports"] = [hp]
+    return info
+
+
+def _mig_engine_port_map():
+    """扫 /proc 引擎 cmdline 的 --port + environ 的 DSH_HOME → {home: port} 精确归属
+    （proot root 可读 /proc/<pid>/environ；vc35 全局端口误归属 .dsh2 3080 的修正）。"""
+    env_map = {}
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
             try:
-                s.close()
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    argv = f.read().decode("utf-8", "replace").split("\0")
+            except OSError:
+                continue
+            port = None
+            for i, a in enumerate(argv):
+                if a == "--port" and i + 1 < len(argv):
+                    port = argv[i + 1]
+            if port is None or not any(a.endswith("/dsh/lib/bin.js") for a in argv):
+                continue
+            try:
+                with open("/proc/%s/environ" % pid, "rb") as f:
+                    env = f.read().decode("utf-8", "replace").split("\0")
+                for kv in env:
+                    if kv.startswith("DSH_HOME="):
+                        env_map[kv[len("DSH_HOME="):].strip()] = port
+                        break
             except OSError:
                 pass
-    return info
+    except OSError:
+        pass
+    return env_map
 
 
 def _mig_detect_instances():
@@ -971,13 +996,15 @@ def _mig_detect_instances():
                         ports.add(argv[i + 1])
     except OSError:
         pass
+    env_map = _mig_engine_port_map()
     instances = []
     for h in homes:
-        inst = _mig_probe_home(h, "dsh-home")
+        inst = _mig_probe_home(h, "dsh-home", env_map)
         inst["role"] = "primary-guess" if inst["home"].endswith("/.dsh") else "secondary-guess"
         instances.append(inst)
     return {"ok": True, "instances": instances, "engine_ports_running": sorted(ports),
-            "note": "ports 全局可见无法按 home 精确归属；默认选中=APP 侧按 bytes 估（内容最多者）"}
+            "ports_running": sorted(set(env_map.values())),
+            "note": "engine_ports=按 DSH_HOME environ 精确归属；未运行实例为空列表；默认选中=APP 侧按 bytes 估（内容最多者）"}
 
 
 def _mig_state_snapshot():
