@@ -352,11 +352,18 @@ public final class EngineManager {
         // _detect_self_mode 主判据吃这个 env（次判据 panel_port==3091 兜底），
         // 面板 self 分支（ENGINE_DIR 三元/env_health 自家口径/instance_status 自家账）从此
         // 不靠猜。env 放在 launcher.py 前缀（python 进程继承）。
+        // vc42 ①：python 路径不再写死猜——verifyPythonLauncher 校验过哪个在位用哪个
+        //（/opt/python/bin/python3 → .12 实体 → /usr/local/bin/python3 三级）。
+        String pyBin = "/opt/python/bin/python3";
+        try { pyBin = GuestSetup.verifyPythonLauncher(rootfs); } catch (Exception pyMiss) {
+            BootLogFeed.fail("② 管理页 python3 缺失（不静默）："
+                    + (pyMiss.getMessage() == null ? "" : pyMiss.getMessage()));
+        }
         innerCmd = "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
                 + "if [ -f /root/workspace/aiyayi-launcher/launcher.py ]"
                 + " && ! (exec 3<>/dev/tcp/127.0.0.1/3091) 2>/dev/null; then"
                 + " (cd /root/workspace/aiyayi-launcher"
-                + " && AY_SELF_MODE=1 nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 &); fi; "
+                + " && AY_SELF_MODE=1 nohup " + pyBin + " launcher.py >> launcher.out 2>&1 &); fi; "
                 + innerCmd;
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"
@@ -381,6 +388,51 @@ public final class EngineManager {
         BootLogFeed.ok("② proot 进程已起（pid=" + pidOf() + "）");
         startLogTailer(ctx); // v0.5.11：engine-boot.log 实时 tail（拉起链+历史行双保险）
         pid = pidOf();
+
+        // ---- vc42 ①：3091 拉起分支 3s 存活确认（python 静默死案防线）----
+        // proot 起来≠面板 python 起来：launcher.py 拉起分支的 nohup python 若路径错/
+        // 崩溃，此前全程静默（nohup 吞 stderr）。这里等 3s 探 3091，没起来就把
+        // launcher.out 尾部 RAW 喂 BootLogFeed（stderr 原文不再吞），如实报"面板未起"。
+        {
+            final Context fctx = ctx;
+            Thread mon = new Thread(new Runnable() { @Override public void run() {
+                try { Thread.sleep(3000); } catch (InterruptedException ie) { return; }
+                boolean up = false;
+                try {
+                    java.net.Socket s = new java.net.Socket();
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 1500);
+                    s.close();
+                    up = true;
+                } catch (Exception ignore) { }
+                if (up) {
+                    BootLogFeed.ok("②b 管理页 3091 已就绪（3s 存活确认过）");
+                    return;
+                }
+                BootLogFeed.stage("②b 管理页 3091 未起（3s 存活确认失败）——launcher.out 尾部：");
+                try {
+                    File outF = new File(rootfsDir(fctx), "root/workspace/aiyayi-launcher/launcher.out");
+                    if (outF.isFile()) {
+                        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(outF, "r");
+                        long len = raf.length();
+                        raf.seek(Math.max(0, len - 4000));
+                        byte[] buf = new byte[4000];
+                        int n = raf.read(buf);
+                        raf.close();
+                        String tail = new String(buf, 0, Math.max(0, n), "UTF-8");
+                        for (String ln : tail.split("\n")) {
+                            String t2 = ln.trim();
+                            if (!t2.isEmpty()) BootLogFeed.raw(t2); // stderr 原文进 RAW（脱敏闸门统一管）
+                        }
+                    } else {
+                        BootLogFeed.raw("launcher.out 不存在（python 可能都没跑起来；路径核验见 GuestSetup.verifyPythonLauncher）");
+                    }
+                } catch (Throwable t) {
+                    BootLogFeed.raw("launcher.out 读取失败: " + t.getClass().getSimpleName());
+                }
+            } }, "mig-3091-alive");
+            mon.setDaemon(true);
+            mon.start();
+        }
 
         // ---- token 轮询（180s）+ 端口探测（90s），口径照 DshProcess.kt:512/:417 ----
         StringBuilder logTail = new StringBuilder();

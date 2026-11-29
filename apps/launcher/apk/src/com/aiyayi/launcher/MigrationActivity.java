@@ -76,7 +76,7 @@ public class MigrationActivity extends Activity {
     private boolean busy = false;
 
     private Handler ui;
-    private String panelPort = "3081";
+    private String panelPort = "3091"; // vc42 ④：自家面板优先（3081 是旧世界，APP 内零可达）
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -185,7 +185,7 @@ public class MigrationActivity extends Activity {
     private void renderInstances(String body, String err) {
         if (body == null) {
             // 降级口径：3081 不可达=如实显示未检测到，绝不错报
-            status("未检测到可迁移实例（3081 面板不可达：" + safe(err) + "）", RED);
+            status("未检测到可迁移实例（管理面板不可达：" + safe(err) + "）", RED);
             return;
         }
         try {
@@ -292,7 +292,7 @@ public class MigrationActivity extends Activity {
         TextView notIn = mkSub(NOT_MIGRATED);
         sheet.addView(notIn);
 
-        TextView note = mkSub("凭证值全程不经 API 展示/落日志（只见指纹）；打包在 3081 面板侧完成，"
+        TextView note = mkSub("凭证值全程不经 API 展示/落日志（只见指纹）；打包在管理面板（3091）侧完成，"
                 + "传输只在本机内存通道（APP external dir / 127.0.0.1）。");
         sheet.addView(note);
 
@@ -326,7 +326,7 @@ public class MigrationActivity extends Activity {
         migrateBtn.setEnabled(false);
         migrateBtn.setText("迁移"); // vc36：重跑入口统一文案（完成态改过「重新迁移」）
         phaseRows.setVisibility(View.VISIBLE);
-        phase("pack", "run", "触发 3081 打包（mig_pack pack）");
+        phase("pack", "run", "触发管理面板打包（mig_pack pack）");
         final MigrationActivity self = this;
 
         new Thread(new Runnable() { @Override public void run() {
@@ -383,7 +383,7 @@ public class MigrationActivity extends Activity {
                     } catch (Exception ignore) { pair = null; }
                 }
                 if (tar == null || manifest == null) {
-                    ui.post(new Runnable() { @Override public void run() { phase("transfer", "run", "external dir 无同名包，走 3081 HTTP 兜底…"); } });
+                    ui.post(new Runnable() { @Override public void run() { phase("transfer", "run", "external dir 无同名包，走管理面板 HTTP 兜底…"); } });
                     pair = MigImporter.downloadViaPanel(self, panelPort,
                             statusPkg[0].isEmpty() ? null : statusPkg[0]);
                     tar = pair[0];
@@ -727,10 +727,10 @@ public class MigrationActivity extends Activity {
                 String s = new String(java.nio.file.Files.readAllBytes(
                         new File(path).toPath()), "UTF-8");
                 int port = new JSONObject(s).optInt("port", 0);
-                if (port > 1024 && port != 3081) return String.valueOf(port);
+                if (port > 1024 && port != 3091) return String.valueOf(port);
             } catch (Exception ignore) { }
         }
-        return "3081";
+        return "3091";
     }
 
     private static String fmtBytes(long b) {

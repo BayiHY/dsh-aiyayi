@@ -22,8 +22,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
-    private static final String PANEL_PREFERRED_PORT = "3081";
-    // 面板端口动态化适配：先试首选 3081，失败读 panel-port.json 拿实际端口（launcher 随机回退时写入）。
+    // vc42 ④（李浩拍板：APP 全面切断 308x 兜底）：面板地址=自家 3091（旧世界 3081 只在
+    // Chrome；APP 壳可达页面零 308x 引用）。
+    private static final String PANEL_PREFERRED_PORT = "3091";
+    // 面板端口动态化适配：先试首选 3091，失败读 panel-port.json 拿实际端口（launcher 随机回退时写入）。
     private static String panelUrl() {
         // v0.5.1 修（诊断 §3①）：launcher 重启竞态窗口读不到 panel-port.json——原实现
         // 读不到直接回落 3081（可能也是错的）。加重试 3 次×1s；仍读不到才回落 3081。
@@ -40,7 +42,7 @@ public class MainActivity extends Activity {
                     r.close();
                     org.json.JSONObject o = new org.json.JSONObject(sb.toString());
                     int port = o.optInt("port", 0);
-                    if (port > 1024 && port != 3081) return "http://127.0.0.1:" + port + "/";
+                    if (port > 1024 && port != 3091) return "http://127.0.0.1:" + port + "/";
                 } catch (Exception ignore) { }
             }
             if (attempt < 2) {
@@ -411,7 +413,7 @@ public class MainActivity extends Activity {
                     EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
                     relaunchTickerOn = false;
                     runOnUiThread(new Runnable() {
-                        @Override public void run() { switchToPanelAfterBoot(); }
+                        @Override public void run() { switchToPanelAfterBoot(go); }
                     });
                 } catch (final Exception e) {
                     relaunchTickerOn = false;
@@ -472,6 +474,27 @@ public class MainActivity extends Activity {
         // ⑤ logcat 尾 100 行
         b.append("## ⑤ logcat 尾 100 行\n```\n");
         b.append(shOut(new String[]{"/system/bin/logcat", "-v", "time", "-d", "-t", "100"}));
+        b.append("\n```\n");
+        // ⑥ vc42 ①：launcher.py 存在性+size+launcher.out 尾 30 行（3091 静默死案取证通道）
+        b.append("## ⑥ launcher.py / launcher.out（3091 面板静默死案通道）\n```\n");
+        java.io.File lp = new java.io.File(getFilesDir(),
+                "runtime/rootfs/root/workspace/aiyayi-launcher/launcher.py");
+        if (lp.isFile()) {
+            b.append("launcher.py EXISTS size=").append(lp.length()).append("B mtime=")
+                    .append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                            java.util.Locale.US).format(new java.util.Date(lp.lastModified())))
+                    .append("\n");
+        } else {
+            b.append("launcher.py 不存在（路径=").append(lp.getAbsolutePath()).append("）\n");
+        }
+        java.io.File lo = new java.io.File(getFilesDir(),
+                "runtime/rootfs/root/workspace/aiyayi-launcher/launcher.out");
+        if (lo.isFile()) {
+            b.append("launcher.out size=").append(lo.length()).append("B 尾 30 行：\n");
+            b.append(tailFile(lo, 30));
+        } else {
+            b.append("launcher.out 不存在（python 可能没跑起来）\n");
+        }
         b.append("\n```\n");
         String body = b.toString();
         String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
@@ -768,10 +791,11 @@ public class MainActivity extends Activity {
                             + " bytes=" + r.bytes + " version=" + r.version);
                     postBoot("③/③ 拉起引擎（token 预算 180s）…", 0);
                     EngineManager.start(MainActivity.this, EngineManager.rootfsDir(MainActivity.this), getFilesDir());
-                    // 成功 → 切回 WebView 面板态
+                    // 成功 → 切回 WebView 面板态（首启自动拉起路径：无 go 钮，判活失败走
+                    // 插页文案+重试钮由 showPanelFail 内部建——传 null）
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
-                            switchToPanelAfterBoot();
+                            switchToPanelAfterBoot(null);
                         }
                     });
                     return;
@@ -788,8 +812,25 @@ public class MainActivity extends Activity {
     }
 
     /** 引擎就绪：恢复 WebView 视图（v0.5.1：悬浮控件全撤，纯净 WebView）；先探 3091 自家面板（2s），可达加载面板，否则直载引擎 token URL。 */
-    private void switchToPanelAfterBoot() {
-        // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
+    /** vc42 状态机重跑入口（60s 判活失败后「重试」按钮）：重跑 3091 判活链。 */
+    private void retryPanelProbe(final Button go) {
+        postBoot("重试管理页判活（3091）…", 100);
+        new Thread(new Runnable() { @Override public void run() {
+            boolean up = false;
+            for (int i = 0; i < 20; i++) {   // 重试轮 ≤30s
+                if (panelProbe()) { up = true; break; }
+                try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
+            }
+            final boolean fup = up;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (fup) enterPanel("http://127.0.0.1:3091/", true);
+                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3091 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+            } });
+        } }, "aiyayi-panel-retry").start();
+    }
+
+    /** vc42 ②③：换层进面板（url 参数化）+就绪/提示文案。 */
+    private void enterPanel(String url, boolean isPanel) {
         android.view.ViewGroup content = findViewById(android.R.id.content);
         android.view.View cur = content.getChildAt(0);
         if (cur != null && cur != mWebView && cur != mErrorView
@@ -804,14 +845,54 @@ public class MainActivity extends Activity {
         root.addView(mWebView);
         root.addView(mErrorView);
         setContentView(root);
-        postBoot("✓ 引擎会话就绪，进入管理页…", 100);
+        mWebView.loadUrl(url);
+        if (!isPanel) showEngineBanner("管理页未就绪，已进入引擎界面（管理页修复中）");
+    }
+
+    /** vc42 ③：回落页顶部提示条（WebView 层上叠一条，不打断使用）。 */
+    private void showEngineBanner(String msg) {
+        try {
+            android.view.ViewGroup content = findViewById(android.R.id.content);
+            android.widget.TextView banner = new android.widget.TextView(this);
+            banner.setText(msg);
+            banner.setTextColor(Color.WHITE);
+            banner.setBackgroundColor(Color.parseColor("#B34C8DFF"));
+            banner.setTextSize(12);
+            banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
+            content.addView(banner, lp);
+        } catch (Throwable ignore) { }
+    }
+
+    /** vc42 ②：判活失败停在插页——红字+原因+重试钮（不静默回落）。 */
+    private void showPanelFail(final Button go, String reason) {
+        relaunchTickerOn = false;
+        BootLogFeed.fail("管理页（控制页）拉起失败：" + reason);
+        if (bootStatus != null) {
+            bootStatus.setText("✗ 管理页（控制页）拉起失败");
+            bootStatus.setTextColor(Color.parseColor("#FF5C5C"));
+        }
+        if (go != null) {
+            go.setEnabled(true);
+            go.setText("重试管理页判活");
+            go.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { retryPanelProbe(go); }
+            });
+        }
+        // 平行说明行（终端区上方）：引擎就绪不受影响
+        BootLogFeed.ok("引擎已就绪（3090），「进入 DSH」不受影响——管理页问题单独修，不挡用");
+    }
+
+    private void switchToPanelAfterBoot(final Button go) {
+        // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
+        // vc42 状态机重排（李浩拍板）：判活中=插页"拉起中（已用时 Ns）"；60s 失败=停插页
+        // 红字+重试钮（不静默回落——原回落 3090 方案作废）；成功=正常跳 3091 控制页。
+        // 引擎与管理页生命周期分开汇报、失败显式化。
+        postBoot("引擎就绪 ✓ 管理页判活中…", 100);
         new Thread(new Runnable() {
             @Override public void run() {
-                // vc37（李浩拍板）：拉起完成≠直进 DSH——落 3091 自家环境管理页，
-                // 用户从管理页点「进入 DSH」才进引擎（入口唯一，节奏归用户）。
-                // 3091 与 3090 同 rootfs 同生共死，无 token 门槛（launcher 面板本就无鉴权，
-                // 靠 127.0.0.1 闭环）——先探活 3s×N，活则直载；未起（profile.d 钩子慢/
-                // pnpm 守卫占前台）时 60s 内轮询，仍不起则回落 3090 token 页（不白屏）。
                 String t = EngineManager.token();
                 for (int i = 0; i < 10 && (t == null || t.isEmpty()); i++) {
                     try { Thread.sleep(500); } catch (InterruptedException e) { return; }
@@ -820,18 +901,25 @@ public class MainActivity extends Activity {
                 final String engineUrl = (t == null || t.isEmpty())
                         ? "http://127.0.0.1:3090/" : "http://127.0.0.1:3090/?token=" + t;
                 boolean p91 = false;
-                for (int i = 0; i < 40; i++) {   // ≤60s：3091 判活轮询
+                long t0 = System.currentTimeMillis();
+                for (int i = 0; i < 40; i++) {   // ≤60s：3091 判活轮询（插页心跳照跳）
                     if (panelProbe()) { p91 = true; break; }
                     try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                    final long sec = (System.currentTimeMillis() - t0) / 1000;
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (bootStatus != null) bootStatus.setText("拉起中…（管理页判活已用时 " + sec + "s）");
+                    } });
                 }
-                final String url = p91 ? "http://127.0.0.1:3091/" : engineUrl;
-                final boolean fp91 = p91;
-                runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        postBoot(fp91 ? "✓ 环境就绪，进入管理页（3091）…" : "⚠ 管理页未起，直载引擎页…", 100);
-                        mWebView.loadUrl(url);
-                    }
-                });
+                if (p91) {
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        enterPanel("http://127.0.0.1:3091/", true);
+                    } });
+                } else {
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        showPanelFail(go, "TCP 127.0.0.1:3091 不通（60s 判活超时；python 进程未存活——"
+                                + "取证看⑥通道 launcher.out 尾部）");
+                    } });
+                }
             }
         }, "aiyayi-engine-load").start();
     }
@@ -980,7 +1068,7 @@ public class MainActivity extends Activity {
         title.setLayoutParams(tp);
 
         TextView msg = new TextView(this);
-        msg.setText("请回 DSH-Go 面板（127.0.0.1:3081）点「启动实例」后再打开");
+        msg.setText("面板暂不可达：请回 APP 点「拉起环境」（管理页 3091 随环境拉起）后再打开");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(14);
 

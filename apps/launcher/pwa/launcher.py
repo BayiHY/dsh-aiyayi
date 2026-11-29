@@ -957,6 +957,11 @@ def api_instance_url(target=None):
             return {"ok": False, "runtime_alive": "unknown", "port": 3090,
                     "error": "自家引擎 3090 在运行但面板没有它的地址账本（3091 可能刚重启）"
                              "——等 APP 重报，或在 APP 重新拉起一次"}
+        if SELF_MODE:
+            # vc42 ②（李浩拍板：APP 全面切断 308x 兜底）：自家面板 runtime 不可用=如实报，
+            # 绝不静默回落 3081 受管实例（旧世界入口不进 APP 可达面）
+            return {"ok": False, "runtime_alive": False, "port": 3090, "self_mode": True,
+                    "error": "自家环境未拉起（3090 无监听）——在 APP 点「拉起环境」后再进 DSH"}
         base_res = _api_instance_url_managed()
         if isinstance(base_res, dict):
             base_res["runtime_alive"] = False
@@ -993,7 +998,11 @@ def api_instance_url(target=None):
 
 
 def _api_instance_url_managed():
-    """旧口径（vc37 降级路径保留）：3081 受管实例日志解析（target=managed 或 3090 未拉起回落）。"""
+    """旧口径（vc37 降级路径保留，仅 3081 宿主面板可用）：3081 受管实例日志解析。
+    vc42 ②：self 模式（3091）下拒绝——自家面板不服务旧世界。"""
+    if SELF_MODE:
+        return {"ok": False, "self_mode": True, "runtime_alive": False,
+                "error": "自家面板不提供旧受管实例地址（旧世界入口请在 Chrome 开 3081）"}
     cfg = load_config()
     # base 用实例实际端口（pidfile 记账优先）——动态端口切换后 instance_url 必须跟过去
     rec = read_pidfile()

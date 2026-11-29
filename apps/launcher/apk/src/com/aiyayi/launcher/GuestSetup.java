@@ -42,6 +42,24 @@ public final class GuestSetup {
         writeAiPatch(rootfs);
         ensureCredentials(rootfs, launcherToken);
         writeBridgeConfig(ctx, rootfs);
+        verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
+    }
+
+    /**
+     * vc42 ①：3091 静默死案头号嫌疑=python3 路径——rootfs 内 /opt/python/bin/python3
+     * 必须在位（python3.12 实体+python3 符号链，宿主对照实锤两者都该在）。缺任一=显式
+     * 抛错进拉起链（BootLogFeed FAIL 行）不再静默；3091 判活分支改用校验过的路径。
+     * 返回实际可用的 python3 绝对路径（供判活分支引用，别再写死猜）。
+     */
+    static String verifyPythonLauncher(File rootfs) throws Exception {
+        File opt = new File(rootfs, "opt/python/bin/python3");
+        File optReal = new File(rootfs, "opt/python/bin/python3.12");
+        File usrLocal = new File(rootfs, "usr/local/bin/python3");
+        if (opt.isFile()) return "/opt/python/bin/python3";          // 模板正主
+        if (optReal.isFile()) return "/opt/python/bin/python3.12";   // 实体直用
+        if (usrLocal.isFile()) return "/usr/local/bin/python3";      // 备选链
+        throw new Exception("rootfs 内找不到 python3（查过 /opt/python/bin/python3、"
+                + "python3.12、/usr/local/bin/python3）——3091 管理页拉起会静默失败，停止拉起链请核对 rootfs 模板");
     }
 
     // ---- ① 目录（对齐 rtbuild.py:1082-1097 清单）----

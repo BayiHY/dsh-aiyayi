@@ -112,7 +112,7 @@ public class VirtualScreenManager {
             s.setJavaScriptEnabled(true);
             s.setDomStorageEnabled(true);
             web.setWebViewClient(new android.webkit.WebViewClient());
-            web.loadUrl("http://127.0.0.1:3081/");
+            web.loadUrl("http://127.0.0.1:3091/"); // vc42 ④：APP 内零 308x（副屏测试也指自家面板）
             page.addView(web, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             setContentView(page);
