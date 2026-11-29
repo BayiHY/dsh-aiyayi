@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.aiyayi.launcher"
-    android:versionCode="14"
-    android:versionName="0.5.1">
+    android:versionCode="15"
+    android:versionName="0.5.2">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
 
@@ -77,6 +77,18 @@
         <activity android:name=".AdbActivity"
             android:exported="false"
             android:label="手机调试"/>
+
+        <!-- v0.5.2 读屏之眼：配置按需订阅（typeWindowStateChanged 单事件），
+             界面指向 res/xml/aiyayi_a11y_config.xml。 -->
+        <service android:name=".AiyayiA11yService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/aiyayi_a11y_config"/>
+        </service>
 
         <!-- 轻确认（SMS/拨号）通知 action 回执 -->
         <receiver android:name=".ConfirmReceiver" android:exported="false">

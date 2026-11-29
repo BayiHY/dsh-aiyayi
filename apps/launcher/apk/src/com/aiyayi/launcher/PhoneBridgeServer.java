@@ -3,6 +3,7 @@ package com.aiyayi.launcher;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
+import android.content.Intent;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Process;
@@ -316,6 +317,33 @@ public class PhoneBridgeServer {
                     payload.put("ok", true);
                     break;
                 }
+                // ==================== v0.5.2 mcp__phone__* 对表：非无障碍系 ====================
+                case "open": {
+                    String app = Json.str((Map<?, ?>) args, "app");
+                    String url = Json.str((Map<?, ?>) args, "url");
+                    try {
+                        Intent i;
+                        if (url != null && !url.isEmpty()) {
+                            i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+                        } else if (app != null && !app.isEmpty()) {
+                            i = context.getPackageManager().getLaunchIntentForPackage(
+                                    app.contains(".") ? app : guessPackage(app));
+                            if (i == null) { decision = "error"; payload.put("error", "找不到应用 " + app); break; }
+                        } else { decision = "denied-args"; break; }
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        context.startActivity(i);
+                        payload.put("ok", true);
+                    } catch (Exception e) {
+                        decision = "error"; payload.put("error", e.getClass().getSimpleName());
+                    }
+                    break;
+                }
+                case "intent": {
+                    payload.putAll(handleIntent(args));
+                    if (!payload.containsKey("ok") && !payload.containsKey("error")) decision = "denied-args";
+                    else if (payload.containsKey("error")) decision = "error";
+                    break;
+                }
                 case "sms.send": {
                     // Hard line #2: lightweight confirm, 10s timeout = deny, cannot be switched off.
                     String to = Json.str((Map<?, ?>) args, "to");
@@ -339,6 +367,129 @@ public class PhoneBridgeServer {
                         adb.shell("am start -a android.intent.action.CALL -d tel:" + number, 15_000);
                         payload.put("ok", true);
                     }
+                    break;
+                }
+                // ==================== v0.5.2 mcp__phone__* 对表动词 ====================
+                case "screen": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用（设置→无障碍→娅伊面板）"); break; }
+                    payload.putAll(a.screen(
+                            Boolean.parseBoolean(String.valueOf(args.get("detail"))),
+                            Boolean.parseBoolean(String.valueOf(args.get("image")))));
+                    break;
+                }
+                case "tap": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用"); break; }
+                    Integer eid = Json.intOf((Map<?, ?>) args, "id");
+                    if (eid == null) { decision = "denied-args"; break; }
+                    payload.putAll(a.tap(Json.str((Map<?, ?>) args, "screen"),
+                            eid, Boolean.parseBoolean(String.valueOf(args.get("long")))));
+                    break;
+                }
+                case "type": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用"); break; }
+                    Integer eid = Json.intOf((Map<?, ?>) args, "id");
+                    String text = Json.str((Map<?, ?>) args, "text");
+                    if (eid == null || text == null) { decision = "denied-args"; break; }
+                    payload.putAll(a.type(Json.str((Map<?, ?>) args, "screen"), eid, text,
+                            Boolean.parseBoolean(String.valueOf(args.get("submit")))));
+                    break;
+                }
+                case "scroll": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用"); break; }
+                    String dir = Json.str((Map<?, ?>) args, "direction");
+                    if (dir == null) { decision = "denied-args"; break; }
+                    payload.putAll(a.scroll(Json.str((Map<?, ?>) args, "screen"),
+                            Json.intOf((Map<?, ?>) args, "id"), dir));
+                    break;
+                }
+                case "key": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用"); break; }
+                    String k = Json.str((Map<?, ?>) args, "key");
+                    if (k == null) { decision = "denied-args"; break; }
+                    payload.putAll(a.key(k));
+                    break;
+                }
+                case "collect": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用"); break; }
+                    Integer listId = Json.intOf((Map<?, ?>) args, "list");
+                    if (listId == null) { decision = "denied-args"; break; }
+                    Integer mp = Json.intOf((Map<?, ?>) args, "max_pages");
+                    payload.putAll(a.collect(Json.str((Map<?, ?>) args, "screen"), listId,
+                            mp == null ? 10 : mp, Json.str((Map<?, ?>) args, "until")));
+                    break;
+                }
+                case "tap_xy": {
+                    AiyayiA11yService a = AiyayiA11yService.get();
+                    if (a == null) { decision = "denied-a11y-off";
+                        payload.put("error", "无障碍服务未启用"); break; }
+                    Integer x = Json.intOf((Map<?, ?>) args, "x");
+                    Integer y = Json.intOf((Map<?, ?>) args, "y");
+                    if (x == null || y == null) { decision = "denied-args"; break; }
+                    String action = Json.str((Map<?, ?>) args, "action");
+                    boolean ok;
+                    if ("swipe".equals(action)) {
+                        Integer x2 = Json.intOf((Map<?, ?>) args, "x2");
+                        Integer y2 = Json.intOf((Map<?, ?>) args, "y2");
+                        Integer dur = Json.intOf((Map<?, ?>) args, "duration_ms");
+                        ok = x2 != null && y2 != null
+                                && a.gestureSwipe(x, y, x2, y2, dur == null ? 400 : dur);
+                    } else if ("long".equals(action)) {
+                        ok = a.gestureTap(x, y, 600);
+                    } else {
+                        ok = a.gestureTap(x, y, 60);
+                    }
+                    payload.put("ok", ok);
+                    payload.put("x", x); payload.put("y", y);
+                    if (!ok) payload.put("error", "手势未生效");
+                    break;
+                }
+                case "handoff": {
+                    // 敏感步骤交还用户：发一条显眼通知（用户拿起手机即见）
+                    String reason = Json.str((Map<?, ?>) args, "reason");
+                    postNotification("需要你接手", reason == null ? "请到手机上查看" : reason);
+                    payload.put("ok", true);
+                    payload.put("note", "已通知用户接手，等待其完成");
+                    break;
+                }
+                case "clipboard": {
+                    Boolean get = args.get("get") instanceof Boolean ? (Boolean) args.get("get") : null;
+                    String set = Json.str((Map<?, ?>) args, "set");
+                    android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                            context.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (Boolean.TRUE.equals(get)) {
+                        android.content.ClipData c = cm.getPrimaryClip();
+                        String v = c != null && c.getItemCount() > 0 && c.getItemAt(0).getText() != null
+                                ? c.getItemAt(0).getText().toString() : "";
+                        payload.put("text", v);
+                    } else if (set != null) {
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("aiyayi", set));
+                        payload.put("ok", true);
+                    } else { decision = "denied-args"; }
+                    break;
+                }
+                case "notify2": { // 内部转发（mcp notify 已在上面自有 case 处理，形状一致）
+                    break;
+                }
+                case "calendar_list": {
+                    payload.put("ok", false);
+                    payload.put("error", "calendar_list 待后续批（B 批计划：日历只读）");
+                    break;
+                }
+                case "diagnostics": {
+                    payload.put("ok", false);
+                    payload.put("error", "diagnostics 待后续批（本 APP 无对应白名单段）");
                     break;
                 }
                 default:
@@ -368,6 +519,147 @@ public class PhoneBridgeServer {
         return Math.max(min, Math.min(max, v));
     }
 
+    /** app 名 → 包名猜测（"settings"→com.android.settings 等；精确包名直接过）。 */
+    private static String guessPackage(String name) {
+        if ("settings".equalsIgnoreCase(name)) return "com.android.settings";
+        return name; // 原样再试（getLaunchIntentForPackage 自己判失败）
+    }
+
+    /** intent 动词：8 类事务的系统意图直发（协议对表 mcp__phone__intent）。 */
+    private Map<String, Object> handleIntent(Map<?, ?> a) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            String kind = Json.str(a, "kind");
+            android.content.Intent i = null;
+            if ("alarm".equals(kind)) {
+                Integer h = Json.intOf(a, "hour"), m = Json.intOf(a, "minute");
+                if (h == null || m == null) { out.put("error", "alarm 需要 hour/minute"); return out; }
+                i = new Intent(android.provider.AlarmClock.ACTION_SET_ALARM)
+                        .putExtra(android.provider.AlarmClock.EXTRA_HOUR, h)
+                        .putExtra(android.provider.AlarmClock.EXTRA_MINUTES, m)
+                        .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true);
+                String msg = Json.str(a, "message");
+                if (msg != null) i.putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, msg);
+                List<?> days = a.get("days") instanceof List ? (List<?>) a.get("days") : null;
+                if (days != null && !days.isEmpty()) {
+                    java.util.ArrayList<Integer> conv = new java.util.ArrayList<>();
+                    for (Object d : days) conv.add((int) Double.parseDouble(String.valueOf(d)) - 1);
+                    i.putExtra(android.provider.AlarmClock.EXTRA_DAYS, conv);
+                }
+            } else if ("timer".equals(kind)) {
+                Integer sec = Json.intOf(a, "seconds");
+                if (sec == null) { out.put("error", "timer 需要 seconds"); return out; }
+                i = new Intent(android.provider.AlarmClock.ACTION_SET_TIMER)
+                        .putExtra(android.provider.AlarmClock.EXTRA_LENGTH, sec)
+                        .putExtra(android.provider.AlarmClock.EXTRA_SKIP_UI, true);
+                String msg = Json.str(a, "message");
+                if (msg != null) i.putExtra(android.provider.AlarmClock.EXTRA_MESSAGE, msg);
+            } else if ("dial".equals(kind)) {
+                String num = Json.str(a, "number");
+                if (num == null) { out.put("error", "dial 需要 number"); return out; }
+                i = new Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:" + num));
+            } else if ("sms_draft".equals(kind)) {
+                String num = Json.str(a, "number");
+                String text = Json.str(a, "text");
+                i = new Intent(Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:"
+                        + (num == null ? "" : num)))
+                        .putExtra("sms_body", text == null ? "" : text);
+            } else if ("share".equals(kind)) {
+                String text = Json.str(a, "text");
+                if (text == null) { out.put("error", "share 需要 text"); return out; }
+                i = new Intent(Intent.ACTION_SEND)
+                        .setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, text);
+                String app = Json.str(a, "app");
+                if (app != null) i.setPackage(app.contains(".") ? app : guessPackage(app));
+                else i = Intent.createChooser(i, "分享");
+            } else if ("navigate".equals(kind)) {
+                String dest = Json.str(a, "destination");
+                Double lat = a.get("lat") instanceof Number ? ((Number) a.get("lat")).doubleValue() : null;
+                Double lng = a.get("lng") instanceof Number ? ((Number) a.get("lng")).doubleValue() : null;
+                String geo = (lat != null && lng != null)
+                        ? "geo:" + lat + "," + lng : "geo:0,0?q=" + java.net.URLEncoder.encode(
+                                dest == null ? "" : dest, "UTF-8");
+                String map = Json.str(a, "map");
+                i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(geo));
+                if ("amap".equals(map)) i.setPackage("com.autonavi.minimap");
+                else if ("baidu".equals(map)) i.setPackage("com.baidu.BaiduMap");
+            } else if ("settings".equals(kind)) {
+                String page = Json.str(a, "page");
+                String act = "android.settings." + ("app_notifications".equals(page)
+                        ? "APP_NOTIFICATION_SETTINGS" : page == null ? "SETTINGS"
+                        : page.toUpperCase(java.util.Locale.US) + "_SETTINGS");
+                i = new Intent(act);
+                String app = Json.str(a, "app");
+                if (app != null && app.contains(".")) i.putExtra("android.provider.extra.APP_PACKAGE", app);
+            } else if ("calendar".equals(kind)) {
+                // 日历写入走 CalendarContract 内容器（begin/end/all_day/title/location/description）
+                String title = Json.str(a, "title");
+                if (title == null) { out.put("error", "calendar 需要 title"); return out; }
+                String begin = Json.str(a, "begin");
+                long start = parseTime(begin);
+                if (start < 0) { out.put("error", "calendar begin 格式无法解析"); return out; }
+                long end = parseTime(Json.str(a, "end"));
+                if (end < 0) end = start + 3600_000L;
+                boolean allDay = Boolean.parseBoolean(String.valueOf(a.get("all_day")));
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.CalendarContract.Events.CALENDAR_ID, 1);
+                cv.put(android.provider.CalendarContract.Events.TITLE, title);
+                cv.put(android.provider.CalendarContract.Events.DTSTART, start);
+                cv.put(android.provider.CalendarContract.Events.DTEND, end);
+                cv.put(android.provider.CalendarContract.Events.ALL_DAY, allDay ? 1 : 0);
+                cv.put(android.provider.CalendarContract.Events.EVENT_TIMEZONE,
+                        java.util.TimeZone.getDefault().getID());
+                String loc = Json.str(a, "location");
+                if (loc != null) cv.put(android.provider.CalendarContract.Events.EVENT_LOCATION, loc);
+                String desc = Json.str(a, "description");
+                if (desc != null) cv.put(android.provider.CalendarContract.Events.DESCRIPTION, desc);
+                try {
+                    context.getContentResolver().insert(
+                            android.provider.CalendarContract.Events.CONTENT_URI, cv);
+                    out.put("ok", true);
+                    out.put("note", "已写入系统日历");
+                } catch (Exception e) {
+                    // 无日历权限时退 intent 草稿（不静默失败）
+                    i = new Intent(Intent.ACTION_INSERT)
+                            .setData(android.provider.CalendarContract.Events.CONTENT_URI)
+                            .putExtra(android.provider.CalendarContract.Events.TITLE, title)
+                            .putExtra(android.provider.CalendarContract.Events.EVENT_LOCATION, loc);
+                    context.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    out.put("ok", true);
+                    out.put("note", "直写被拒（无日历权限），已转日历编辑页草稿");
+                }
+                return out;
+            } else {
+                out.put("error", "未知事务类型 " + kind);
+                return out;
+            }
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(i);
+                out.put("ok", true);
+                out.put("kind", kind);
+            }
+        } catch (Exception e) {
+            out.put("error", e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+        }
+        return out;
+    }
+
+    /** "2026-10-24T19:00"（本地时区）/"2026-10-24"（全天）→ epoch ms；解析失败 -1。 */
+    private static long parseTime(String s) {
+        if (s == null || s.isEmpty()) return -1;
+        try {
+            if (s.length() == 10) {
+                return new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                        .parse(s).getTime();
+            }
+            return new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm", java.util.Locale.US)
+                    .parse(s).getTime();
+        } catch (Exception e) { return -1; }
+    }
+
     private static String argsString(Map<?, ?> args) {
         try { return Json.write(args); } catch (Exception e) { return "?"; }
     }
@@ -385,14 +677,73 @@ public class PhoneBridgeServer {
                 .setContentTitle(title).setContentText(text).build());
     }
 
+    /** MCP 工具清单（v0.5.2）：与插件 aiyayi-phone 面对的 mcp__phone__* 16 工具逐一对表
+     *  （协议来源=活桥黑盒 tools/list 捕获，存档 /tmp/bridge_tools_full.json）——
+     *  名称/参数/枚举值一致，proot 侧 mcp__phone__* 零改动换桥。
+     *  保留 v1 自有动词（probe/status/exec/audit.*）并行，老客户端不断。 */
     private static java.util.List<Map<String, Object>> toolList() {
-        String[] verbs = {"probe", "status", "exec", "audit.tail", "audit.query", "audit.stats",
-                "apps", "pkg.foreground", "screen.size", "notify", "sms.send", "dial"};
+        String[][] defs = {
+            // name, description 摘要, properties JSON
+            {"android_shell", "本机 Android sh 命令（每条原生确认）",
+             "{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}}", "[\"command\"]"},
+            {"apps", "列出本机应用（名称·包名）", "{\"query\":{\"type\":\"string\"}}", "[]"},
+            {"open", "打开应用或链接（app/url 二选一）",
+             "{\"app\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}}", "[]"},
+            {"intent", "系统意图事务：alarm/timer/calendar/dial/sms_draft/share/navigate/settings",
+             "{\"kind\":{\"type\":\"string\",\"enum\":[\"alarm\",\"timer\",\"calendar\",\"dial\",\"sms_draft\",\"share\",\"navigate\",\"settings\"]},"
+            +"\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"},\"days\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},"
+            +"\"seconds\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},"
+            +"\"begin\":{\"type\":\"string\"},\"end\":{\"type\":\"string\"},\"all_day\":{\"type\":\"boolean\"},"
+            +"\"location\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"number\":{\"type\":\"string\"},"
+            +"\"text\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"},"
+            +"\"lat\":{\"type\":\"number\"},\"lng\":{\"type\":\"number\"},\"mode\":{\"type\":\"string\",\"enum\":[\"drive\",\"transit\",\"walk\",\"ride\"]},"
+            +"\"map\":{\"type\":\"string\",\"enum\":[\"amap\",\"baidu\"]},"
+            +"\"page\":{\"type\":\"string\",\"enum\":[\"home\",\"wifi\",\"bluetooth\",\"mobile_network\",\"airplane\",\"display\",\"sound\",\"battery\",\"location\",\"date\",\"language\",\"storage\",\"nfc\",\"app_notifications\"]}}",
+             "[\"kind\"]"},
+            {"notify", "系统通知", "{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}", "[\"title\",\"text\"]"},
+            {"clipboard", "读写剪贴板", "{\"set\":{\"type\":\"string\"},\"get\":{\"type\":\"boolean\"}}", "[]"},
+            {"screen", "读当前屏幕（元素行+截图可选）",
+             "{\"detail\":{\"type\":\"boolean\"},\"image\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"}}", "[]"},
+            {"collect", "自动滚动收集列表条目（按文字去重）",
+             "{\"screen\":{\"type\":\"string\"},\"list\":{\"type\":\"integer\"},\"max_pages\":{\"type\":\"integer\"},\"until\":{\"type\":\"string\"}}",
+             "[\"screen\",\"list\"]"},
+            {"tap", "点元素（编号只在本屏有效）",
+             "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"long\":{\"type\":\"boolean\"}}", "[\"screen\",\"id\"]"},
+            {"type", "输入框输入文字（替换原内容）",
+             "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}}",
+             "[\"screen\",\"id\",\"text\"]"},
+            {"scroll", "滚动列表", "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]}}",
+             "[\"screen\",\"direction\"]"},
+            {"key", "系统键", "{\"key\":{\"type\":\"string\",\"enum\":[\"back\",\"home\",\"recents\",\"notifications\"]},\"screen\":{\"type\":\"string\"}}", "[\"key\"]"},
+            {"tap_xy", "按最近截图坐标操作（元素找不到时用）",
+             "{\"observation\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"long\",\"swipe\"]},"
+            +"\"x2\":{\"type\":\"integer\"},\"y2\":{\"type\":\"integer\"},\"duration_ms\":{\"type\":\"integer\"}}",
+             "[\"observation\",\"x\",\"y\"]"},
+            {"handoff", "把手机交给用户完成敏感步骤",
+             "{\"reason\":{\"type\":\"string\"}}", "[\"reason\"]"},
+            {"diagnostics", "白名单诊断段读取", "{\"section\":{\"type\":\"string\",\"enum\":[\"summary\",\"evidence\",\"appErrors\",\"engine\",\"failure\",\"voice\"]},\"refresh\":{\"type\":\"boolean\"}}", "[]"},
+            {"calendar_list", "读 Android 日历日程（最多31天/50条）", "{\"start_date\":{\"type\":\"string\"},\"end_date\":{\"type\":\"string\"}}", "[\"start_date\",\"end_date\"]"},
+        };
         java.util.ArrayList<Map<String, Object>> out = new java.util.ArrayList<>();
-        for (String v : verbs) {
+        for (String[] d : defs) {
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("name", d[0]);
+            t.put("description", d[1]);
+            try {
+                t.put("inputSchema", Json.parse(d[2]));
+            } catch (Exception ignore) {}
+            try {
+                Object req = Json.parse(d[3]);
+                if (req instanceof List && !((List<?>) req).isEmpty()) t.put("required", req);
+            } catch (Exception ignore) {}
+            out.add(t);
+        }
+        // 自有动词补充列出（老客户端对表用）
+        String[] own = {"probe", "status", "exec", "audit.tail", "audit.query", "audit.stats"};
+        for (String v : own) {
             Map<String, Object> t = new LinkedHashMap<>();
             t.put("name", v);
-            t.put("description", "aiyayi panel verb (v1, trust mode)");
+            t.put("description", "aiyayi panel own verb (v1, trust mode)");
             out.add(t);
         }
         return out;

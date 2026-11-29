@@ -227,7 +227,8 @@ public class MainActivity extends Activity {
                         }
                         setBootStatus("✓ DSH-Go " + (info.versionName == null ? "" : info.versionName)
                                 + "\n  rootfs " + fmtMb(info.rootfsBytes) + "（解压约 780MB）\n  校验锚点已就绪"
-                                + (EngineManager.isRunning() ? "\n  引擎：已在运行" : ""), false);
+                                + (EngineManager.isRunning() ? "\n  引擎：已在运行" : "")
+                                + "\n  桥接：B 批接入（当前状态行仅提示，不作阻塞判据）", false);
                         bootBtn.setEnabled(true);
                         setBootHint("点「拉起环境」开始：先校验 sha256（约 10-20 秒），再解包落位（约 3-6 分钟），"
                                 + "然后自动拉起引擎。全程不要锁屏。");
@@ -297,22 +298,52 @@ public class MainActivity extends Activity {
         root.addView(mWebView);
         root.addView(mErrorView);
         setContentView(root);
-        postBoot("✓ 引擎就绪，打开面板…", 100);
+        postBoot("✓ 解包完成，拉起引擎…", 100);
         new Thread(new Runnable() {
             @Override public void run() {
-                boolean panelUp = false;
-                try {
-                    java.net.Socket s = new java.net.Socket();
-                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 2000);
-                    s.close();
-                    panelUp = true;
-                } catch (Exception ignore) {}
-                final String url = panelUp ? "http://127.0.0.1:3091/" : EngineManager.panelUrl();
+                // v0.5.2 修（Bug1）：完成判据=引擎 web 可达（3090，401/200 均算活）+ token 捕获成功。
+                // 原判据等 bridge socket connected=true，但 A 批设计就不挂 aiyayi-bridge
+                // （import map 槽位未供，判死在案）——判据与设计矛盾，卡死根因。
+                // bridge connected 降级为状态信息行（"桥接：B 批接入"），绝不阻塞。
+                String tokenUrl = null;
+                for (int i = 0; i < 90; i++) { // 最多 ~180s
+                    try {
+                        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                                new java.net.URL("http://127.0.0.1:3090/").openConnection();
+                        c.setConnectTimeout(1500);
+                        c.setReadTimeout(1500);
+                        int code = c.getResponseCode();
+                        c.disconnect();
+                        if (code == 200 || code == 401) { // 引擎活着（401=等 token 的正常形态）
+                            String t = EngineManager.token();
+                            if (t != null && !t.isEmpty()) {
+                                tokenUrl = "http://127.0.0.1:3090/?token=" + t;
+                                break;
+                            }
+                        }
+                    } catch (Exception ignore) {}
+                    try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                }
+                final String url = tokenUrl != null ? tokenUrl
+                        : (panelProbe() ? "http://127.0.0.1:3091/" : "http://127.0.0.1:3090/");
                 runOnUiThread(new Runnable() {
-                    @Override public void run() { mWebView.loadUrl(url); }
+                    @Override public void run() {
+                        postBoot("✓ 引擎就绪，打开面板…", 100);
+                        mWebView.loadUrl(url);
+                    }
                 });
             }
-        }, "aiyayi-panel-probe").start();
+        }, "aiyayi-engine-probe").start();
+    }
+
+    /** 3091 自家面板可达性（2s 探测）。 */
+    private static boolean panelProbe() {
+        try {
+            java.net.Socket s = new java.net.Socket();
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 2000);
+            s.close();
+            return true;
+        } catch (Exception e) { return false; }
     }
 
     private void showBootError(String err) {

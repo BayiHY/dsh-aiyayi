@@ -37,6 +37,7 @@ DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎�
 | v0.4.3 | ADB 配置卡落地（配对/连接/自动重连/状态行）+ tcpip 5555 保活 + status.json 常写修复 | 3.81 MB |
 | v0.5.0-alpha | 环境自举 A 批（RuntimeExtractor/EngineManager/GuestSetup） | 4.4 MB |
 | v0.5.1 | 指纹修复（压缩流锚点）+ verify 进度 + 权限/日志 + 悬浮全撤 + 面板 scheme 入口 | 4.47 MB |
+| v0.5.2 | 读屏之眼（AiyayiA11yService）+ 桥 16 工具对表 + 完成判据修复（Bug1/Bug2 同根） | 4.49 MB |
 | v0.5.0-alpha | **环境自举 A 批**：检测 DSH-Go → 流式 sha256 校验直取 rootfs → 解包落位 → proot 拉起自家引擎 3090/面板 3091 | 4.47 MB |
 
 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
@@ -275,6 +276,47 @@ pair+connect+30s 兜底循环/AdbKeyStore 身份自管）一直在，缺的是 U
 验证深度：静态三绿 + dex ALL-GREEN（MainActivity 悬浮件专属文案零残留、AdbActivity 功能
 文案/压缩流校验串全在、签名证书 SHA-256 与历史各版一致）；哈希 procedure 与夜班附件脚本
 同锚点（压缩流/155,637,032B/39c974c5…）。运行时验证等用户装机实测。
+
+## v0.5.2：读屏之眼 + 完成判据修复（2026-11-29，无障碍接管批）
+
+### 1. AiyayiA11yService（自家读屏，替 DSH-Go PhoneA11yService）
+自研口径（许可红线：DSH-Go 是 AGPL——不反编译不读字节码，按 Android 官方文档自研；协议
+来源=自家插件面对的 mcp__phone__* 活桥黑盒 tools/list 捕获）。设计要点：
+- 按需订阅：只听 TYPE_WINDOW_STATE_CHANGED（screenId 轮转+快照失效），feedbackGeneric
+  不发声不震动、flagDefault 无焦点框（蓝圈教训）；事件回调零重活。
+- screenId 机制：窗口切换即 seq++（"s7" 形），快照与元素编号只在本屏有效；tap/type/scroll/
+  collect 带过期 screenId 即拒（stale-screen）；动作后主动轮转+失效。
+- 节点树读取 500ms 缓存节流；截图 takeScreenshot API 30+（26-29 如实报不支持），落
+  /sdcard/1/dsh/tmp/last_shot.jpg。
+- 能力：读屏快照（id/text/cls/clickable/editable/bounds/vid）、节点点击+坐标手势兜底、
+  手势滑动、ACTION_SET_TEXT 输入（API 33+ submit 走 IME ENTER）、全局键（back/home/
+  recents/notifications）、collect 滚动收集去重（until 命中即停）。
+
+### 2. 桥 16 工具对表（proot mcp__phone__* 零改动换桥）
+PhoneBridgeServer tools/list 重写：16 工具（android_shell/apps/open/intent/notify/clipboard/
+screen/collect/tap/type/scroll/key/tap_xy/handoff/diagnostics/calendar_list）名称/参数/枚举/
+required 与捕获件逐一一致（对表存档 docs/桥动词对表-v0.5.2.md，16/16 全中）。自有动词
+（probe/status/exec/audit.*）并行保留。新实现：open（LaunchIntent）、intent（8 类事务：
+alarm/timer/dial/sms_draft/share/navigate/settings/calendar，日历直写失败转编辑页草稿）、
+clipboard、handoff（通知接手）；diagnostics/calendar_list 读侧占位待 B 批。无障碍动词全部
+经 runVerb 统一进审计日志（append-only 红线）。
+
+### 3. Bug1 完成判据修复（卡死根因，与 Bug2 同根）
+诊断定案：「拉起环境」进度满格后卡死=完成判据在等 bridge socket connected=true，但 A 批
+设计就不挂 aiyayi-bridge（import map 槽位未供，判死在案）——判据等一个永远不会来的信号。
+修：完成判据改为「引擎 web 可达（3090，401/200 均算活）+ token 捕获成功」即开载（3091
+面板可达则载面板）；bridge connected 降级为引导页状态信息行（"桥接：B 批接入"），绝不阻塞。
+
+### 4. Bug2 备案（写链未通，防线保留）
+裁决改写：panel-port.json ts=00:51:12 系主环境 v0.5.1 面板重启自写，新环境清白（21 分钟
+未碰共享文件）——不是"新环境写了共享文件"，是"运行时写链未通+下游判据等不来的信号"，
+与 Bug1 同根（A 批故意断开的链，下游还有判据在等）。防线双保险保留：guest launcher
+config 钉 3091 + launcher-patch AY_SKIP_SHARED_PORT_FILE 跳共享写（v0.5.1 装机包 assets
+已核实在包）。
+
+交付物：娅伊面板-v0.5.2.apk（versionCode 15）；无障碍迁移命令清单
+docs/无障碍迁移命令清单-只备不执行.md（执行等李浩口令）。验证深度：静态三绿 + dex
+ALL-GREEN + 桥动词对表 16/16；无障碍真机行为/迁移迁移效果等装机实测。
 
 ### v0.3.2 候选
 - Custom Tab 深链回调 OAuth（省轮询）；
