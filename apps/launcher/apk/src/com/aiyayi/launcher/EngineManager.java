@@ -297,7 +297,8 @@ public final class EngineManager {
         // ②stdin 重定向 /dev/null（交互分支探测 stdin=tty 判 false）——两层叠加。
         // 判定：3090 出现 HTTP 401/200 应答+RAW 仍成串滚动=成功；仍挂起=TTY 检测更深
         //（TERM//proc fd），如实回报再查。
-        String innerCmd = "echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web"
+        String innerCmd = "echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid;"
+                + " exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";
         // vc35 B批迁移：依赖安装守卫前缀（幂等零副作用设计）——
@@ -307,18 +308,21 @@ public final class EngineManager {
         // pnpm 可执行性：rootfs 自带 node+corepack，pnpm 缺席时 sh 报 command not found
         // 落日志、标志位保留、引擎照常 exec——与「pnpm 失败不挡引擎」口径一致。
         // vc37（优先级第一链）：3091 管理页判活拉起——profile.d 钩子只跑登录 shell，
-        // 引擎拉起链不经过它，3091 可能一直死（实测坐实）。这里幂等判活：launcher.py
-        // 在位且无 [l]auncher\.py 进程才 nohup 拉起（与 profile.d 钩子同款防自唤醒）。
+        // 引擎拉起链不经过它，3091 可能一直死（实测坐实）。
+        // vc38（判活误判根修，规格⑤）：判活改 TCP connect 127.0.0.1:3091 端口判——
+        // pgrep -f '[l]auncher\.py' 在 proot /proc 共享命名空间下撞宿主 3081 的
+        // launcher.py 进程（李浩 3091 装死至今的真根因；宿主进程常驻→判活恒真→永不拉起）。
+        // /dev/tcp 设备文件 connect 是 sh 内建零依赖；launcher.pid 记账照写（供 3091 自我描述）。
         innerCmd = "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
-                + "[ -f /root/workspace/aiyayi-launcher/launcher.py ]"
-                + " && ! pgrep -f '[l]auncher\\.py' >/dev/null"
-                + " && (cd /root/workspace/aiyayi-launcher"
-                + " && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 &); "
+                + "if [ -f /root/workspace/aiyayi-launcher/launcher.py ]"
+                + " && ! (exec 3<>/dev/tcp/127.0.0.1/3091) 2>/dev/null; then"
+                + " (cd /root/workspace/aiyayi-launcher"
+                + " && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 &); fi; "
                 + innerCmd;
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"
                 + " && setsid script -qfec '" + escaped + "' /dev/null </dev/null"
-                + " || { echo $$ > /tmp/dsh-web.pid; " + innerCmd + "; }"
+                + " || { echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid; " + innerCmd + "; }"
                 + " # aiyayi-launcher/second-instance");
 
         ProcessBuilder pb = new ProcessBuilder(argv);
@@ -471,6 +475,7 @@ public final class EngineManager {
         stopDrain(); // vc33：读端显式收尾（与引擎进程同生命周期）
         // 1) pidfile pid（dsh web 本体，SIGTERM=引擎优雅退出）
         long p = readPidFile(new File(rootfsDir(ctx), "tmp/dsh-web.pid"));
+        new File(rootfsDir(ctx), "root/.dsh-launch/runtime.pid").delete(); // vc38：自家 pidfile 同步清账（3091 活性判据不读死账）
         if (p > 0) { try { android.system.Os.kill((int) p, android.system.OsConstants.SIGTERM); } catch (Exception ignore) {} }
         // 2) proot 本体 SIGQUIT（proot 忽略 SIGTERM，manifest.launch.stop.fallback 口径）
         if (proc != null) {

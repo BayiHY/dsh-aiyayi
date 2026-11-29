@@ -56,9 +56,54 @@ ICONS_DIR = os.path.join(LAUNCHER_DIR, "icons")
 PYTHON_BIN = sys.executable or "/opt/python/bin/python3"
 BIND_HOST = "127.0.0.1"
 
+
+def _detect_self_mode():
+    """vc38：3091 自家环境模式检测（面板只描述/管理自家环境，不碰 3081 账本）。
+    判据链：①AY_SELF_MODE 环境变量（显式开关，launcher-patch/兜底脚本可置）；
+    ②pidfile 端口=3091（config 首选 3091 且本进程绑的就是 3091）。
+    自家口径常量：DSH_HOME=/root/.dsh-launch、引擎 3090、runtime pidfile。"""
+    forced = os.environ.get("AY_SELF_MODE", "").strip()
+    if forced:
+        return forced == "1"
+    try:
+        cfg = load_config()
+        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == 3091:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 # ★ 受保护端口：本启动器永远不会对它们做任何写操作（start 拒绝 / stop 拒绝）
 PROTECTED_PORTS = {3080, 52123}
 PROTECTED_PORTS_DESC = "3080=DSH官方引擎(活会话，绝不能动), 52123=TTS桥"
+
+# ---- vc38：3091 自家环境模式（面板只描述/管理自家环境，不碰 3081 账本）----
+SELF_HOME = "/root/.dsh-launch"
+SELF_RUNTIME_PID = SELF_HOME + "/runtime.pid"
+SELF_ENGINE_PORT = 3090
+SELF_PANEL_PORT = 3091
+
+def _detect_self_mode():
+    """判据链：①AY_SELF_MODE=1 环境变量（显式开关）；②pidfile 端口=3091（config 首选
+    3091 且本进程绑的就是 3091）。3081 宿主面板永远 False（⑥宿主不动）。"""
+    forced = os.environ.get("AY_SELF_MODE", "").strip()
+    if forced:
+        return forced == "1"
+    try:
+        cfg = load_config()
+        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == 3091:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+SELF_MODE = _detect_self_mode()
+if SELF_MODE:
+    # ④自家端口组并入保护名单：面板永不 start/stop 撞 3090/3091 的命令
+    PROTECTED_PORTS = PROTECTED_PORTS | {3090, 3091}
+    PROTECTED_PORTS_DESC = "自家端口组：3090=自家引擎 3091=自家面板（面板不 start/stop 它们）"
 # ★ 受保护进程标识：/proc cmdline 命中即拒绝 stop/start
 PROC_BANNED_TOKENS = (
     "@deepseek-ai/dsh/lib/bin.js",   # DSH 官方引擎
@@ -441,6 +486,8 @@ def reap_active():
 
 
 def instance_status():
+    if SELF_MODE:
+        return _self_instance_status()
     cfg = load_config()
     port = cfg.get("instance_port", DEFAULT_CONFIG["instance_port"])
     rec = read_pidfile()
@@ -466,6 +513,52 @@ def instance_status():
     else:
         info["uptime"] = None
         info["message"] = "pidfile 里登记的进程已不在运行（可能已退出或被外部终止）"
+    return info
+
+
+def _tcp_alive(port, timeout=0.8):
+    """TCP connect 判活（proot 下不用 ss；self 口径主力/兜底双保险用）。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(("127.0.0.1", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _self_instance_status():
+    """vc38 ①：自家口径 instance_status——3090 活性 = runtime.pid 判 + TCP connect 兜底
+    双保险（规格拍板）。pidfile 由 APP EngineManager 拉起链写（rootfs 内），面板只读不写。"""
+    pid = None
+    try:
+        pid = int(open(SELF_RUNTIME_PID).read().strip())
+    except Exception:
+        pid = None
+    tcp_ok = _tcp_alive(SELF_ENGINE_PORT)
+    if isinstance(pid, int) and not pid_alive(pid):
+        pid = None  # pidfile 死账
+    running = bool(tcp_ok) or isinstance(pid, int)
+    info = {"running": running, "pid": pid, "port": SELF_ENGINE_PORT,
+            "self_mode": True, "pidfile": SELF_RUNTIME_PID, "pidfile_exists": os.path.isfile(SELF_RUNTIME_PID)}
+    if running:
+        info["message"] = "自家环境引擎 3090 在线" + ("" if tcp_ok else "（TCP 未应答，仅 pidfile 记账）")
+        if isinstance(pid, int):
+            try:
+                import time as _t
+                st = os.stat(SELF_RUNTIME_PID)
+                info["started_at"] = _t.strftime("%Y-%m-%d %H:%M:%S", _t.localtime(st.st_mtime))
+                info["uptime"] = format_uptime(st.st_mtime)
+            except Exception:
+                pass
+    else:
+        info["uptime"] = None
+        info["message"] = "自家环境未拉起（runtime.pid 无活账 + 3090 无监听）——在 APP 迁移页点「拉起环境」"
     return info
 
 
@@ -519,6 +612,14 @@ def _pick_instance_port(preferred):
 
 
 def api_start(self=None):
+    if SELF_MODE:
+        # vc38 ①：3091 无权替 APP 拉引擎（架构边界）——检测 3090：活→提示已运行；
+        # 死→返回引导。控制页「启动实例」按钮吃这个响应，绝不越权。
+        if _tcp_alive(SELF_ENGINE_PORT):
+            return {"ok": False, "already_running": True, "self_mode": True,
+                    "error": "自家环境引擎 3090 已在运行（无需启动）"}
+        return {"ok": False, "self_mode": True,
+                "error": "自家环境未拉起：请在 APP 迁移页点「拉起环境」（3091 面板无权直接拉起引擎）"}
     cfg = load_config()
     with START_LOCK:
         reap_active()
@@ -604,6 +705,11 @@ def pgrp_members(pgid):
 
 
 def api_stop(self=None):
+    if SELF_MODE:
+        # vc38 ①：同 start 边界——停引擎走 APP（EngineManager.stop 链带清盘），
+        # 面板只读自家 pidfile 不发信号。
+        return {"ok": False, "self_mode": True,
+                "error": "自家引擎停止请在 APP 侧操作（迁移页「重启引擎使配置生效」/主壳 stop 链）——3091 面板无权发信号"}
     with START_LOCK:
         rec = read_pidfile()
         if not rec:
@@ -1254,7 +1360,8 @@ def _send_mig_package(self, qs):
 # 5.5 插件健康（dsh-aiyayi 检查/更新；只碰 /root/.dsh2/profiles/）
 # ======================================================================
 
-PLUGIN_PROFILE_DIR = "/root/.dsh2/profiles/web"
+# vc38 ③：插件卡目标 self 化——自家 /root/.dsh-launch/profiles/web；3081 保持 .dsh2 旧账
+PLUGIN_PROFILE_DIR = (SELF_HOME + "/profiles/web") if SELF_MODE else "/root/.dsh2/profiles/web"
 PLUGIN_PKG_DIR = PLUGIN_PROFILE_DIR + "/node_modules/dsh-aiyayi"
 PLUGIN_STATE = {"phase": "idle", "step": "", "error": None,
                 "local": None, "latest": None, "updated_to": None, "ts": None}
@@ -1293,11 +1400,19 @@ def _plugin_worker(target):
                 subprocess.run(["cp", "-p", src, bdir + "/"], check=True)
         _plugin_set(phase="running", step="备份 package.json/lock 完成")
         # 1. 停实例（教训：改 profile/凭据必须停引擎，防内存态回写）
-        _plugin_set(step="停止 3082 实例")
-        with START_LOCK:
-            stop_res = api_stop()
-        if not stop_res.get("ok") and "pidfile 不存在" not in str(stop_res.get("error", "")):
-            raise RuntimeError("停实例失败: " + str(stop_res.get("error")))
+        if SELF_MODE:
+            # vc38 ③自家口径：3090 活时才需要停（信号发不出也无妨——pnpm 改的是盘上文件，
+            # 引擎内存态回写风险由「重启生效」链兜：装完引导 APP 重拉）；死实例跳过停。
+            if _tcp_alive(SELF_ENGINE_PORT):
+                _plugin_set(step="检测到自家引擎 3090 在跑（盘上装新版本，装完请经 APP 重启生效）")
+            else:
+                _plugin_set(step="自家引擎未运行（跳过停止，直接装）")
+        else:
+            _plugin_set(step="停止 3082 实例")
+            with START_LOCK:
+                stop_res = api_stop()
+            if not stop_res.get("ok") and "pidfile 不存在" not in str(stop_res.get("error", "")):
+                raise RuntimeError("停实例失败: " + str(stop_res.get("error")))
         # 2. pnpm add 定版（v10 ignored-builds 坑：exit 1 但可能已装好；重跑幂等确认）
         _plugin_set(step="pnpm add dsh-aiyayi@" + target)
         r1 = subprocess.run(["pnpm", "add", "dsh-aiyayi@" + target, "--registry",
@@ -1314,6 +1429,11 @@ def _plugin_worker(target):
                                    % (target, v_after, (r1.stderr or r1.stdout)[-300:]))
         _plugin_set(step="安装完成 " + target)
         # 3. 重启实例
+        if SELF_MODE:
+            # vc38 ③：3091 无权 start 引擎（①同款边界）——装完引导 APP 侧重拉
+            _plugin_set(step="安装完成；请在 APP 侧「拉起环境/重启引擎」使新版本生效",
+                        updated_to=target, local=target, error=None)
+            return
         _plugin_set(step="重启 3082 实例")
         with START_LOCK:
             start_res = api_start()
@@ -1506,6 +1626,43 @@ def api_engine_update(body):
 
 def api_env_health():
     """环境健康：只读体检，不装包不更新。五项：node/磁盘/内存/端口/TTS 桥。"""
+    items = []
+    if SELF_MODE:
+        # vc38 ②：自家口径——面板 3091/引擎 3090/rootfs 磁盘/node/内存，全从自家环境实测
+        # （proc/df），不读 panel-port.json 与宿主 pidfile 共享记账（那是 3081 的账本）。
+        try:
+            r = subprocess.run(["/opt/node/bin/node", "--version"], capture_output=True, text=True, timeout=10)
+            v = (r.stdout or "").strip()
+            items.append({"item": "node 版本", "ok": v.startswith("v24") or v.startswith("v25"),
+                          "value": v or "无输出"})
+        except Exception as exc:
+            items.append({"item": "node 版本", "ok": False, "value": str(exc)[:60]})
+        try:
+            import shutil as _sh
+            u = _sh.disk_usage("/")
+            free_gb = u.free / 1024**3
+            items.append({"item": "rootfs 磁盘", "ok": free_gb > 1,
+                          "value": "余 %.1f GB" % free_gb})
+        except Exception as exc:
+            items.append({"item": "rootfs 磁盘", "ok": False, "value": str(exc)[:60]})
+        try:
+            info = {}
+            for line in open("/proc/meminfo"):
+                k, _, v = line.partition(":")
+                info[k.strip()] = int(v.strip().split()[0]) * 1024
+            avail_mb = info.get("MemAvailable", 0) // 1024**2
+            items.append({"item": "内存水位", "ok": avail_mb > 400,
+                          "value": "可用 %d MB" % avail_mb})
+        except Exception as exc:
+            items.append({"item": "内存水位", "ok": False, "value": str(exc)[:60]})
+        for label, port in (("自家面板 3091", SELF_PANEL_PORT), ("自家引擎 3090", SELF_ENGINE_PORT)):
+            ok = _tcp_alive(port, 1.0)
+            items.append({"item": "端口 " + label, "ok": ok, "value": "监听中" if ok else "无监听"})
+        items.append({"item": "引擎 pidfile", "ok": os.path.isfile(SELF_RUNTIME_PID),
+                      "value": SELF_RUNTIME_PID + ("（在）" if os.path.isfile(SELF_RUNTIME_PID) else "（无）")})
+        return {"ok": True, "items": items, "all_ok": all(i["ok"] for i in items),
+                "self_mode": True,
+                "note": "自家环境口径（3091/3090/.dsh-launch）；宿主 3081 账本不掺和"}
     items = []
     # 1. node 版本（引擎要求 node>=24.9）
     try:
@@ -1866,7 +2023,7 @@ body.view-console #viewDsh{display:none}
   <p class="note">红线：只管理自己拉起的实例；3080（官方引擎）与 52123（TTS 桥）只读监控、绝不操作。</p>
 </details>
 
-<footer>aiyayi-launcher v__VERSION__ · 127.0.0.1:__PORT__ · <a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a> · <a class="legacy" href="http://127.0.0.1:3082" target="_blank" rel="noopener">旧受管实例→3082（寄宿 DSH-Go）</a> · <a class="legacy" href="http://127.0.0.1:3091" target="_blank" rel="noopener">自家环境面板→3091</a></footer>
+<footer>aiyayi-launcher v__VERSION__ · 127.0.0.1:__PORT__ · __FOOTER_EXTRA__</footer>
 </div>
 <div id="toast"></div>
 <script>
@@ -2207,6 +2364,14 @@ class LauncherHandler(BaseHTTPRequestHandler):
         page = page.replace("__THEME_COLOR__", THEME_COLOR)
         page = page.replace("__VERSION__", LAUNCHER_VERSION)
         page = page.replace("__PORT__", str(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])))
+        if SELF_MODE:
+            page = page.replace("__FOOTER_EXTRA__",
+                "自家环境面板（管理页）· 引擎 3090 · 停止/拉起引擎请在 APP 侧操作")
+        else:
+            page = page.replace("__FOOTER_EXTRA__",
+                '<a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a>'
+                ' · <a class="legacy" href="http://127.0.0.1:3082" target="_blank" rel="noopener">旧受管实例→3082（寄宿 DSH-Go）</a>'
+                ' · <a class="legacy" href="http://127.0.0.1:3091" target="_blank" rel="noopener">自家环境面板→3091</a>')
         return page
 
     def _serve_icon(self, path):

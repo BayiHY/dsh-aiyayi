@@ -116,7 +116,7 @@ public final class GuestSetup {
         b.append("# === aiyayi 自启动钩子（APK v0.5.0 每次 start 重写）：幂等判活，AY_LAST 防自唤醒风暴 ===\n");
         b.append("if [ ! -f /tmp/.ay-last ] || [ -n \"$(find /tmp/.ay-last -mmin +2 2>/dev/null)\" ]; then\n");
         b.append("  touch /tmp/.ay-last\n");
-        b.append("  [ -f /root/workspace/aiyayi-launcher/launcher.py ] && ! pgrep -f '[l]auncher\\.py' >/dev/null && ( cd /root/workspace/aiyayi-launcher && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 & )\n");
+        b.append("  [ -f /root/workspace/aiyayi-launcher/launcher.py ] && ! (exec 3<>/dev/tcp/127.0.0.1/3091) 2>/dev/null && ( cd /root/workspace/aiyayi-launcher && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 & )\n");
         b.append("  [ -f /root/workspace/edge_tts_server_stream.py ] && ! pgrep -f '[e]dge_tts_server_stream' >/dev/null && ( cd /root/workspace && nohup /usr/local/bin/python3 /root/workspace/edge_tts_server_stream.py >> edge_tts_server_stream.out 2>&1 & )\n");
         b.append("fi\n");
         writeFile(new File(rootfs, "etc/profile.d/dsh-app.sh"), b.toString(), false);
