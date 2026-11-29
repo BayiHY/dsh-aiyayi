@@ -401,6 +401,7 @@ public class MigrationActivity extends Activity {
                     }
                 };
                 MigImporter.Result r = MigImporter.importPack(self, fTar, fMan, cb);
+                lastResult = r; // vc37 第4条：重启生效卡判定用
                 if (!r.ok) {
                     failAt("place", "落位失败：" + r.error);
                     return;
@@ -446,12 +447,120 @@ public class MigrationActivity extends Activity {
 
     private void finishOk() {
         busy = false;
-        status("✅ 迁移完成。点「拉起环境」带家当启动（孤儿接管幂等，已拉起则直接复用）", GREEN);
+        status("✅ 迁移完成。点「拉起环境」带家当启动", GREEN);
         launchBtn.setEnabled(true);
-        // vc36：完成态允许重跑——「迁移」钮改「重新迁移」（重进页面语义：重跑检测+
+        // vc37：完成态允许重跑——「迁移」钮改「重新迁移」（重进页面语义：重跑检测+
         // 状态清零），不再卡死在完成态；重跑走同一 startMigration（幂等设计）。
         migrateBtn.setText("重新迁移");
         migrateBtn.setEnabled(true);
+        // vc37 第4条：引擎已在跑（孤儿接管会复用不重启）→ 落位配置要重启才吃进，
+        // 提供确认动作（不自动重启——3082 活会话教训，掌控节奏归用户）。
+        maybeShowRestartCard();
+    }
+
+    private TextView restartLine;
+
+    /** vc37 第4条：引擎在跑且本轮有实际落位 → 显示「重启引擎使配置生效」确认卡。 */
+    private void maybeShowRestartCard() {
+        if (lastResult == null || lastResult.ok == false) return;
+        long placed = lastResult.membersApplied + lastResult.membersFirstOverwrite;
+        if (placed <= 0) return; // 纯幂等重跑零落位：无需重启
+        new Thread(new Runnable() { @Override public void run() {
+            final boolean up = engineUpProbe();
+            if (!up) return; // 引擎没跑：拉起链自己会带新配置，无需提示
+            ui.post(new Runnable() { @Override public void run() { addRestartCard(); } });
+        } }, "mig-restart-check").start();
+    }
+
+    private void addRestartCard() {
+        if (restartLine != null) return; // 已在
+        restartLine = mkSub("⚠ 引擎正在运行：本轮落位的接线配置（cordis.patch.yml 等）需重启引擎才生效。");
+        restartLine.setTextColor(WARN);
+        // 插在阶段行之后（列表卡之下）：find phaseRows 的父容器位置
+        LinearLayout page = (LinearLayout) phaseRows.getParent();
+        int idx = 0;
+        for (int i = 0; i < page.getChildCount(); i++) {
+            if (page.getChildAt(i) == phaseRows) { idx = i + 1; break; }
+        }
+        page.addView(restartLine, idx);
+        Button rb = btn("重启引擎使配置生效（会断开当前引擎会话）", RED);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(4), 0, dp(4));
+        rb.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmRestart(); }
+        });
+        page.addView(rb, idx + 1, lp);
+    }
+
+    private void confirmRestart() {
+        // 一次确认：明示断会话（3082 活会话教训迁到 3090 同样的坑）
+        android.app.Dialog dlg = new android.app.Dialog(this);
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackgroundColor(CARD);
+        int p = dp(16);
+        sheet.setPadding(p, p, p, p);
+        TextView h = new TextView(this);
+        h.setText("重启引擎？");
+        h.setTextColor(FG); h.setTextSize(16); h.setTypeface(Typeface.DEFAULT_BOLD);
+        sheet.addView(h);
+        TextView msg = mkSub("将停止当前自家环境引擎（3090）并重新拉起：\n"
+                + "· 引擎会话会断开（未保存的对话内容请先保存）\n"
+                + "· 重启后迁移落位的配置（插件接线/模型路由）才会生效\n"
+                + "· pnpm 依赖守卫会在拉起链里自动重跑");
+        msg.setTextColor(WARN);
+        sheet.addView(msg);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button cancel = btn("取消", SUB);
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dlg.dismiss(); }
+        });
+        row.addView(cancel, row(1f));
+        Button go = btn("停止并重新拉起", RED);
+        go.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dlg.dismiss();
+                doRestartEngine();
+            }
+        });
+        row.addView(go, row(1f));
+        sheet.addView(row);
+        dlg.setContentView(sheet);
+        dlg.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));
+        dlg.show();
+    }
+
+    private MigImporter.Result lastResult; // finishOk 前由调用方赋值
+
+    private void doRestartEngine() {
+        busy = true;
+        if (restartLine != null) { ((android.view.ViewGroup) restartLine.getParent()).removeView(restartLine); restartLine = null; }
+        status("正在停止引擎（3090）…", SUB);
+        new Thread(new Runnable() { @Override public void run() {
+            EngineManager.stop(self());
+            ui.post(new Runnable() { @Override public void run() {
+                status("引擎已停。点「拉起环境」重新启动（配置即生效）", GREEN);
+                launchBtn.setEnabled(true);
+                busy = false;
+            } });
+        } }, "mig-restart").start();
+    }
+
+    private MigrationActivity self() { return this; }
+
+    /** 3090 探活（HTTP 401/200 均算活）。 */
+    private static boolean engineUpProbe() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new URL("http://127.0.0.1:3090/").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200 || code == 401;
+        } catch (Exception e) { return false; }
     }
 
     /**
@@ -519,8 +628,10 @@ public class MigrationActivity extends Activity {
                 EngineManager.start(self,
                         EngineManager.rootfsDir(self), self.getFilesDir());
                 ui.post(new Runnable() { @Override public void run() {
-                    status("✅ 环境已拉起（3090）——迁移的家当已随新家生效", GREEN);
-                    log("可点「返回」回控制台进 DSH", SUB);
+                    // vc37（李浩拍板）：拉起完成停留迁移页，就绪态显示「进入管理页」——
+                    // 目标=3091 自家环境管理页（管理/进引擎两层分明，入口唯一）。
+                    status("✅ 环境已拉起（3090）——迁移的家当已生效", GREEN);
+                    showReadyEntry();
                 } });
             } catch (final Exception e) {
                 ui.post(new Runnable() { @Override public void run() {
@@ -529,6 +640,50 @@ public class MigrationActivity extends Activity {
                 } });
             }
         } }, "mig-launch").start();
+    }
+
+    private Button readyBtn;
+
+    /** vc37：拉起成功后的就绪态——「进入管理页（3091）」按钮（finish 回主壳载 3091）。 */
+    private void showReadyEntry() {
+        if (readyBtn != null) return;
+        readyBtn = btn("进入管理页（3091）", GREEN);
+        readyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { goReadyPanel(); }
+        });
+        LinearLayout page = (LinearLayout) phaseRows.getParent();
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(4));
+        page.addView(readyBtn, 0, lp); // 置顶显眼位
+        // 3091 判活（profile.d 钩子可能慢于引擎）：活之前按钮等待态
+        readyBtn.setEnabled(false);
+        readyBtn.setText("等待管理页就绪（3091）…");
+        new Thread(new Runnable() { @Override public void run() {
+            for (int i = 0; i < 40; i++) {   // ≤60s
+                try {
+                    java.net.Socket s = new java.net.Socket();
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 1200);
+                    s.close();
+                    ui.post(new Runnable() { @Override public void run() {
+                        if (readyBtn != null) {
+                            readyBtn.setEnabled(true);
+                            readyBtn.setText("进入管理页（3091）");
+                        }
+                    } });
+                    return;
+                } catch (Exception e) { /* 未起继续等 */ }
+                try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
+            }
+            ui.post(new Runnable() { @Override public void run() {
+                if (readyBtn != null) readyBtn.setText("管理页未起（可稍后再试）");
+            } });
+        } }, "mig-p91-wait").start();
+    }
+
+    /** 进入管理页=结束迁移页回主壳（主壳回前台按 vc37 逻辑载 3091）。 */
+    private void goReadyPanel() {
+        finish();
     }
 
     // ==================== UI 小件 ====================

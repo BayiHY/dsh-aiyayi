@@ -176,7 +176,15 @@ public class MainActivity extends Activity {
                         t = EngineManager.token();
                     }
                     if (t != null && !t.isEmpty()) {
-                        final String u = "http://127.0.0.1:3090/?token=" + t;
+                        // vc37：孤儿接管恢复——落 3091 管理页（不再直载 3090 token 页，
+                        // 入口唯一=管理页「进入 DSH」；3091 未起时探测后回落引擎页）。
+                        boolean p91 = false;
+                        for (int i = 0; i < 8; i++) {
+                            if (panelProbe()) { p91 = true; break; }
+                            try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
+                        }
+                        final String u = p91 ? "http://127.0.0.1:3091/"
+                                : "http://127.0.0.1:3090/?token=" + t;
                         runOnUiThread(new Runnable() {
                             @Override public void run() { mWebView.loadUrl(u); }
                         });
@@ -796,24 +804,31 @@ public class MainActivity extends Activity {
         root.addView(mWebView);
         root.addView(mErrorView);
         setContentView(root);
-        postBoot("✓ 引擎会话就绪，打开面板…", 100);
+        postBoot("✓ 引擎会话就绪，进入管理页…", 100);
         new Thread(new Runnable() {
             @Override public void run() {
-                // v0.5.5 案2 同修：EngineManager.start() 返回即已保证「token 捕获+3090 连通」
-                //（内部两道门），此处不再二次 180s 轮询——孤儿接管/正常拉起都直达加载。
-                // 理论上 token 已在手；仍防御一层：5s 内轮询 token 防时序竞态，超时也照载
-                //（cookie 换不了就撞 401 页，用户点重试）。
+                // vc37（李浩拍板）：拉起完成≠直进 DSH——落 3091 自家环境管理页，
+                // 用户从管理页点「进入 DSH」才进引擎（入口唯一，节奏归用户）。
+                // 3091 与 3090 同 rootfs 同生共死，无 token 门槛（launcher 面板本就无鉴权，
+                // 靠 127.0.0.1 闭环）——先探活 3s×N，活则直载；未起（profile.d 钩子慢/
+                // pnpm 守卫占前台）时 60s 内轮询，仍不起则回落 3090 token 页（不白屏）。
                 String t = EngineManager.token();
                 for (int i = 0; i < 10 && (t == null || t.isEmpty()); i++) {
                     try { Thread.sleep(500); } catch (InterruptedException e) { return; }
                     t = EngineManager.token();
                 }
-                final String url = (t == null || t.isEmpty())
-                        ? (panelProbe() ? "http://127.0.0.1:3091/" : "http://127.0.0.1:3090/")
-                        : "http://127.0.0.1:3090/?token=" + t;
+                final String engineUrl = (t == null || t.isEmpty())
+                        ? "http://127.0.0.1:3090/" : "http://127.0.0.1:3090/?token=" + t;
+                boolean p91 = false;
+                for (int i = 0; i < 40; i++) {   // ≤60s：3091 判活轮询
+                    if (panelProbe()) { p91 = true; break; }
+                    try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                }
+                final String url = p91 ? "http://127.0.0.1:3091/" : engineUrl;
+                final boolean fp91 = p91;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
-                        postBoot("✓ 引擎就绪，打开面板…", 100);
+                        postBoot(fp91 ? "✓ 环境就绪，进入管理页（3091）…" : "⚠ 管理页未起，直载引擎页…", 100);
                         mWebView.loadUrl(url);
                     }
                 });

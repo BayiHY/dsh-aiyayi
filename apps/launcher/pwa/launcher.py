@@ -784,17 +784,74 @@ def api_boot_log():
 #     函数体从 git 759a7d6 原样回归。
 # ======================================================================
 
+RUNTIME_URL_FILES = [
+    "/sdcard/1/dsh/runtime-url.json",   # 主落点（APP vc37 起 EngineManager 双写，proot 可读实证区）
+    "/storage/emulated/0/Android/data/com.aiyayi.launcher/files/runtime-url.json",
+]  # 次落点 proot 读不到（scoped storage 读向也挡，BP1 实测），保留兜底兼容
+
+
+def _mig_runtime_url():
+    """读 APP 落盘的自家环境实时地址（runtime-url.json）。返回 dict 或 None。
+    只 CONNECT 探活 3090 确认文件没过期（token 换代/引擎死时 APP 会刷新）。"""
+    d = None
+    for p in RUNTIME_URL_FILES:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            break
+        except Exception:
+            continue
+    if d is None:
+        return None
+    port = int(d.get("port") or 3090)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.2)
+    alive = False
+    try:
+        s.connect(("127.0.0.1", port))
+        alive = True
+    except OSError:
+        pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    d["alive"] = alive
+    return d
+
+
 def api_instance_url(target=None):
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
 
-    target=runtime（v0.5.3 案1）：优先返回"拉起环境创建的新实例"（面板文件账 instance.pid
-    记 pidfile 端口 / APP 侧 EngineManager 拉起者固定 3090）——朗读按钮要的是新环境引擎页，
-    不是当前对话实例（45973）。新实例不可达时如实返回 ok=false，前端转告"新环境未拉起"。
-    无 target 时维持现行为（当前受管实例）。
+    vc37 终局口径（李浩拍板）：「我们的实例」=迁移后的自家环境（3090，/root/.dsh-launch）。
+    默认分支（无 target）= 3090 优先：读 APP external dir / runtime-url.json（APP
+    EngineManager 持有 token 后落盘的权威源；3090 token 不落任何 proot 可读日志，
+    前置验证双日志源皆死——instance.log 无 3090 行、boot-log.jsonl 不在盘上且 v0.5.8
+    脱敏闸门挡明文）。3090 活→返回其实时 token URL（source=runtime-preferred）；
+    未拉起/文件缺→回落现行为（3081 受管实例日志解析），响应带 runtime_alive 布尔，
+    前端按它显示「先拉起环境」引导。
+    target=runtime（v0.5.3 案1 保留）：强制查新环境（3090），不可达如实 ok=false。
+    target=managed：强制旧口径（3081 受管实例），降级路径保留。
+    无 target 且 3090 活=runtime-preferred；3090 死=managed 口径。
 
     token 每次实例重启都会变（独立 DSH_HOME 各自生成），静态 dsh_url 裸访问只会撞 401；
     这里实时读 logs/instance.log 尾部 64KB，取最后一条 `dsh web: ...?token=...` 的 token。
     解析不到（实例没跑/日志轮转）时兜底 dsh_url，前端按 fallback 提示。"""
+    if target is None:
+        # vc37 默认分支：3090 优先（终局口径=「我们的实例」=迁移后自家环境）。
+        # runtime-url.json（APP EngineManager 落盘的权威 token 源）活着→runtime-preferred；
+        # 否则回落 managed 口径并带 runtime_alive=false（前端引导「先拉起环境」）。
+        rt = _mig_runtime_url()
+        if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
+            return {"ok": True, "url": rt["url"], "token": rt["token"],
+                    "source": "runtime-preferred", "runtime_alive": True,
+                    "port": rt.get("port", 3090)}
+        base_res = _api_instance_url_managed()
+        if isinstance(base_res, dict):
+            base_res["runtime_alive"] = False
+        return base_res
+
     if target == "runtime":
         # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
         # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
@@ -821,6 +878,12 @@ def api_instance_url(target=None):
                     "source": "runtime-log"}
         return {"ok": False, "target": "runtime",
                 "error": "新环境未拉起或日志无 3090 token 行（先在 APP 里点「拉起环境」）"}
+
+    return _api_instance_url_managed()  # target=managed：旧口径强制路径
+
+
+def _api_instance_url_managed():
+    """旧口径（vc37 降级路径保留）：3081 受管实例日志解析（target=managed 或 3090 未拉起回落）。"""
     cfg = load_config()
     # base 用实例实际端口（pidfile 记账优先）——动态端口切换后 instance_url 必须跟过去
     rec = read_pidfile()
@@ -861,7 +924,6 @@ MIG_STATE = {"phase": "idle", "step": "", "error": None, "package": None,
              "package_bytes": None, "package_sha256": None, "manifest": None,
              "started_ts": None, "finished_ts": None}
 _MIG_LOCK = threading.Lock()
-
 
 def _mig_du_bytes(path):
     """目录字节量（os.walk，统计文件实量；探测级精度即可）。"""
@@ -1804,13 +1866,14 @@ body.view-console #viewDsh{display:none}
   <p class="note">红线：只管理自己拉起的实例；3080（官方引擎）与 52123（TTS 桥）只读监控、绝不操作。</p>
 </details>
 
-<footer>aiyayi-launcher v__VERSION__ · 127.0.0.1:__PORT__ · <a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例(过渡期)→3080 · DSH-Go 自有，与我们无关</a></footer>
+<footer>aiyayi-launcher v__VERSION__ · 127.0.0.1:__PORT__ · <a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a> · <a class="legacy" href="http://127.0.0.1:3082" target="_blank" rel="noopener">旧受管实例→3082（寄宿 DSH-Go）</a> · <a class="legacy" href="http://127.0.0.1:3091" target="_blank" rel="noopener">自家环境面板→3091</a></footer>
 </div>
 <div id="toast"></div>
 <script>
 const $ = (id) => document.getElementById(id);
 function esc(s){const d=document.createElement('div');d.textContent=String(s??'');return d.innerHTML;}
 let instRunning = false;
+let instRuntimeAlive = null;   // vc37：自家环境 3090 活性（点「进入 DSH」时现查 instance_url 得来）
 function toast(msg){
   const t = $('toast');
   t.textContent = msg;
@@ -1846,7 +1909,12 @@ async function refresh(){
       }
     }catch(e){ /* 无日志文件时静默保持占位 */ }
     const bd = $('btnDsh');
-    if (running) {
+    // vc37：runtime_alive=false（自家环境 3090 未拉起）时按钮文案引导先拉起环境
+    const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
+    if (rtAlive === false && running) {
+      bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
+      bd.textContent = '自家环境未拉起 · 先在 APP 点「拉起环境」';
+    } else if (running) {
       bd.classList.remove('disabled');
       bd.removeAttribute('aria-disabled');
       bd.textContent = '进入 DSH →';
@@ -1886,11 +1954,21 @@ async function act(url){
 }
 $('btnStart').onclick = () => act('/api/start');
 $('btnStop').onclick = () => act('/api/stop');
-$('btnDsh').onclick = (e) => {
+$('btnDsh').onclick = async (e) => {
   e.preventDefault();
   if (!instRunning) { toast('实例未运行：先「启动实例」再打开'); return; }   // 置灰拦截保留
+  // vc37：自家环境活性现查（instance_url 默认分支已 3090 优先，runtime_alive 如实带出）
+  let url = null, alive = null;
+  try{
+    const j = await jfetch('/api/instance_url');
+    url = j.url; alive = j.runtime_alive;
+    if (alive === false) { toast('自家环境未拉起：先在 APP 点「拉起环境」（或等引擎就绪后再进）'); return; }
+    instRuntimeAlive = true;
+    const loc = TABS.find(t => t.id === 'local');
+    if (loc) { loc.url = url; loc.same = isSameMachine(url); }
+  }catch(e){ toast('实例地址获取失败：'+e.message); return; }
   navigate('dsh');              // SPA 路由：进 DSH 页（iframe 池常驻不销毁）
-  if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活本机引擎标签
+  if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
 };
 // ===== SPA 视图路由（/ 控制台 · /dsh 标签页）=====
 function showView(v){
@@ -1929,7 +2007,7 @@ async function tabsInit(){
     hosts = Array.isArray(j.config.remote_hosts) ? j.config.remote_hosts : [];
     showOff = j.config.show_official_tab === true;
   }catch(e){ toast('标签数据读取失败：'+e.message); }
-  TABS = [{id:'local', name:'本机引擎', type:'local', url:null, same:true}];
+  TABS = [{id:'local', name:'自家环境(3090)', type:'local', url:null, same:true}];
   hosts.forEach(h => TABS.push({id:'remote:'+h.url, name:h.name, type:'remote', url:h.url, same:isSameMachine(h.url)}));
   if(showOff){
     const ou = 'http://127.0.0.1:3080/';

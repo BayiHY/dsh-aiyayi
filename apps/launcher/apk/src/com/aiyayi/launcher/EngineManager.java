@@ -130,6 +130,48 @@ public final class EngineManager {
                     .putLong(K_PID, pid)
                     .apply();
         } catch (Exception ignore) {}
+        writeRuntimeUrlFile(ctx);
+    }
+
+    /**
+     * vc37：自家环境实时地址落盘（runtime-url.json）——3090 token 行不落任何 proot 可读
+     * 日志（前置验证坐实：instance.log 无 3090 行、boot-log.jsonl 不在盘上且 v0.5.8 脱敏
+     * 闸门挡明文），token 权威源=EngineManager 内存态，这里落盘供 3081 面板 instance_url
+     * 现查。落点双保险：①/sdcard/1/dsh/（proot 可读实证区，同 panel-port.json 惯例；
+     * ★proot 读 APP external dir 被 scoped storage 挡——_bp1 实测读向也挡，external 不可作
+     * 面板读源）②APP external dir（记录件，proot 读不到但 APP 自看）。主落点写失败静默降级。
+     * 引擎停机写 tombstone（running:false，token 空）——面板显示「未拉起」引导。
+     */
+    static void writeRuntimeUrlFile(Context ctx) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            boolean alive = token != null && !token.isEmpty();
+            o.put("port", ENGINE_PORT);
+            o.put("url", alive ? "http://127.0.0.1:" + ENGINE_PORT + "/?token=" + token
+                    : "http://127.0.0.1:" + ENGINE_PORT + "/");
+            o.put("token", alive ? token : "");
+            o.put("running", alive);
+            o.put("ts", System.currentTimeMillis());
+            byte[] data = o.toString().getBytes("UTF-8");
+            // 主落点：/sdcard/1/dsh/（proot 可读）
+            try {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                        new File("/sdcard/1/dsh/runtime-url.json"));
+                fo.write(data);
+                fo.close();
+            } catch (Throwable primaryFail) {
+                // 次落点：APP external dir（proot 读不到，仅记录）
+                try {
+                    File ext = ctx.getExternalFilesDir(null);
+                    if (ext != null) {
+                        java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                                new File(ext, "runtime-url.json"));
+                        fo.write(data);
+                        fo.close();
+                    }
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
     }
 
     private EngineManager() {}
@@ -167,6 +209,7 @@ public final class EngineManager {
                 startedAt = System.currentTimeMillis();
                 pid = prefs(ctx).getLong(K_PID, -1);
                 proc = null; // 进程句柄不在本进程：stop 链走 pidfile 兜底（设计内）
+                writeRuntimeUrlFile(ctx); // vc37：接管成功同步刷新 runtime-url.json
                 EngineLog.append(ctx, "orphan takeover: engine alive on " + ENGINE_PORT
                         + ", token restored from prefs");
                 BootLogFeed.resetSession();
@@ -263,7 +306,14 @@ public final class EngineManager {
         // 先 pnpm install（成功清标志，失败保留下次拉起重试，绝不挡引擎 exec）。
         // pnpm 可执行性：rootfs 自带 node+corepack，pnpm 缺席时 sh 报 command not found
         // 落日志、标志位保留、引擎照常 exec——与「pnpm 失败不挡引擎」口径一致。
+        // vc37（优先级第一链）：3091 管理页判活拉起——profile.d 钩子只跑登录 shell，
+        // 引擎拉起链不经过它，3091 可能一直死（实测坐实）。这里幂等判活：launcher.py
+        // 在位且无 [l]auncher\.py 进程才 nohup 拉起（与 profile.d 钩子同款防自唤醒）。
         innerCmd = "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
+                + "[ -f /root/workspace/aiyayi-launcher/launcher.py ]"
+                + " && ! pgrep -f '[l]auncher\\.py' >/dev/null"
+                + " && (cd /root/workspace/aiyayi-launcher"
+                + " && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 &); "
                 + innerCmd;
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"
@@ -429,6 +479,7 @@ public final class EngineManager {
         }
         token = null; baseUrl = null;
         try { prefs(ctx).edit().remove(K_TOKEN).remove(K_PID).apply(); } catch (Exception ignore) {} // v0.5.5 同步清盘
+        writeRuntimeUrlFile(ctx); // vc37：停机 tombstone（面板「进入 DSH」引导「先拉起环境」）
         EngineLog.append(ctx, "engine stopped");
     }
 
