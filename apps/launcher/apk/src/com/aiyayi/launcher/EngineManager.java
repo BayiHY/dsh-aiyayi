@@ -232,6 +232,14 @@ public final class EngineManager {
         // ---- {GUEST_ENV} 扩展位（manifest：standalone element -> zero or more KEY=VALUE；
         //      本批注入 TZ；B 批 credentials 迁移时在此追加 DEEPSEEK_API_KEY）----
         argv.add("TZ=Asia/Shanghai");
+        // v0.6.0-alpha/vc33【砍浏览器拉起子进程】：注入非空 SSH_CONNECTION →
+        // dsh-launch-environment launchedThroughSsh=true → node 的浏览器拉起（xdg-open/
+        // gio 在 Android 下全 ENOENT，报错打印还与 stdout 同 pty 抢缓冲）被源头抑制。
+        // 必须放 argv 的 env 白名单层：外层 /usr/bin/env -i 会清空 spawn env，
+        // 只写 pb.environment() 穿不进 proot（APP 是 proot 直接父进程，白名单项原样继承）。
+        // 引擎源码佐证：dsh-launch-environment/src/index.ts:125-133（env 技巧）+
+        // dsh-web-app/src/startup.ts:97-104（--no-open flag，本命令 251 行已带）。
+        argv.add("SSH_CONNECTION=1");
         // ---- /bin/sh -c ...（argv[49..51]）----
         argv.add("/bin/sh");
         argv.add("-c");
@@ -249,6 +257,14 @@ public final class EngineManager {
         String innerCmd = "echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";
+        // vc35 B批迁移：依赖安装守卫前缀（幂等零副作用设计）——
+        // /opt/dsh-app/ay-mig-pnpm.sh 由 MigImporter 落位：无 /root/.dsh-launch/.mig-pending
+        // 标志位时第一行 exit 0（零输出零等待，vc34 拉起链行为不变）；有标志位=迁移刚落位，
+        // 先 pnpm install（成功清标志，失败保留下次拉起重试，绝不挡引擎 exec）。
+        // pnpm 可执行性：rootfs 自带 node+corepack，pnpm 缺席时 sh 报 command not found
+        // 落日志、标志位保留、引擎照常 exec——与「pnpm 失败不挡引擎」口径一致。
+        innerCmd = "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
+                + innerCmd;
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"
                 + " && setsid script -qfec '" + escaped + "' /dev/null </dev/null"
@@ -293,9 +309,15 @@ public final class EngineManager {
                 // v0.5.11：引擎 stdout 实时进日志流（RAW 级，node 内部输出如实可见——
                 // 真日志比心跳更有诊断价值；脱敏闸门在 BootLogFeed.log 内统一管）
                 BootLogFeed.raw(line);
+                // v0.6.0-alpha/vc34【matcher 双 find 修】：旧写法 `if(!m.find()) m=anyUrl...; if(m.find())`
+                // 连续两次 find()——TOKEN_URL 命中后匹配区已推进，第二次 find() 必 false →
+                // 捕获块永远进不去 → token 恒 null → 循环卡 readLine 无限挂起（vc31/vc32
+                // "卡 RAW"的 APP 侧根因 A 形；java-test/DoubleFindTest 坐实 find#1=true
+                // find#2=false）。修=命中判据落 boolean 局部变量，fallback 换新 matcher 重 find。
                 Matcher m = TOKEN_URL.matcher(line);
-                if (!m.find()) m = anyUrl.matcher(line);
-                if (m.find()) {
+                boolean hit = m.find();
+                if (!hit) { m = anyUrl.matcher(line); hit = m.find(); }
+                if (hit) {
                     baseUrl = m.group(1);
                     token = m.group(2);
                     // v0.5.7 合规：源头只报长度+4 位前缀，明文不进日志流（脱敏闸门兜底）
@@ -303,6 +325,12 @@ public final class EngineManager {
                             + (System.currentTimeMillis() - startedAt) / 1000 + "s，长度 "
                             + token.length() + "，前缀 " + token.substring(0, Math.min(4, token.length()))
                             + "***）");
+                    // v0.6.0-alpha/vc33【pty 排水根修】：本循环的使命到 token 为止，但读端
+                    // 绝不能停——script 的 pty slave 缓冲 ~4KB，master 侧无人排水时 node 的
+                    // 下一次 stdout 写永久阻塞（write syscall 冻死 event loop：TCP listen
+                    // 不 accept / CPU=0 / 日志静默）。移交永续排水线程接管 r（同一 BufferedReader，
+                    // 绝不 close），本线程继续端口探测/收尾。
+                    handOffDrain(ctx, r);
                     break;
                 }
             }
@@ -386,9 +414,11 @@ public final class EngineManager {
         } catch (Exception ignore) {}
     }
 
-    /** 优雅停机（manifest.launch.stop 语义）：SIGTERM→pidfile pid，兜底 SIGQUIT→proot。 */
+    /** 优雅停机（manifest.launch.stop 语义）：SIGTERM→pidfile pid，兜底 SIGQUIT→proot。
+     *  v0.6.0-alpha/vc33：排水线程同场收尾（running=false 先行→readLine 会被 interrupt 兜底）。 */
     public static synchronized void stop(Context ctx) {
         running = false;
+        stopDrain(); // vc33：读端显式收尾（与引擎进程同生命周期）
         // 1) pidfile pid（dsh web 本体，SIGTERM=引擎优雅退出）
         long p = readPidFile(new File(rootfsDir(ctx), "tmp/dsh-web.pid"));
         if (p > 0) { try { android.system.Os.kill((int) p, android.system.OsConstants.SIGTERM); } catch (Exception ignore) {} }
@@ -474,8 +504,55 @@ public final class EngineManager {
         if (t != null) t.interrupt();
     }
 
+    // ==================== v0.6.0-alpha/vc33：永续排水线程（pty 读端根修） ====================
+    // 【定罪】v0.5.11 起 token 捕获循环 break（原 :306）后 proc.getInputStream() 无人读：
+    // script 的 pty slave 缓冲 ~4KB 写满后 node 的下一次 stdout 写永久阻塞在 write syscall
+    // → event loop 冻死（TCP listen 不 accept / CPU=0 / 日志静默）。vc32 卡死=此根因
+    // （脱敏平反：SCRUB_ENABLED 旁路与卡死无关，假设检验已结案）。
+    // 【修法】读端与引擎进程同生命周期：token 捕获成功后把 BufferedReader 移交本线程继续读，
+    // 逐行 BootLogFeed.raw（内存流自带 500 行上限；boot-log.jsonl 持续落盘；UI 终端区/
+    // 面板 /api/boot_log 想看再拉——读端与 UI 展示解耦，无背压依赖）。退出条件：stdout
+    // 关闭（proot 链退出）或 stop()/stopQuietly() 显式收尾。绝不 close 读端（close 即断流）。
+    private static volatile Thread drainThread;
+
+    /** token 捕获后移交读端（在 start() 的 token 循环线程上调用，r 由本线程独占移交）。 */
+    private static void handOffDrain(final Context ctx, final BufferedReader r) {
+        if (drainThread != null && drainThread.isAlive()) return; // 理论不达：start() 串行
+        final Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                BootLogFeed.log("INFO", "[drain] 永续排水接管 stdout（读端与引擎同生命周期）");
+                try {
+                    String line;
+                    while (running && (line = r.readLine()) != null) {
+                        BootLogFeed.raw(line);
+                    }
+                } catch (Throwable t2) {
+                    if (running) BootLogFeed.log("INFO", "[drain] 排水读异常收尾: "
+                            + t2.getClass().getSimpleName());
+                }
+                if (running) {
+                    // stdout 关闭=proot 链已退出（非 stop 主动收尾）：状态落地防"假运行"
+                    BootLogFeed.log("INFO", "[drain] 引擎 stdout 已关闭（进程退出），排水线程收尾");
+                    EngineLog.append(ctx, "engine stdout closed (drain end)");
+                    running = false;
+                }
+            }
+        }, "aiyayi-engine-drain");
+        t.setDaemon(true);
+        drainThread = t;
+        t.start();
+    }
+
+    /** 显式收尾：清引用+best-effort interrupt（真退出靠进程死→管道 EOF，interrupt 只是兜底）。 */
+    private static void stopDrain() {
+        Thread t = drainThread;
+        drainThread = null;
+        if (t != null) t.interrupt();
+    }
+
     private static void stopQuietly() {
         running = false;
+        stopDrain(); // vc33：读端显式收尾（与引擎进程同生命周期）
         if (proc != null) {
             try { android.system.Os.kill((int) pidValue(), android.system.OsConstants.SIGQUIT); } catch (Exception ignore) {}
             try { proc.destroy(); } catch (Exception ignore) {}

@@ -49,8 +49,13 @@ public final class EngineLog {
         }
     }
 
-    /** 日志脱敏：token= 之后的长串一律打码。 */
+    /** 日志脱敏：token= 之后的长串一律打码。
+     *  假设检验已结案：卡死根因=pty 读端停摆（EngineManager token 捕获后读端退出），
+     *  脱敏平反，恢复常开（vc33）。旁路语义仅存于本注释，不再使用。 */
+    static final boolean SCRUB_ENABLED = true;
+
     static String scrub(String s) {
+        if (!SCRUB_ENABLED) return (s == null) ? "" : s; // 开关常开（vc33 结案恢复）；此分支仅留开关语义不再使用
         if (s == null) return "";
         return s.replaceAll("(token=)[A-Za-z0-9_-]{8,}", "$1<masked>");
     }

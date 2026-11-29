@@ -118,6 +118,10 @@ public class MainActivity extends Activity {
                         startActivity(new Intent(MainActivity.this, AdbActivity.class));
                         return true;
                     }
+                    if ("migrate".equals(host)) { // vc35 B批迁移：独立原生页（控制台磁贴进）
+                        startActivity(new Intent(MainActivity.this, MigrationActivity.class));
+                        return true;
+                    }
                 }
                 return false; // 面板所有跳转都在壳内打开
             }
@@ -346,6 +350,9 @@ public class MainActivity extends Activity {
     private TextView bootElapsed;       // v0.5.10：顶部常驻读秒行
     private long relaunchT0 = 0;        // 读秒起点
     private volatile boolean relaunchTickerOn = false;
+    // 顺手项（李浩 2026-11-29 拍板）：手点拉起 120s 异常线自动取证，一次拉起最多触发一次
+    private static final int FORENSICS_LINE_MS = 120_000;
+    private volatile boolean forensicsDone = false;
 
     private void doRelaunch(final Button go, final TextView st) {
         go.setEnabled(false);
@@ -356,6 +363,7 @@ public class MainActivity extends Activity {
         buildTerminalIntoPage((LinearLayout) st.getParent());
         relaunchT0 = System.currentTimeMillis();
         relaunchTickerOn = true;
+        forensicsDone = false; // 每次拉起重置（一次拉起最多取证一次）
         final Runnable ticker = new Runnable() {
             @Override public void run() {
                 refreshTerminal();
@@ -369,6 +377,24 @@ public class MainActivity extends Activity {
             }
         };
         bootTerm.post(ticker);
+        // 顺手项：120s 异常线自动取证线程（复用 smoke_test.sh 五通道口径，取证失败只 Log.e 不干扰拉起链）
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                long deadline = System.currentTimeMillis() + FORENSICS_LINE_MS;
+                while (System.currentTimeMillis() < deadline) {
+                    Thread.sleep(2000);
+                    if (!relaunchTickerOn) return; // 拉起链已结束（成功/失败）→ 不取证
+                    if (isFinishing()) return;
+                }
+                if (!relaunchTickerOn || forensicsDone) return;
+                forensicsDone = true;
+                dumpForensics();
+            } catch (InterruptedException ie) {
+                return; // 正常取消
+            } catch (Throwable t) {
+                android.util.Log.e("MainActivity", "forensics thread error", t);
+            }
+        } }, "aiyayi-forensics").start();
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -391,6 +417,123 @@ public class MainActivity extends Activity {
                 }
             }
         }, "aiyayi-relaunch").start();
+    }
+
+    /** 顺手项（李浩 2026-11-29 拍板）：手点拉起 120s 异常线自动取证——复用 tools/smoke_test.sh
+     *  五通道口径（进程链/curl 3090 探活/boot-log.jsonl 尾/engine-boot.log 尾/logcat 尾 100 行），
+     *  落 smoke-forensics-*.md。双落点兜底：Download/DSH-Go 优先，拒则 app-specific
+     *  external（照 BootLogFeed.init 模式）；取证失败只 Log.e，绝不干扰拉起链。 */
+    private void dumpForensics() {
+        StringBuilder b = new StringBuilder();
+        b.append("# 手点拉起 120s 异常线自动取证（smoke_test.sh 五通道口径）\n\n");
+        b.append("- 时间: ").append(new java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(new java.util.Date())).append('\n');
+        b.append("- 判定: 拉起链已超 120s 未结束（relaunchTickerOn 仍 true）\n\n");
+        // ① 进程链（libproot/node 是否存活）
+        b.append("## ① 进程链（ps -A）\n```\n");
+        b.append(shOut(new String[]{"/system/bin/ps", "-A", "-o", "PID,USER,ARGS"}));
+        b.append("\n```\n");
+        // ② curl 3090 探活（HTTP 状态码；-1=异常/连不上）
+        int code = -1;
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:3090/").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            code = c.getResponseCode();
+            c.disconnect();
+        } catch (Throwable t) {
+            android.util.Log.e("MainActivity", "forensics curl", t);
+        }
+        b.append("## ② curl 探活 127.0.0.1:3090\n\nHTTP ").append(code)
+                .append(code > 0 ? "（引擎有应答）" : "（引擎无应答/连不上）").append("\n\n");
+        // ③ boot-log.jsonl 尾 5 行（双落点同查）
+        b.append("## ③ boot-log.jsonl 尾 5 行\n### Download\n```\n");
+        b.append(tailFile(new java.io.File(android.os.Environment
+                .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                "DSH-Go/boot-log.jsonl"), 5));
+        b.append("\n```\n### app-specific\n```\n");
+        b.append(tailFile(new java.io.File(getExternalFilesDir(null), "boot-log.jsonl"), 5));
+        b.append("\n```\n");
+        // ④ engine-boot.log 尾 20 行
+        b.append("## ④ engine-boot.log 尾 20 行（Download 落点）\n```\n");
+        b.append(tailFile(new java.io.File(android.os.Environment
+                .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                "DSH-Go/engine-boot.log"), 20));
+        b.append("\n```\n");
+        // ⑤ logcat 尾 100 行
+        b.append("## ⑤ logcat 尾 100 行\n```\n");
+        b.append(shOut(new String[]{"/system/bin/logcat", "-v", "time", "-d", "-t", "100"}));
+        b.append("\n```\n");
+        String body = b.toString();
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                .format(new java.util.Date());
+        boolean dlOk = false;
+        try {
+            java.io.File dir = new java.io.File(android.os.Environment
+                    .getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                    "DSH-Go");
+            if (!dir.exists()) dir.mkdirs();
+            java.io.File out = new java.io.File(dir, "smoke-forensics-manual-" + stamp + ".md");
+            java.io.FileOutputStream o = new java.io.FileOutputStream(out);
+            o.write(body.getBytes("UTF-8"));
+            o.close();
+            dlOk = true;
+            BootLogFeed.log("INFO", "[取证] 120s 异常线触发，取证档案: " + out.getName());
+        } catch (Throwable t) {
+            android.util.Log.e("MainActivity", "forensics download 写失败", t);
+        }
+        if (!dlOk) {
+            try {
+                java.io.File out = new java.io.File(getExternalFilesDir(null),
+                        "smoke-forensics-manual-" + stamp + ".md");
+                java.io.FileOutputStream o = new java.io.FileOutputStream(out);
+                o.write(body.getBytes("UTF-8"));
+                o.close();
+                BootLogFeed.log("INFO", "[取证] 120s 异常线触发（Download 写失败改道 app-specific）: "
+                        + out.getAbsolutePath());
+            } catch (Throwable t) {
+                android.util.Log.e("MainActivity", "forensics app-specific 也写失败", t);
+            }
+        }
+    }
+
+    /** 外部命令短输出（ps/logcat），失败返回提示串。 */
+    private static String shOut(String[] cmd) {
+        try {
+            Process p = Runtime.getRuntime().exec(cmd);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            p.waitFor();
+            return bos.toString("UTF-8");
+        } catch (Throwable t) {
+            return "(执行失败: " + t + ")";
+        }
+    }
+
+    /** 文本文件尾 N 行（取证用，尾 16KB 窗口），读不到返回提示串。 */
+    private static String tailFile(java.io.File f, int n) {
+        try {
+            if (!f.isFile()) return "(文件不存在)";
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+            long size = raf.length();
+            long start = Math.max(0, size - 16384);
+            raf.seek(start);
+            byte[] buf = new byte[(int) (size - start)];
+            raf.readFully(buf);
+            raf.close();
+            String[] lines = new String(buf, "UTF-8").split("\n");
+            StringBuilder sb = new StringBuilder();
+            int from = Math.max(0, lines.length - n);
+            for (int i = from; i < lines.length; i++) sb.append(lines[i]).append('\n');
+            return sb.toString();
+        } catch (Throwable t) {
+            return "(读取失败: " + t + ")";
+        }
     }
 
     /** v0.5.7：把终端风日志区插进插页（st 位置），深底/等宽/绿字，可上滑自动滚底。 */

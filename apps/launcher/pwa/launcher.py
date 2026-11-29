@@ -29,6 +29,8 @@ import json
 import os
 import re
 import signal
+import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -480,11 +482,15 @@ def panel_port_actual():
 
 
 def _port_free(port):
-    """端口占用探测：TCP bind 试探（proot 网络栈共享，bind 失败=被占）。"""
+    """端口占用探测：TCP bind 试探（proot 网络栈共享，bind 失败=被占）。
+    vc35 修正：SO_REUSEADDR 与 ThreadingHTTPServer 真实 bind 同口径——旧值 0 时
+    被杀监听的 TIME_WAIT 残留会让探针误报"被占"，面板冤走随机端口（实测复现
+    多次）；Linux 下 SO_REUSEADDR 只放行 TIME_WAIT 重绑，活 LISTEN 依旧拦，
+    探针不会放过真占用者。"""
     import socket as _s
     s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
     try:
-        s.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 0)
+        s.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", port))
         return True
     except OSError:
@@ -764,12 +770,21 @@ def api_boot_log():
                         events.append({"ts": "?", "level": "RAW", "text": line[:120]})
             used = path
             break
-    except OSError:
-        continue
+        except OSError:
+            continue
     if used is None:
         return {"ok": False, "error": "boot-log.jsonl 两处都读不到（Download + app-specific）",
                 "events": []}
     return {"ok": True, "count": len(events), "source": used, "events": events[-200:]}
+
+
+# ======================================================================
+# 5.4 「进入 DSH」动态地址（vc35 修复批：v0.5.7 commit cde189b 误删 def 行，
+#     函数体成了 api_boot_log 后面的不可达死代码，路由 404→500 已实测）。
+#     函数体从 git 759a7d6 原样回归。
+# ======================================================================
+
+def api_instance_url(target=None):
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
 
     target=runtime（v0.5.3 案1）：优先返回"拉起环境创建的新实例"（面板文件账 instance.pid
@@ -831,6 +846,265 @@ def api_boot_log():
         return {"ok": True, "url": f"{base}/?token={toks[-1]}", "token": toks[-1], "source": "log"}
     return {"ok": True, "url": base, "token": None,
             "source": "fallback", "message": "日志里没解析到 token，退回 dsh_url"}
+
+
+# ======================================================================
+# 5.4.5 B 批迁移 API（vc35）：实例枚举 + 打包触发。
+#       零读取凭证值（只 stat + sha256 前 16 位指纹）；源侧只读；幂等。
+#       mig_pack.py 是既定打包器（tools/ 下，A 批 fixture 同源），本面板只薄封装。
+# ======================================================================
+
+MIG_PACK_SCRIPT = "/root/workspace/aiyayi-launcher/tools/mig_pack.py"
+MIG_STAGING_DIR = "/root/workspace/aiyayi-launcher/tools/mig_staging"
+MIG_PACK_TIMEOUT_S = 300          # 双 mtime 采样 2.3s×N + 打包，历史包 2-5s 量级，给足余量
+MIG_STATE = {"phase": "idle", "step": "", "error": None, "package": None,
+             "package_bytes": None, "package_sha256": None, "manifest": None,
+             "started_ts": None, "finished_ts": None}
+_MIG_LOCK = threading.Lock()
+
+
+def _mig_du_bytes(path):
+    """目录字节量（os.walk，统计文件实量；探测级精度即可）。"""
+    total = 0
+    for dp, _dn, fn in os.walk(path):
+        for f in fn:
+            try:
+                total += os.lstat(os.path.join(dp, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _mig_fingerprint16(path):
+    """sha256 前 16 位指纹（凭证等敏感文件只给指纹不给内容，供实例比对）。"""
+    import hashlib
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+        return h.hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def _mig_probe_home(home, home_kind):
+    """单实例探测：家底估算 + 可达端口。返回 dict（敏感值零返回，凭证只给指纹）。"""
+    info = {"home": home, "home_kind": home_kind, "exists": os.path.isdir(home),
+            "bytes": 0, "plugins": 0, "plugin_names": [], "config_files": 0,
+            "profiles": [], "credentials_fingerprint": None, "engine_ports": []}
+    if not info["exists"]:
+        return info
+    for top in sorted(os.listdir(home)):
+        if top.startswith("."):
+            continue
+        p = os.path.join(home, top)
+        try:
+            if os.path.isdir(p):
+                info["bytes"] += _mig_du_bytes(p)
+            elif os.path.isfile(p):
+                info["bytes"] += os.lstat(p).st_size
+        except OSError:
+            pass
+    prof_root = os.path.join(home, "profiles")
+    if os.path.isdir(prof_root):
+        info["profiles"] = sorted(os.listdir(prof_root))
+        web = os.path.join(prof_root, "web")
+        pkg = os.path.join(web, "package.json")
+        try:
+            with open(pkg, "r", encoding="utf-8") as f:
+                deps = (json.load(f).get("dependencies") or {})
+            info["plugins"] = len(deps)
+            info["plugin_names"] = sorted(deps.keys())
+        except Exception:
+            pass
+        for prof in info["profiles"]:
+            for f in ("cordis.yml", "cordis.patch.yml", "package.json",
+                      "pnpm-workspace.yaml", "pnpm-lock.yaml"):
+                if os.path.isfile(os.path.join(prof_root, prof, f)):
+                    info["config_files"] += 1
+    cred = os.path.join(home, ".credentials.yaml")
+    if os.path.isfile(cred):
+        info["credentials_fingerprint"] = _mig_fingerprint16(cred)
+    # 可达端口探测（只 CONNECT，零内容；全局可见、无法按 home 精确归属，单列参考）
+    for port in (3080, 3082):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(300)
+        try:
+            s.connect(("127.0.0.1", port))
+            info["engine_ports"].append(port)
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return info
+
+
+def _mig_detect_instances():
+    """枚举 proot 内可见的 DSH 实例（/root/.dsh* 目录 + 引擎 cmdline 扫描 + 活跃端口）。"""
+    homes = []
+    for name in sorted(os.listdir("/root")):
+        if name.startswith(".dsh"):
+            p = os.path.join("/root", name)
+            if os.path.isdir(p):
+                homes.append(p)
+    # 引擎进程 cmdline 扫描（bin.js 标识 + --port 参数；纯元数据）
+    ports = set()
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    argv = f.read().decode("utf-8", "replace").split("\0")
+            except OSError:
+                continue
+            if any(a.endswith("/dsh/lib/bin.js") for a in argv):
+                for i, a in enumerate(argv):
+                    if a == "--port" and i + 1 < len(argv):
+                        ports.add(argv[i + 1])
+    except OSError:
+        pass
+    instances = []
+    for h in homes:
+        inst = _mig_probe_home(h, "dsh-home")
+        inst["role"] = "primary-guess" if inst["home"].endswith("/.dsh") else "secondary-guess"
+        instances.append(inst)
+    return {"ok": True, "instances": instances, "engine_ports_running": sorted(ports),
+            "note": "ports 全局可见无法按 home 精确归属；默认选中=APP 侧按 bytes 估（内容最多者）"}
+
+
+def _mig_state_snapshot():
+    return dict(MIG_STATE)
+
+
+def api_migrate_instances():
+    """GET /api/migrate/instances：实例清单+体积/插件数/配置数估算字段。凭证值零返回。"""
+    try:
+        return _mig_detect_instances()
+    except Exception as exc:
+        return {"ok": False, "error": f"实例枚举失败: {exc.__class__.__name__}: {exc}",
+                "instances": []}
+
+
+def _mig_worker():
+    """后台打包线程：调 mig_pack.py pack（自带稳定性采样/钉版/自检/push）。"""
+    try:
+        MIG_STATE.update({"phase": "running", "step": "mig_pack pack 启动",
+                          "error": None, "started_ts": time.strftime("%Y-%m-%d %H:%M:%S")})
+        os.makedirs(MIG_STAGING_DIR, exist_ok=True)
+        args = [sys.executable, MIG_PACK_SCRIPT, "pack", "--staging", MIG_STAGING_DIR]
+        proc = subprocess.run(args, capture_output=True, text=True,
+                              timeout=MIG_PACK_TIMEOUT_S)
+        out = proc.stdout or ""
+        try:
+            summary = json.loads(out)
+        except ValueError:
+            raise RuntimeError("mig_pack 输出非 JSON: %s…" % out[:200])
+        MIG_STATE.update({
+            "phase": "done" if summary.get("ok") else "error",
+            # mig_pack 的 self_verify 报告无 "ok" 键（字段=archive_sha256_match/
+            # member_count_ok/sha_mismatches/pin_failures/extra_members/error），逐字段判
+            "step": "打包完成（自检%s，push=%s）" % (
+                "过" if (not (summary.get("self_verify") or {}).get("error")
+                         and (summary.get("self_verify") or {}).get("archive_sha256_match")
+                         and (summary.get("self_verify") or {}).get("member_count_ok")
+                         and not (summary.get("self_verify") or {}).get("sha_mismatches")
+                         and not (summary.get("self_verify") or {}).get("pin_failures")
+                         and not (summary.get("self_verify") or {}).get("extra_members"))
+                else "未过",
+                summary.get("delivery", {}).get("pushed", False)),
+            "package": summary.get("package"),
+            "package_bytes": summary.get("package_bytes"),
+            "package_sha256": summary.get("package_sha256"),
+            "manifest": summary.get("manifest"),
+            "error": None if summary.get("ok") else json.dumps(
+                {"self_verify": summary.get("self_verify"),
+                 "unstable": summary.get("unstable"),
+                 "missing": summary.get("missing")}, ensure_ascii=False)[:400],
+            "finished_ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+    except Exception as exc:
+        MIG_STATE.update({"phase": "error", "step": "打包失败",
+                          "error": f"{exc.__class__.__name__}: {exc}"[:400],
+                          "finished_ts": time.strftime("%Y-%m-%d %H:%M:%S")})
+
+
+def api_migrate_run(body):
+    """POST /api/migrate/run：触发 mig_pack.py pack。幂等：running 中重复请求原样返回；
+    同名包已存在时 mig_pack 自动 -rN 换名，绝不覆盖旧包。凭证值零读取零返回。
+    name 由 mig_pack 自带时间戳，API 层不接收外部 name（防目录穿越）。"""
+    if not os.path.isfile(MIG_PACK_SCRIPT):
+        return {"ok": False, "error": f"打包器不存在: {MIG_PACK_SCRIPT}"}
+    with _MIG_LOCK:
+        if MIG_STATE.get("phase") == "running":
+            return {"ok": False, "busy": True,
+                    "error": "打包任务进行中（幂等保护），稍后用 /api/migrate/status 查询",
+                    "state": _mig_state_snapshot()}
+        MIG_STATE.update({"phase": "running", "step": "排队", "error": None,
+                          "package": None, "package_bytes": None,
+                          "package_sha256": None, "manifest": None,
+                          "started_ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                          "finished_ts": None})
+    threading.Thread(target=_mig_worker, daemon=True).start()
+    return {"ok": True, "message": "打包任务已启动（后台执行；完成态查 /api/migrate/status）",
+            "state": _mig_state_snapshot()}
+
+
+def api_migrate_status():
+    """GET /api/migrate/status：打包状态轮询（包路径/sha256/manifest 路径；凭证值零）。"""
+    return {"ok": True, "state": _mig_state_snapshot()}
+
+
+_MIG_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _mig_resolve_package(name):
+    """包名解析：name 缺省用最近一次打包产物；只允许 staging 目录内 basename，
+    防目录穿越。返回绝对路径或抛 ApiError。"""
+    if name:
+        if not _MIG_PKG_NAME_RE.match(name) or ".." in name or "/" in name:
+            raise ApiError("包名不合法（只允许 staging 内 basename）")
+        p = os.path.join(MIG_STAGING_DIR, name)
+    else:
+        p = MIG_STATE.get("package")
+        if not p:
+            raise ApiError("尚无打包产物（先 POST /api/migrate/run）")
+    real = os.path.realpath(p)
+    staging_real = os.path.realpath(MIG_STAGING_DIR) + os.sep
+    if not real.startswith(staging_real) or not os.path.isfile(real):
+        raise ApiError("包不存在或不在 staging 目录内")
+    return real
+
+
+def _send_mig_package(self, qs):
+    """GET /api/migrate/package?name=xxx.tar.gz：包/manifest 下载（APP 侧 adb push
+    失败时的 HTTP 兜底传输；127.0.0.1:3081 同机网络栈直连）。"""
+    name = qs.get("name", [None])[0]
+    p = _mig_resolve_package(name)
+    size = os.path.getsize(p)
+    self.send_response(200)
+    self.send_header("Content-Type",
+                     "application/gzip" if p.endswith(".tar.gz")
+                     else "application/json; charset=utf-8")
+    self.send_header("Content-Length", str(size))
+    self.send_header("X-Package-Name", os.path.basename(p))
+    self.end_headers()
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            try:
+                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
 
 # ======================================================================
@@ -1362,8 +1636,12 @@ body.view-console #viewDsh{display:none}
     <span style="font-size:17px;display:block">🛠 手机调试</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
   </a>
+  <a class="btn ghost quick-tile" id="btnMigrate" href="aiyayi://migrate" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">📦 迁移</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">老实例配置一键搬家</span>
+  </a>
 </div>
-<p class="note" style="margin:0 0 12px;font-size:11px;color:#666">两入口在 APP 内经原生层完成；浏览器打开时无动作。</p>
+<p class="note" style="margin:0 0 12px;font-size:11px;color:#666">三入口在 APP 内经原生层完成；浏览器打开时无动作。</p>
 
 <div class="card">
   <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
@@ -1434,6 +1712,9 @@ body.view-console #viewDsh{display:none}
     <li><code>POST /api/stop</code> — 只停 pidfile 登记的进程（SIGTERM → 等3s → SIGKILL）</li>
     <li><code>GET /api/logs?n=100</code> — 实例日志尾部（最多 1000 行）</li>
     <li><code>GET /api/instance_url</code> — 「进入 DSH」/「绑定 Remote 账号」用：从实例日志解析最新 token 拼出带 token 的地址</li>
+    <li><code>GET /api/migrate/instances</code> — vc35：枚举 proot 内可见 DSH 实例（家底估算/插件数/配置数；凭证只给指纹，值零读取零返回）</li>
+    <li><code>POST /api/migrate/run</code> — vc35：触发 B 批迁移打包（mig_pack.py pack，幂等防重；完成态查 /api/migrate/status）</li>
+    <li><code>GET /api/migrate/status</code> — vc35：打包状态轮询（包路径/sha256/manifest 路径）</li>
     <li><code>GET/POST /api/config</code> — 读写配置（engine_cmd / instance_port / dsh_url / env_whitelist / remote_hosts）。⚠ remote_hosts.url 含远端 token，GET 会原样带出——面板仅 owner 本机使用，勿把该接口暴露给他人</li>
     <li><code>GET/POST /api/plugin/status·check·update</code> — 插件健康：查版本/查最新/后台更新（仅 dsh-aiyayi，先停实例再装再重启）</li>
     <li><code>POST /api/exec</code> — 预留门，默认锁死（exec_enabled:false）</li>
@@ -1802,6 +2083,12 @@ class LauncherHandler(BaseHTTPRequestHandler):
             elif path == "/api/instance_url":
                 q = parse_qs(urlparse(self.path).query)
                 self._send_json(api_instance_url(target=q.get("target", [None])[0]))
+            elif path == "/api/migrate/instances":
+                self._send_json(api_migrate_instances())
+            elif path == "/api/migrate/status":
+                self._send_json(api_migrate_status())
+            elif path == "/api/migrate/package":
+                _send_mig_package(self, parse_qs(urlparse(self.path).query))
             elif path == "/api/boot_log":
                 self._send_json(api_boot_log())
             elif path == "/api/plugin/status":
@@ -1839,6 +2126,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_stop(self))
             elif path == "/api/exec":
                 self._send_json(api_exec(self._read_body_json()))
+            elif path == "/api/migrate/run":
+                self._send_json(api_migrate_run(self._read_body_json()))
             elif path == "/api/config":
                 self._send_json(api_config_post(self._read_body_json()))
             elif path == "/api/plugin/update":

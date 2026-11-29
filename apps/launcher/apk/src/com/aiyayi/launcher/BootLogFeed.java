@@ -112,6 +112,12 @@ public final class BootLogFeed {
     private static volatile long lastEventAt = 0; // 静默期心跳判定（UI 层用，不落盘）
     private static volatile boolean scrubDisabled = false; // 熔断标志（看门狗触发）
 
+    // 假设检验已结案（李浩 2026-11-29 拍板旁路→检验完成恢复）：卡死根因=pty 读端停摆
+    // （EngineManager token 捕获后读端退出，node 冻死在 write syscall），脱敏平反。
+    // vc33 恢复常开：脱敏闸门恢复为安全默认（token/secret 值只留前4后3），
+    // 防回溯三层（v0.5.14）保留不变；排障旁路语义仅存于本注释，不再使用。
+    static final boolean SCRUB_ENABLED = true;
+
     private static final java.util.regex.Pattern KV_PAT = java.util.regex.Pattern.compile(
             "((?:token|secret|password|passwd|key|authorization|bearer)[\\s=:]*)([A-Za-z0-9_.\\-]{8,})",
             java.util.regex.Pattern.CASE_INSENSITIVE);
@@ -187,6 +193,7 @@ public final class BootLogFeed {
      * `\b…{16,}(?:\.[…]{16,}){1,2}\b` 类规则在多近似段长行上回溯爆炸）；③Pattern 预编译。
      */
     static String scrub(String s) {
+        if (!SCRUB_ENABLED) return s; // 开关常开（vc33 结案恢复）；此分支仅留开关语义不再使用
         if (s == null || s.isEmpty()) return s;
         if (s.length() > 2000) s = s.substring(0, 2000); // 长行截断（回溯代价上限）
         // ① 键值形态（确定性交替字面量，无嵌套量词）

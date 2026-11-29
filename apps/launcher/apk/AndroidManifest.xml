@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.aiyayi.launcher"
-    android:versionCode="31"
+    android:versionCode="35"
     android:versionName="0.6.0-alpha">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
@@ -77,6 +77,11 @@
         <activity android:name=".AdbActivity"
             android:exported="false"
             android:label="手机调试"/>
+
+        <!-- vc35 B批迁移：独立原生页（UI 戒律：不许悬浮控件，控制台 aiyayi://migrate 进） -->
+        <activity android:name=".MigrationActivity"
+            android:exported="false"
+            android:label="迁移"/>
 
         <!-- v0.5.2 读屏之眼：配置按需订阅（typeWindowStateChanged 单事件），
              界面指向 res/xml/aiyayi_a11y_config.xml。 -->

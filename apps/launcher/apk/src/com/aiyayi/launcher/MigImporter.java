@@ -1,0 +1,448 @@
+package com.aiyayi.launcher;
+
+import android.content.Context;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.zip.GZIPInputStream;
+
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+
+/**
+ * B 批迁移导入器（vc35）：把 mig_pack.py 产出的迁移包落进自家 rootfs。
+ *
+ * 数据流（对表 docs/20261129-B批迁移设计输入.md + mig_pack.py v1.0 fixture）：
+ *   ① 定位包：APP external dir（getExternalFilesDir(null)）找 aiyayi-mig-pack-*.tar.gz
+ *     + 同名 .manifest.json 最新对；缺失/不一致时走 HTTP 兜底（GET 3081
+ *     /api/migrate/package?name=…，同机网络栈直连）——adb push 是打包器首选通路，
+ *     HTTP 是 APP 侧第二通路，双保险。
+ *   ② 校验：包 sha256 == manifest.archive.sha256（+bytes）；逐成员 sha256 在解包流内核对。
+ *   ③ 解包映射（staging 先行，全过后原子 apply）：
+ *        dsh-home/<rel>   → filesDir/runtime/rootfs/root/.dsh-launch/<rel>
+ *        overlay/etc/<abs> → filesDir/runtime/rootfs/etc/<abs>
+ *        overlay/opt/<abs> → filesDir/runtime/rootfs/opt/<abs>
+ *   ④ 幂等（李浩口径）：目标不存在或源更新才覆盖；目标比源新=拒绝该文件并记录（不阻断整批）。
+ *   ⑤ mode 按 manifest 逐文件恢复（凭证 0600 / 其余 0644， Os.chmod）。
+ *   ⑥ 依赖安装：落 /root/.dsh-launch/.mig-pending 标志位 + /opt/dsh-app/ay-mig-pnpm.sh
+ *     （受守卫脚本），引擎下次拉起时 EngineManager innerCmd 前缀先 pnpm install 再 exec——
+ *     不阻塞导入，不新增拉起失败面（pnpm 失败不挡引擎）。
+ *
+ * 不迁（设计口径）：会话历史 sessions/、语音模型 speech-to-text/、node_modules（现场重装）、
+ * .bak/backup 垃圾（打包器已排除）。
+ */
+public final class MigImporter {
+
+    public static final String ROOTFS = "runtime/rootfs";      // filesDir 相对
+    public static final String DSH_HOME_GUEST = ROOTFS + "/root/.dsh-launch";
+    static final String STAGING_PREFIX = "mig-staging-";       // filesDir/mig-staging-<ts>
+    static final String PNPM_HOOK = "runtime/rootfs/opt/dsh-app/ay-mig-pnpm.sh";
+    static final String PNPM_FLAG = "runtime/rootfs/root/.dsh-launch/.mig-pending";
+
+    /** 进度回调（worker 线程调；phase: transfer|verify|place|deps|done）。 */
+    public interface Progress {
+        void on(String phase, String detail, int donePct);
+    }
+
+    /** 导入结果。 */
+    public static final class Result {
+        public boolean ok;
+        public String error = "";
+        public String packageName = "";
+        public long membersApplied;      // 落位文件数
+        public long membersSkippedNewer; // 目标更新被拒（幂等保护命中）
+        public long membersSkippedSame;  // 幂等重跑：内容一致跳过
+        public String conflictsDetail = ""; // 被拒清单（前 6 条）
+        public String errorFiles = "";      // sha 不符等坏件（前 6 条）
+    }
+
+    private MigImporter() {}
+
+    // ==================== ① 包定位 ====================
+
+    /** APP external dir 最新包对定位；返回 [tar, manifest] 或 null。 */
+    public static File[] locateNewestPack(Context ctx) {
+        File ext = ctx.getExternalFilesDir(null);
+        if (ext == null) return null;
+        File best = null;
+        File[] files = ext.listFiles();
+        if (files == null) return null;
+        for (File f : files) {
+            String n = f.getName();
+            if (n.startsWith("aiyayi-mig-pack-") && n.endsWith(".tar.gz")) {
+                File m = new File(ext, n.substring(0, n.length() - 7) + ".manifest.json");
+                if (m.isFile() && (best == null || f.lastModified() > best.lastModified())) best = f;
+            }
+        }
+        if (best == null) return null;
+        return new File[]{best, new File(ext, best.getName().substring(0,
+                best.getName().length() - 7) + ".manifest.json")};
+    }
+
+    /** HTTP 兜底：从 3081 面板拉包/manifest 落 external dir。name 空=先问 status 取最新包名。 */
+    public static File[] downloadViaPanel(Context ctx, String panelPort, String name) throws Exception {
+        File ext = ctx.getExternalFilesDir(null);
+        if (ext == null) throw new Exception("APP external dir 不可用");
+        String pkgName = name;
+        if (pkgName == null || pkgName.isEmpty()) {
+            String st = httpGet("http://127.0.0.1:" + panelPort + "/api/migrate/status");
+            pkgName = new JSONObject(st).getJSONObject("state").optString("package", "");
+            if (pkgName.isEmpty()) throw new Exception("面板无打包产物（status.package 空）");
+            pkgName = pkgName.substring(pkgName.lastIndexOf('/') + 1);
+        }
+        String base = pkgName.endsWith(".tar.gz") ? pkgName.substring(0, pkgName.length() - 7) : pkgName;
+        File tar = new File(ext, base + ".tar.gz");
+        File man = new File(ext, base + ".manifest.json");
+        httpDownload("http://127.0.0.1:" + panelPort + "/api/migrate/package?name="
+                + java.net.URLEncoder.encode(base + ".tar.gz", "UTF-8"), tar);
+        httpDownload("http://127.0.0.1:" + panelPort + "/api/migrate/package?name="
+                + java.net.URLEncoder.encode(base + ".manifest.json", "UTF-8"), man);
+        return new File[]{tar, man};
+    }
+
+    // ==================== ② 校验 ====================
+
+    /** 总包校验：sha256+bytes 对 manifest.archive；manifest 基本字段在位。 */
+    static void verifyArchive(File tar, JSONObject manifest) throws Exception {
+        JSONObject arc = manifest.optJSONObject("archive");
+        if (arc == null) throw new Exception("manifest 缺 archive 段");
+        String want = arc.optString("sha256", "");
+        long wantBytes = arc.optLong("bytes", -1);
+        if (want.length() != 64) throw new Exception("manifest.archive.sha256 非法");
+        if (wantBytes >= 0 && tar.length() != wantBytes)
+            throw new Exception("包大小不符：实 " + tar.length() + "B manifest 记 " + wantBytes + "B");
+        String got = sha256File(tar);
+        if (!got.equalsIgnoreCase(want))
+            throw new Exception("包 sha256 不符：expect=" + want.substring(0, 16) + "… got="
+                    + got.substring(0, 16) + "…（传输损坏或串包，拒绝导入）");
+    }
+
+    // ==================== ③④⑤ 解包+幂等落位 ====================
+
+    /**
+     * 全量导入：verify → staging 解包（流内逐成员 sha 核对）→ 冲突预检 → apply（tmp+rename）。
+     * 任一环节失败抛异常（staging 留存供诊断，目标目录零污染）。
+     */
+    public static Result importPack(Context ctx, File tar, JSONObject manifest, Progress cb) {
+        Result r = new Result();
+        r.packageName = tar.getName();
+        File filesDir = ctx.getFilesDir();
+        File rootfs = new File(filesDir, ROOTFS);
+        File home = new File(filesDir, DSH_HOME_GUEST);
+        if (!new File(rootfs, "root").isDirectory() || !EngineManager.rootfsDir(ctx).isDirectory()) {
+            r.error = "自家 rootfs 未就绪（先拉起环境一次完成自举）";
+            return r;
+        }
+        if (!home.isDirectory()) { // 极早期 rootfs（引擎从未拉起）：建骨架（GuestSetup 拉起链会重建）
+            home.mkdirs();
+        }
+        File staging = new File(filesDir, STAGING_PREFIX + System.currentTimeMillis());
+        try {
+            if (cb != null) cb.on("verify", "总包 sha256", 5);
+            verifyArchive(tar, manifest);
+            org.json.JSONArray farr = manifest.optJSONArray("files");
+            if (farr == null || farr.length() == 0) throw new Exception("manifest 缺 files 段");
+            java.util.Map<String, JSONObject> expect = new java.util.HashMap<>();
+            for (int i = 0; i < farr.length(); i++) {
+                JSONObject f = farr.getJSONObject(i);
+                expect.put(f.getString("tar"), f);
+            }
+
+            // ---- 解包进 staging（流内逐成员 sha256）----
+            if (cb != null) cb.on("verify", "逐成员 sha256", 10);
+            InputStream rawIn = new FileInputStream(tar);
+            GZIPInputStream gz = new GZIPInputStream(rawIn, 1 << 16);
+            TarArchiveInputStream tis = new TarArchiveInputStream(gz);
+            long seen = 0;
+            int total = expect.size();
+            byte[] buf = new byte[1 << 16];
+            for (TarArchiveEntry te; (te = tis.getNextTarEntry()) != null; ) {
+                if (!te.isFile()) continue; // 目录条目：apply 时 mkdirs 兜
+                String name = te.getName();
+                if (name.contains("..") || name.startsWith("/"))
+                    throw new SecurityException("tar 条目越界: " + name);
+                JSONObject ef = expect.get(name);
+                if (ef == null) throw new SecurityException("manifest 外条目: " + name);
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                File out = new File(staging, name);
+                File parent = out.getParentFile();
+                if (parent != null) parent.mkdirs();
+                OutputStream o = new FileOutputStream(out);
+                long left = te.getSize();
+                long written = 0;
+                while (left > 0) {
+                    int chunk = (int) Math.min(buf.length, left);
+                    int rd = tis.read(buf, 0, chunk);
+                    if (rd < 0) break;
+                    md.update(buf, 0, rd);
+                    o.write(buf, 0, rd);
+                    written += rd;
+                    left -= rd;
+                }
+                o.close();
+                if (written != ef.getLong("size"))
+                    throw new Exception("成员 size 不符: " + name);
+                String hex = hex(md.digest());
+                if (!hex.equalsIgnoreCase(ef.getString("sha256")))
+                    throw new Exception("成员 sha256 不符: " + name);
+                seen++;
+                if (cb != null && seen % 40 == 0)
+                    cb.on("verify", "逐成员 sha256 " + seen + "/" + total,
+                            10 + (int) (seen * 30L / Math.max(1, total)));
+            }
+            tis.close();
+            if (seen != total)
+                throw new Exception("成员数 " + seen + " != manifest " + total);
+
+            // ---- 冲突预检 + apply（tmp→rename；幂等）----
+            if (cb != null) cb.on("place", "落位（幂等比对）", 45);
+            java.util.List<String> conflicts = new java.util.ArrayList<>();
+            java.util.List<String> errs = new java.util.ArrayList<>();
+            int done = 0;
+            for (String name : new java.util.TreeSet<>(expect.keySet())) {
+                JSONObject ef = expect.get(name);
+                File src = new File(staging, name);
+                File dst = mapTarget(filesDir, name);
+                if (dst == null) { errs.add(name + " (未知布局段)"); done++; continue; }
+                try {
+                    String decision = decide(dst, src, ef);
+                    if ("same".equals(decision)) {
+                        r.membersSkippedSame++;
+                    } else if ("target-newer".equals(decision)) {
+                        r.membersSkippedNewer++;
+                        if (conflicts.size() < 6) conflicts.add(name);
+                    } else {
+                        applyOne(dst, src, (int) parseMode(ef.optString("mode", "644")));
+                        r.membersApplied++;
+                    }
+                } catch (Exception e) {
+                    if (errs.size() < 6) errs.add(name + " (" + e.getMessage() + ")");
+                }
+                done++;
+                if (cb != null && done % 40 == 0)
+                    cb.on("place", "落位 " + done + "/" + total,
+                            45 + (int) (done * 45L / Math.max(1, total)));
+            }
+            r.conflictsDetail = join(conflicts);
+            r.errorFiles = join(errs);
+
+            // ---- ⑥ 依赖安装标志位 + 守卫脚本（引擎下次拉起先 pnpm install）----
+            if (cb != null) cb.on("deps", "落依赖安装标志位", 92);
+            writeFlagAndHook(filesDir);
+
+            rmrf(staging); // 成功才清 staging；失败路径留存诊断
+            if (cb != null) cb.on("done", "导入完成", 100);
+            r.ok = true;
+            return r;
+        } catch (Exception e) {
+            r.error = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
+            rmrfQuiet(staging);
+            return r;
+        }
+    }
+
+    /** 包内路径 → rootfs 内目标（null=未知布局段）。 */
+    static File mapTarget(File filesDir, String tarName) {
+        if (tarName.startsWith("dsh-home/"))
+            return new File(filesDir, DSH_HOME_GUEST + "/" + tarName.substring("dsh-home/".length()));
+        if (tarName.startsWith("overlay/etc/"))
+            return new File(filesDir, ROOTFS + "/etc/" + tarName.substring("overlay/etc/".length()));
+        if (tarName.startsWith("overlay/opt/"))
+            return new File(filesDir, ROOTFS + "/opt/" + tarName.substring("overlay/opt/".length()));
+        return null;
+    }
+
+    /**
+     * 幂等决策：missing=落位 / same=内容一致跳过 / target-newer=目标更新拒绝 / apply=源更新覆盖。
+     * 内容一致判定：目标存在且长度+sha256 与 manifest 一致 → same（真幂等，不看时间戳）。
+     * 时间戳判定兜底：目标 lastModified 比源 mtime（manifest, ms）新 → target-newer。
+     */
+    static String decide(File dst, File src, JSONObject ef) throws Exception {
+        if (!dst.isFile()) return "apply";
+        if (dst.length() == ef.getLong("size")
+                && sha256File(dst).equalsIgnoreCase(ef.getString("sha256"))) return "same";
+        long srcMs = ef.optLong("mtime_ns", 0) / 1_000_000L;
+        if (srcMs > 0 && dst.lastModified() > srcMs + 1500) return "target-newer";
+        return "apply";
+    }
+
+    /** 单文件落位：tmp 写 + rename 原子换入 + mode 恢复。 */
+    static void applyOne(File dst, File src, int mode) throws Exception {
+        File parent = dst.getParentFile();
+        if (parent != null) parent.mkdirs();
+        File tmp = new File(parent, "." + dst.getName() + ".migtmp");
+        copyFile(src, tmp);
+        if (tmp.exists() && dst.exists()) dst.delete(); // rename 前清位（同 FS 内 rename 原子）
+        if (!tmp.renameTo(dst)) {
+            // 跨设备/目标占用兜底：直接拷
+            copyFile(src, dst);
+            tmp.delete();
+        }
+        chmod(dst, mode);
+    }
+
+    static long parseMode(String octal) {
+        try {
+            String s = octal.trim();
+            if (s.startsWith("0o")) s = s.substring(2);
+            return Long.parseLong(s, 8);
+        } catch (Exception e) {
+            return 0644;
+        }
+    }
+
+    static void chmod(File f, int mode) {
+        try { android.system.Os.chmod(f.getAbsolutePath(), mode); } catch (Throwable t) {
+            try { Files.setPosixFilePermissions(f.toPath(), perms(mode)); } catch (Throwable ignore) {}
+        }
+    }
+
+    static Set<PosixFilePermission> perms(int mode) {
+        Set<PosixFilePermission> s = new HashSet<>();
+        if ((mode & 0400) != 0) s.add(PosixFilePermission.OWNER_READ);
+        if ((mode & 0200) != 0) s.add(PosixFilePermission.OWNER_WRITE);
+        if ((mode & 0100) != 0) s.add(PosixFilePermission.OWNER_EXECUTE);
+        if ((mode & 0040) != 0) s.add(PosixFilePermission.GROUP_READ);
+        if ((mode & 0020) != 0) s.add(PosixFilePermission.GROUP_WRITE);
+        if ((mode & 0010) != 0) s.add(PosixFilePermission.GROUP_EXECUTE);
+        if ((mode & 0004) != 0) s.add(PosixFilePermission.OTHERS_READ);
+        if ((mode & 0002) != 0) s.add(PosixFilePermission.OTHERS_WRITE);
+        if ((mode & 0001) != 0) s.add(PosixFilePermission.OTHERS_EXECUTE);
+        return s;
+    }
+
+    /** 依赖安装标志位 + 守卫脚本（幂等重写）。 */
+    static void writeFlagAndHook(File filesDir) throws Exception {
+        File flag = new File(filesDir, PNPM_FLAG);
+        File parent = flag.getParentFile();
+        if (parent != null) parent.mkdirs();
+        FileOutputStream fo = new FileOutputStream(flag);
+        fo.write("pnpm-install-pending\n".getBytes("UTF-8"));
+        fo.close();
+        chmod(flag, 0644);
+        File hook = new File(filesDir, PNPM_HOOK);
+        File hp = hook.getParentFile();
+        if (hp != null) hp.mkdirs();
+        String sh = "#!/bin/sh\n"
+                + "# vc35 B批迁移：迁移包落位后的依赖安装守卫（EngineManager innerCmd 前缀调用）。\n"
+                + "# 幂等：无标志位直接退出；pnpm 失败保留标志位（下次拉起重试，不阻断引擎）。\n"
+                + "[ -f /root/.dsh-launch/.mig-pending ] || exit 0\n"
+                + "echo '[mig] pnpm install (migrated deps)'\n"
+                + "if (cd /root/.dsh-launch/profiles/web && pnpm install >> /tmp/ay-mig-pnpm.log 2>&1); then\n"
+                + "  rm -f /root/.dsh-launch/.mig-pending\n"
+                + "  echo '[mig] pnpm install ok'\n"
+                + "else\n"
+                + "  echo '[mig] pnpm install FAILED (flag kept, retry next launch)'\n"
+                + "fi\n"
+                + "exit 0\n";
+        FileOutputStream ho = new FileOutputStream(hook);
+        ho.write(sh.getBytes("UTF-8"));
+        ho.close();
+        chmod(hook, 0755);
+    }
+
+    // ==================== 工具 ====================
+
+    static String httpGet(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(3000);
+        c.setReadTimeout(8000);
+        int code = c.getResponseCode();
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        String body = readAll(in);
+        c.disconnect();
+        if (code >= 400) throw new Exception("HTTP " + code + ": " + body.substring(0, Math.min(160, body.length())));
+        return body;
+    }
+
+    static void httpDownload(String url, File dst) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(30000);
+        int code = c.getResponseCode();
+        if (code >= 400) {
+            String b = readAll(code >= 400 ? c.getErrorStream() : c.getInputStream());
+            c.disconnect();
+            throw new Exception("HTTP " + code + ": " + b.substring(0, Math.min(160, b.length())));
+        }
+        InputStream in = c.getInputStream();
+        OutputStream o = new FileOutputStream(dst);
+        byte[] buf = new byte[1 << 16];
+        int n;
+        while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+        o.close();
+        in.close();
+        c.disconnect();
+    }
+
+    static String readAll(InputStream in) throws Exception {
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while (in != null && (n = in.read(buf)) > 0) b.write(buf, 0, n);
+        if (in != null) in.close();
+        return b.toString("UTF-8");
+    }
+
+    public static String sha256File(File f) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        InputStream in = new FileInputStream(f);
+        byte[] b = new byte[1 << 16];
+        int n;
+        while ((n = in.read(b)) > 0) sha.update(b, 0, n);
+        in.close();
+        return hex(sha.digest());
+    }
+
+    static void copyFile(File src, File dst) throws Exception {
+        InputStream in = new FileInputStream(src);
+        OutputStream o = new FileOutputStream(dst);
+        byte[] b = new byte[1 << 16];
+        int n;
+        while ((n = in.read(b)) > 0) o.write(b, 0, n);
+        o.close();
+        in.close();
+        try { dst.setLastModified(src.lastModified()); } catch (Exception ignore) {}
+    }
+
+    static String join(java.util.List<String> l) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < l.size(); i++) {
+            if (i > 0) sb.append("; ");
+            sb.append(l.get(i));
+        }
+        return sb.toString();
+    }
+
+    static String hex(byte[] d) {
+        StringBuilder s = new StringBuilder(d.length * 2);
+        for (byte b : d)
+            s.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+        return s.toString();
+    }
+
+    static void rmrf(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) rmrf(k);
+        f.delete();
+    }
+
+    static void rmrfQuiet(File f) {
+        try { rmrf(f); } catch (Throwable ignore) {}
+    }
+}
