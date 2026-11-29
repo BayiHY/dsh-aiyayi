@@ -1291,12 +1291,19 @@ body.view-console #viewDsh{display:none}
 <div class="card">
   <a class="btn dsh" id="btnDsh" href="#">进入 DSH →</a>
   <p class="note">进入全屏标签视图：每个标签一台设备的 DSH 界面（同机内嵌、跨机 ↗ 外开；标签随远程主机自动增删）。实例停止时置灰。</p>
-  <div class="actions" style="margin-top:8px">
-    <a class="btn ghost" id="btnRead" href="aiyayi://read">朗读 ↗</a>
-    <a class="btn ghost" id="btnAdb" href="aiyayi://adb">手机调试 ↗</a>
-    <span class="note" style="margin-left:6px">APP 内经原生层外开/调试；浏览器打开时无动作。</span>
-  </div>
 </div>
+
+<div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 12px">
+  <a class="btn ghost quick-tile" id="btnRead" href="aiyayi://read" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">🔊 朗读</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">经引擎页外开 Chrome</span>
+  </a>
+  <a class="btn ghost quick-tile" id="btnAdb" href="aiyayi://adb" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">🛠 手机调试</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
+  </a>
+</div>
+<p class="note" style="margin:0 0 12px;font-size:11px;color:#666">两入口在 APP 内经原生层完成；浏览器打开时无动作。</p>
 
 <div class="card">
   <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
