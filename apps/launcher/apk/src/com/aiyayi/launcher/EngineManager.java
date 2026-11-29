@@ -41,7 +41,50 @@ public final class EngineManager {
     private static volatile long pid = -1;
     private static volatile long startedAt = 0;
 
-    // ==================== v0.5.5 案2：token 落盘 + 孤儿接管 ====================
+    // ==================== v0.5.6 案3：proot 僵尸清尸 ====================
+    // 【实锤】每次 install 杀环境积 1 个孤儿 libproot（--kill-on-exit 没收口：install 时
+    // proot 被 SIGKILL 而非退出链，kill-on-exit 只管自己 fork 的子进程、收不到刀）。
+    // 清尸两层：①拉起前扫自家 uid（u0_a387 组）的 libproot 孤儿并 SIGKILL——uid 判别
+    // 写死在代码（自家=android.system.Os.myUid() 实时取，绝不硬编码别的应用 uid，
+    // DSH-Go 的 u0_a431 组/其他任何组一律不碰）；②--kill-on-exit 链路核查结论见注释。
+
+    /** 拉起前清自家 uid 的孤儿 proot（经 ps 扫描，kill 只对自家 uid 的 libproot）。 */
+    private static void reapOrphanProots(Context ctx) {
+        try {
+            // android.system.Os 无 myUid（API 26 表里没有）——用 Process.myUid()
+            int myUid = android.os.Process.myUid();
+            Process ps = new ProcessBuilder("ps", "-A").redirectErrorStream(true).start();
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(ps.getInputStream()));
+            String line;
+            int killed = 0;
+            while ((line = r.readLine()) != null) {
+                String[] cols = line.trim().split("\\s+");
+                // ps -A 列：USER PID PPID ... NAME（8 列起，NAME 在最后一列）
+                if (cols.length < 9 || !cols[8].endsWith("libproot.so")) continue;
+                int uid;
+                try {
+                    java.util.regex.Matcher um = java.util.regex.Pattern
+                            .compile("u(\\d+)_a(\\d+)").matcher(cols[0]);
+                    if (!um.find()) continue;
+                    uid = Integer.parseInt(um.group(1)) * 100000
+                            + Integer.parseInt(um.group(2)) + 10000;
+                } catch (Exception e) { continue; }
+                if (uid != myUid) continue; // 红线：只清自家 uid，别家绝不碰
+                try {
+                    android.system.Os.kill(Integer.parseInt(cols[1]),
+                            android.system.OsConstants.SIGKILL);
+                    killed++;
+                } catch (Exception ignore) {}
+            }
+            r.close();
+            ps.waitFor();
+            if (killed > 0) EngineLog.append(ctx, "orphan proot reaped: " + killed
+                    + " (uid=" + myUid + ",自家组限定)");
+        } catch (Exception e) {
+            EngineLog.append(ctx, "proot reap skip: " + e.getClass().getSimpleName());
+        }
+    }
     // 【断点钉死】v0.5.4 真机"永远拉起中"链：插页「先回主面板」addView 已挂 view 闪退
     // （IllegalStateException）→ 进程死 → start() 线程死在 token 捕获窗 → token 静态字段
     // 随进程蒸发 → 但 proot/node 是孤儿继续活（3090=401 应答）→ APP 重启后 statics 清零、
@@ -134,6 +177,7 @@ public final class EngineManager {
                     + " but no saved token; relaunching");
         }
         GuestSetup.prepareAll(ctx, rootfs, null);
+        reapOrphanProots(ctx); // v0.5.6 案3：拉起前清自家 uid 孤儿 proot（3090 撞端口的因）
 
         File bin = new File(filesDir, RuntimeExtractor.BIN_DIR);
         String nativeLib = bin.getAbsolutePath();           // {NATIVE_LIB_DIR}

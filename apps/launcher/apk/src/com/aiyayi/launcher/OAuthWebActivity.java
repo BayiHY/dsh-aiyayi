@@ -105,8 +105,10 @@ public class OAuthWebActivity extends Activity {
                     new android.webkit.ValueCallback<String>() {
                         @Override public void onReceiveValue(String json) {
                             OauthDebug.log(OAuthWebActivity.this, "harvest", "read" + reads + " " + json);
-                            boolean has = json != null && json.contains("accessToken")
-                                    && !json.contains("\"a\":null");
+                            // v0.5.6【smoke U8 实锤】harvest 脚本键名是 a/r（camelCase localStorage
+                            // 键读出的值直接打包），has 判定同步改 a/r 键——旧判定永不命中，
+                            // 三读全空才回传（其实第一读就有），上层也因键名不匹配扔掉成功收割。
+                            boolean has = json != null && json.contains("\"a\":\"");
                             if (has || reads >= 3) {
                                 // 拿到 token 或三次读完：回传（无 token 也如实回传，
                                 // 上层报"授权完成但令牌未获取"而不是误判过期）

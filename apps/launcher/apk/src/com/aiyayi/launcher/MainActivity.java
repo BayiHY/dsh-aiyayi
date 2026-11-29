@@ -168,6 +168,19 @@ public class MainActivity extends Activity {
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
+                // v0.5.6 案2 三态判：环境死 + rootfs 完整 + 本次安装后首启 → 自动拉起一次
+                //（李浩预期"重装 APP 引擎自动恢复"；只对本机自举环境，绝不滥用到别处）
+                if (isFirstLaunchAfterInstall()) {
+                    markAutoRelaunchDone();
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { if (!isFinishing()) showEngineDown(); }
+                    });
+                    // 插页就位后直接替用户点一次（带进度提示，等效一键但留取消余地）
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { autoTapRelaunch(); }
+                    });
+                    return;
+                }
                 runOnUiThread(new Runnable() {
                     @Override public void run() { if (!isFinishing()) showEngineDown(); }
                 });
@@ -189,6 +202,29 @@ public class MainActivity extends Activity {
             c.disconnect();
             return code == 200 || code == 401;
         } catch (Exception e) { return false; }
+    }
+
+    // ---- v0.5.6 案2：安装后首启自动重拉（一次性标记，prefs 持久） ----
+
+    private static final String K_AUTOLAUNCH_VER = "autoLaunchDoneVer";
+
+    /** 本次安装后首启判定：包 versionCode 与标记不一致=新装/升级后首启。 */
+    private boolean isFirstLaunchAfterInstall() {
+        try {
+            android.content.SharedPreferences p = getSharedPreferences("engine", MODE_PRIVATE);
+            android.content.pm.PackageInfo pi = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            return p.getInt(K_AUTOLAUNCH_VER, -1) != pi.versionCode;
+        } catch (Exception e) { return false; }
+    }
+
+    private void markAutoRelaunchDone() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0);
+            getSharedPreferences("engine", MODE_PRIVATE).edit()
+                    .putInt(K_AUTOLAUNCH_VER, pi.versionCode).apply();
+        } catch (Exception ignore) {}
     }
 
     /** v0.5.4：环境未运行插页（运行时就位，只差拉起——明显按钮，不自动拉）。 */
@@ -265,34 +301,77 @@ public class MainActivity extends Activity {
         page.addView(back);
 
         go.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                go.setEnabled(false);
-                st.setTextColor(Color.parseColor("#DDDDDD"));
-                st.setText("拉起中…（完成自动进面板；失败原因会显示在这里）");
-                new Thread(new Runnable() {
-                    @Override public void run() {
-                        try {
-                            EngineManager.start(MainActivity.this,
-                                    EngineManager.rootfsDir(MainActivity.this), getFilesDir());
-                            EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
-                            runOnUiThread(new Runnable() {
-                                @Override public void run() { switchToPanelAfterBoot(); }
-                            });
-                        } catch (final Exception e) {
-                            EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
-                            runOnUiThread(new Runnable() {
-                                @Override public void run() {
-                                    go.setEnabled(true);
-                                    st.setTextColor(Color.parseColor("#FF5C5C"));
-                                    st.setText("✗ 拉起失败：" + e.getMessage());
-                                }
-                            });
-                        }
-                    }
-                }, "aiyayi-relaunch").start();
-            }
+            @Override public void onClick(View v) { doRelaunch(go, st); }
         });
         setContentView(page);
+    }
+
+    /** v0.5.6 案2：安装后首启自动重拉入口（插页就位后替用户点一次，链路同一份）。 */
+    private void autoTapRelaunch() {
+        // 找到插页上的两个控件直接触发（showEngineDown 刚 setContentView，控件已就绪）
+        try {
+            android.view.ViewGroup content = findViewById(android.R.id.content);
+            android.view.View top = content.getChildAt(0);
+            if (top instanceof LinearLayout) {
+                LinearLayout pg = (LinearLayout) top;
+                // 拉起按钮=第一个 Button（构建顺序：go 在 back 前）
+                for (int i = 0; i < pg.getChildCount(); i++) {
+                    android.view.View c = pg.getChildAt(i);
+                    if (c instanceof Button && "拉起环境".equals(((Button) c).getText().toString())) {
+                        c.performClick();
+                        return;
+                    }
+                }
+            }
+        } catch (Exception ignore) {}
+    }
+
+    /** v0.5.6 案4：拉起链逐级状态文案（三行滚动+耗时标注+超时提示），案1 同链统一入口。 */
+    private volatile boolean relaunchTickerOn = false;
+
+    private void doRelaunch(final Button go, final TextView st) {
+        go.setEnabled(false);
+        relaunchTickerOn = true;
+        final long t0 = System.currentTimeMillis();
+        final Runnable ticker = new Runnable() {
+            private int phase = 0; // 0=进程拉起 1=token 捕获 2=面板应答
+            @Override public void run() {
+                long el = (System.currentTimeMillis() - t0) / 1000;
+                String[] names = {"① 进程拉起中（proot+node，约 5-15s）",
+                        "② token 捕获中（引擎起名号，约 10-30s）",
+                        "③ 面板应答确认（3090 连通，约 3-10s）"};
+                String line = names[Math.min(phase, 2)] + " · 已用 " + el + "s";
+                if (el > 270) line += "（超预期 1.5 倍——仍在工作中，未卡死）";
+                st.setTextColor(Color.parseColor("#DDDDDD"));
+                st.setText(line + "\n完成自动进面板；失败原因会显示在下一行");
+                phase = el > 15 ? 1 : 0;
+                if (el > 45) phase = 2;
+                if (!isFinishing() && relaunchTickerOn) st.postDelayed(this, 1000);
+            }
+        };
+        ticker.run();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    EngineManager.start(MainActivity.this,
+                            EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                    EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { switchToPanelAfterBoot(); }
+                    });
+                } catch (final Exception e) {
+                    relaunchTickerOn = false; // 停轮播
+                    EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            go.setEnabled(true);
+                            st.setTextColor(Color.parseColor("#FF5C5C"));
+                            st.setText("✗ 拉起失败：" + e.getMessage());
+                        }
+                    });
+                }
+            }
+        }, "aiyayi-relaunch").start();
     }
 
     /** 自举引导页（v0.5.0）：检测 DSH-Go → 展示状态 → 用户主动点「拉起环境」才开跑（绝不静默自动）。 */

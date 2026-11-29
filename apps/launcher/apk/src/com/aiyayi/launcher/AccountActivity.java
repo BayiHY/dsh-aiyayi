@@ -253,8 +253,11 @@ public class AccountActivity extends Activity {
         }
         // v0.4.1 主通路：OAuthWebActivity 从官方页 localStorage 收割 token（qr/status 已证
         // 不可用——fresh qrId 也回 expired，网页版也不消费该端点）。
+        // v0.5.6 案2【smoke U8 日志实锤】harvest 一直是成功的：`{"a":"eyJ…","r":"…"}`——
+        // 旧判定 contains("accessToken") 永远匹配不上 a/r 键，成功的收割被当空扔掉，
+        // 兜底轮询撞 qr/status expired 报假过期。直接按 a/r 键判定（harvest 脚本自己的键）。
         String tokenJson = data == null ? null : data.getStringExtra("tokenJson");
-        if (tokenJson != null && tokenJson.contains("accessToken") && !tokenJson.contains("\"a\":null")) {
+        if (tokenJson != null && tokenJson.contains("\"a\":\"")) {
             try {
                 Object o = Json.parse(tokenJson);
                 Map<?, ?> m = o instanceof Map ? (Map<?, ?>) o : new java.util.LinkedHashMap();
