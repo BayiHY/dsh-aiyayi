@@ -2528,7 +2528,11 @@ def run():
     written = PngIcon.write_icons(ICONS_DIR)
     cfg = load_config()
     preferred = int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]))
-    if preferred in PROTECTED_PORTS:
+    if preferred in PROTECTED_PORTS and not (SELF_MODE and preferred == SELF_PANEL_PORT):
+        # vc43 ①（3091 自杀案一行修，smoke-vc32 口径）：保护语义=约束 start/stop 动作
+        # 不约束自绑——SELF_MODE 下面板绑自家 3091 天经地义（vc41 ④把 3091 并入保护名单
+        # 后启动自检撞上它自杀；今天 RAW 取证通道立功死因一行可见）。api_start/api_config
+        # 两处保护保留不动：start 撞 3090/3091 依旧拒绝。
         raise SystemExit(f"panel_port={preferred} 是受保护端口（{PROTECTED_PORTS_DESC}），拒绝启动")
     # 面板端口"首选+回退"：首选被占时，先分辨是不是自家旧面板没死（launcher.pid
     # 活着且 cmdline 是本面板 → 提示用户那是自撞，不换端口直接退出）；真是别的
@@ -2593,9 +2597,13 @@ if __name__ == "__main__":
     # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
     # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。
     try:
-        _patch_path = os.path.join(LAUNCHER_DIR, "launcher-patch.py")
-        if os.path.exists(_patch_path):
-            exec(open(_patch_path, encoding="utf-8").read(), globals())
+        # vc43 ②：去重——4 连重复加载（重启竞态下 __main__ 段被多次 exec 实测）幂等守卫，
+        # 已加载直接跳过（patch 本身幂等但重复 print/重复覆盖判据没意义）。
+        if not globals().get("AY_PATCH_LOADED"):
+            _patch_path = os.path.join(LAUNCHER_DIR, "launcher-patch.py")
+            if os.path.exists(_patch_path):
+                exec(open(_patch_path, encoding="utf-8").read(), globals())
+            globals()["AY_PATCH_LOADED"] = True
     except Exception as _e:
         print(f"[aiyayi-launcher] launcher-patch 加载失败（不挡启动）: {_e}", flush=True)
     run()
