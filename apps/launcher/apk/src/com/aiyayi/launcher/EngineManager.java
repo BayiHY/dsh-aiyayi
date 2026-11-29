@@ -274,6 +274,9 @@ public final class EngineManager {
                 }
                 if (logTail.length() > 24_000) logTail.delete(0, logTail.length() - 8_000);
                 logTail.append(line).append('\n');
+                // v0.5.11：引擎 stdout 实时进日志流（RAW 级，node 内部输出如实可见——
+                // 真日志比心跳更有诊断价值；脱敏闸门在 BootLogFeed.log 内统一管）
+                BootLogFeed.raw(line);
                 Matcher m = TOKEN_URL.matcher(line);
                 if (!m.find()) m = anyUrl.matcher(line);
                 if (m.find()) {
@@ -291,9 +294,13 @@ public final class EngineManager {
                 BootLogFeed.fail("③ token 捕获超时（180s 预算用尽）");
                 throw new Exception("180s 内未捕获 token URL（超时）");
             }
-            // 端口探测 90s（250ms 间隔）
+            // 端口探测 90s（250ms 间隔）；v0.5.11 探测可见化：每 10s 一行探测日志
+            //（node 内部黑箱期——pnpm 插件核对/冷探活 npmmirror——实测 5s~150s+ 方差全在此，
+            // 探测本身可见化治"看不见内部"）
             long pDeadline = System.currentTimeMillis() + PORT_PROBE_MS;
             boolean up = false;
+            long lastProbeLog = System.currentTimeMillis();
+            int attempts = 0;
             while (running && System.currentTimeMillis() < pDeadline) {
                 java.net.Socket s = new java.net.Socket();
                 try {
@@ -304,18 +311,26 @@ public final class EngineManager {
                 } finally {
                     try { s.close(); } catch (Exception ignore) {}
                 }
+                attempts++;
+                long now = System.currentTimeMillis();
+                if (now - lastProbeLog >= 10_000) {
+                    BootLogFeed.log("INFO", "端口未应答 (attempt " + attempts
+                            + ", " + ((now - pDeadline + PORT_PROBE_MS) / 1000)
+                            + "s)——node 内部启动中（插件核对/冷探活，可达 150s）");
+                    lastProbeLog = now;
+                }
                 Thread.sleep(250);
             }
             if (running && !up) {
-                BootLogFeed.fail("④ 端口 3090 连通失败（90s 预算）");
+                BootLogFeed.fail("④ 端口 3090 连通失败（90s 预算，attempts=" + attempts + "）");
                 throw new Exception("token 已出但 90s 内端口 3090 未连通");
             }
-            BootLogFeed.ok("④ 端口 3090 连通（引擎应答正常）");
+            BootLogFeed.ok("④ 端口 3090 连通（引擎应答正常，attempts=" + attempts + "）");
             EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
                     + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
             BootLogFeed.ok("⑤ 引擎就绪（总耗时 "
                     + (System.currentTimeMillis() - startedAt) / 1000 + "s，pid=" + pid + "）");
-            BootLogFeed.feedFromEngineLog(ctx); // 真日志尾部 20 行混排
+            // v0.5.11：stdout 已实时进流（RAW），成功路径不再重复 feed 尾部 20 行
             persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
