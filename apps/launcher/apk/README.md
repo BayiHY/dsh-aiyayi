@@ -39,6 +39,7 @@ DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎�
 | v0.5.1 | 指纹修复（压缩流锚点）+ verify 进度 + 权限/日志 + 悬浮全撤 + 面板 scheme 入口 | 4.47 MB |
 | v0.5.2 | 读屏之眼（AiyayiA11yService）+ 桥 16 工具对表 + 完成判据修复（Bug1/Bug2 同根） | 4.49 MB |
 | v0.5.3 | 朗读开错门修复（target=runtime）+ OAuth 假过期 + 配对超时/可见性 | 4.49 MB |
+| v0.5.4 | 配对弹窗 setView 断链修复（lead 读屏靶心）+ 环境未运行插页 | 4.49 MB |
 | v0.5.0-alpha | **环境自举 A 批**：检测 DSH-Go → 流式 sha256 校验直取 rootfs → 解包落位 → proot 拉起自家引擎 3090/面板 3091 | 4.47 MB |
 
 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
@@ -355,6 +356,23 @@ ALL-GREEN + 桥动词对表 16/16；无障碍真机行为/迁移迁移效果等�
 验证深度：静态三绿 + dex ALL-GREEN（新文案串全在、老误导文案"请重试或用密码登录/
 码或端口不对"零残留）；运行位双端点模式实测（无 target=45973 现行为、target=runtime
 如实报未拉起）。真机配对/授权/朗读全链等装机复测。
+
+## v0.5.4：配对弹窗靶心修复 + 环境插页（2026-11-29，lead 亲读屏定靶）
+
+1. **配对弹窗输入框不渲染（靶心实修）**：lead 亲读屏坐实"标题+按钮正常、两输入框位置
+   空白"。代码对照（v0.4.3→v0.5.3 全代）实锤：**`dlg.setView(box)` 从第一天起就漏调**——
+   `AlertDialog.Builder.create()` 无 view，弹窗=标题+按钮+空白区，两个 EditText 从未进过
+   视图树；"码或端口不对"=空白提交的空值校验。一行补上 `dlg.setView(box)`，v0.5.3 的
+   弹窗文案/行内校验/1 分钟有效期提示从此真正可见。教训：裸 `create()`+`setButton` 的
+   AlertDialog 不带 setView 就是空壳，以后弹窗先问"view 挂哪了"。
+2. **环境未运行插页（覆盖装/杀进程后引导，不自动拉）**：onCreate 检测 rootfs 已就位但
+   3090 不可达且 EngineManager 未在跑 → 「自家环境未运行」插页（说明+「拉起环境」明显
+   按钮+失败原因行内显示+「先回主面板」退路）。拉起走 EngineManager.start（运行时就位，
+   流量 0），完成自动进面板。EngineManager.rootfsDir 改 public（插页复用）。
+
+OAuth harvest 日志驱动修复：等 adb-pair-urgent 取证回传后另行处理（本批不动，不瞎猜字段
+形态）。验证深度：静态三绿 + dex ALL-GREEN（setView 方法引用在、插页文案全在）；弹窗
+真机渲染等装机复测。
 
 ### v0.3.2 候选
 - Custom Tab 深链回调 OAuth（省轮询）；

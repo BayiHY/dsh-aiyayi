@@ -258,7 +258,7 @@ public final class EngineManager {
         proc = null; pid = -1; token = null; baseUrl = null;
     }
 
-    static File rootfsDir(Context ctx) {
+    public static File rootfsDir(Context ctx) {
         return new File(ctx.getFilesDir(), RuntimeExtractor.RUNTIME_DIR + "/" + RuntimeExtractor.ROOTFS_DIR);
     }
 

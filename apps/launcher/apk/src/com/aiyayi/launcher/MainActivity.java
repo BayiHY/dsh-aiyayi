@@ -139,15 +139,125 @@ public class MainActivity extends Activity {
         requestLegacyStorage(); // v0.5.1：首启主动要存储权限（EngineLog/黑匣子 Download 落点）
 
         // v0.5.0 环境自举：首次启动（无 rootfs）先进自举引导页，用户点按钮才开跑；
-        // 已就绪（rootfs.version 在）→ 直接走原 3081 面板加载。
+        // 已就绪（rootfs.version 在）→ 检查引擎活性：3090 没跑（覆盖装/杀进程后常态）
+        // 给「拉起环境」明显插页（v0.5.4：不自动拉，用户点按钮才开跑）。
         if (!RuntimeExtractor.isInstalled(getFilesDir())) {
             buildBootstrapHome();
             runProbe();
             return;
         }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean up = engineUp();
+                if (up || EngineManager.isRunning()) return; // 活着/正在拉：不打扰
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { if (!isFinishing()) showEngineDown(); }
+                });
+            }
+        }, "aiyayi-engine-check").start();
 
         if (savedInstanceState != null) mWebView.restoreState(savedInstanceState);
         else mWebView.loadUrl(panelUrl());
+    }
+
+    /** 3090 引擎可达性（401/200 均算活）。 */
+    private static boolean engineUp() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:3090/").openConnection();
+            c.setConnectTimeout(1200);
+            c.setReadTimeout(1200);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200 || code == 401;
+        } catch (Exception e) { return false; }
+    }
+
+    /** v0.5.4：环境未运行插页（运行时就位，只差拉起——明显按钮，不自动拉）。 */
+    private void showEngineDown() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(android.view.Gravity.CENTER);
+        page.setBackgroundColor(Color.parseColor("#141414"));
+        int p = dp(24);
+        page.setPadding(p, p, p, p);
+
+        TextView title = new TextView(this);
+        title.setText("自家环境未运行");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(android.view.Gravity.CENTER);
+        page.addView(title);
+
+        TextView msg = new TextView(this);
+        msg.setText("引擎（127.0.0.1:3090）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
+        msg.setTextColor(Color.parseColor("#AAAAAA"));
+        msg.setTextSize(13);
+        msg.setGravity(android.view.Gravity.CENTER);
+        msg.setPadding(0, dp(10), 0, dp(16));
+        page.addView(msg);
+
+        final Button go = new Button(this);
+        go.setText("拉起环境");
+        go.setTextColor(Color.WHITE);
+        go.setTextSize(15);
+        go.setPadding(0, dp(12), 0, dp(12));
+        page.addView(go, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        final TextView st = new TextView(this);
+        st.setTextColor(Color.parseColor("#FF5C5C"));
+        st.setTextSize(12);
+        st.setGravity(android.view.Gravity.CENTER);
+        st.setPadding(0, dp(10), 0, 0);
+        page.addView(st);
+
+        Button back = new Button(this);
+        back.setText("先回主面板");
+        back.setTextColor(Color.parseColor("#AAAAAA"));
+        back.setTextSize(12);
+        back.setBackgroundColor(Color.TRANSPARENT);
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                FrameLayout root = new FrameLayout(MainActivity.this);
+                root.addView(mWebView);
+                root.addView(mErrorView);
+                setContentView(root);
+                mWebView.loadUrl(panelUrl());
+            }
+        });
+        page.addView(back);
+
+        go.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                go.setEnabled(false);
+                st.setTextColor(Color.parseColor("#DDDDDD"));
+                st.setText("拉起中…（完成自动进面板；失败原因会显示在这里）");
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            EngineManager.start(MainActivity.this,
+                                    EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                            EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() { switchToPanelAfterBoot(); }
+                            });
+                        } catch (final Exception e) {
+                            EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    go.setEnabled(true);
+                                    st.setTextColor(Color.parseColor("#FF5C5C"));
+                                    st.setText("✗ 拉起失败：" + e.getMessage());
+                                }
+                            });
+                        }
+                    }
+                }, "aiyayi-relaunch").start();
+            }
+        });
+        setContentView(page);
     }
 
     /** 自举引导页（v0.5.0）：检测 DSH-Go → 展示状态 → 用户主动点「拉起环境」才开跑（绝不静默自动）。 */

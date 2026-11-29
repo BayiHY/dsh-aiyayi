@@ -211,6 +211,10 @@ public class AdbActivity extends Activity {
         box.addView(addr);
         box.addView(code);
         box.addView(inlineErr);
+        // v0.5.4 靶心实修【lead 亲读屏+代码对照坐实】：dlg.setView(box) 从 v0.4.3 起就漏调
+        // ——弹窗=create() 无 view=标题+按钮+空白区，输入框从未显示过（用户"没有输入码的
+        // 地方"即此）。一行补上，两个 EditText 才真正进弹窗视图树。
+        dlg.setView(box);
         dlg.setButton(android.app.AlertDialog.BUTTON_POSITIVE, "配对",
                 new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
