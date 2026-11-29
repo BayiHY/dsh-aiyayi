@@ -331,6 +331,8 @@ public class MainActivity extends Activity {
 
     private TextView bootTerm;          // 终端风日志区
     private android.widget.ScrollView bootTermScroll;
+    private TextView bootElapsed;       // v0.5.10：顶部常驻读秒行
+    private long relaunchT0 = 0;        // 读秒起点
     private volatile boolean relaunchTickerOn = false;
 
     private void doRelaunch(final Button go, final TextView st) {
@@ -340,10 +342,15 @@ public class MainActivity extends Activity {
         BootLogFeed.stage("拉起流程开始（用户点击「拉起环境」）");
         BootLogFeed.feedFromEngineLog(this); // 上一段真日志尾部 20 行打底
         buildTerminalIntoPage((LinearLayout) st.getParent());
+        relaunchT0 = System.currentTimeMillis();
         relaunchTickerOn = true;
         final Runnable ticker = new Runnable() {
             @Override public void run() {
                 refreshTerminal();
+                // v0.5.10：读秒常驻行（完成时定格——relaunchTickerOn=false 后不再刷新）
+                if (bootElapsed != null) {
+                    bootElapsed.setText("已用时 " + (System.currentTimeMillis() - relaunchT0) / 1000 + "s");
+                }
                 if (!isFinishing() && relaunchTickerOn) {
                     bootTerm.postDelayed(this, 500);
                 }
@@ -377,6 +384,17 @@ public class MainActivity extends Activity {
     /** v0.5.7：把终端风日志区插进插页（st 位置），深底/等宽/绿字，可上滑自动滚底。 */
     private void buildTerminalIntoPage(LinearLayout page) {
         if (bootTerm != null && bootTerm.getParent() != null) return; // 已在
+        bootElapsed = new TextView(this);
+        bootElapsed.setTypeface(android.graphics.Typeface.MONOSPACE);
+        bootElapsed.setTextSize(11);
+        bootElapsed.setTextColor(Color.parseColor("#7FE39B")); // 淡绿（淡色系）
+        bootElapsed.setBackgroundColor(Color.parseColor("#0A0F0A"));
+        bootElapsed.setPadding(dp(8), dp(4), dp(8), dp(2));
+        bootElapsed.setText("已用时 0s");
+        LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ep.bottomMargin = 0;
+        page.addView(bootElapsed, page.getChildCount() - 1, ep); // 终端区上方
         bootTermScroll = new android.widget.ScrollView(this);
         bootTermScroll.setVerticalScrollBarEnabled(true);
         bootTerm = new TextView(this);
@@ -403,6 +421,16 @@ public class MainActivity extends Activity {
         for (String l : lines) {
             sb.append(l).append('\n');
             if (l.contains("[FAIL]")) lastFail = l;
+        }
+        // v0.5.10 静默期心跳：>5s 无新事件时插淡色等待行（只渲染不落盘，防日志膨胀）；
+        // node 冷探活那种 150s 长沉默让等待期"活着"。
+        long last = BootLogFeed.lastEventAt();
+        if (last > 0 && relaunchTickerOn) {
+            long silence = System.currentTimeMillis() - last;
+            if (silence > 5000) {
+                sb.append("[+").append(silence / 1000)
+                  .append("s] 等待中…（无新事件；node 冷探活可达 150s，属正常）\n");
+            }
         }
         if (lastFail != null) {
             sb.insert(0, lastFail + "\n↑ 最近失败（详情见下方时序）\n\n");

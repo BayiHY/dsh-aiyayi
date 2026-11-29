@@ -55,7 +55,13 @@ public final class BootLogFeed {
      *  v0.5.7 合规层【李浩点名，单一闸门】：写入前统一脱敏——token/secret 值只留
      *  前 4 后 3 字符中间 ***。消费端（APP 日志区/面板 /api/boot_log）不做二次脱敏，
      *  流里保证无明文凭据。 */
+    private static volatile long lastEventAt = 0; // 静默期心跳判定（UI 层用，不落盘）
+
+    /** 最后事件时刻（epoch ms）；0=尚无事件。 */
+    public static long lastEventAt() { return lastEventAt; }
+
     public static void log(String level, String text) {
+        lastEventAt = System.currentTimeMillis();
         Line l = new Line(fmt.format(new Date()), level, scrub(text));
         synchronized (LOCK) {
             LINES.add(l);
@@ -166,6 +172,7 @@ public final class BootLogFeed {
     /** 开新一段拉起日志（清空上一段，保持"本次拉起"的阅读焦点）。 */
     public static void resetSession() {
         synchronized (LOCK) { LINES.clear(); }
+        lastEventAt = 0;
         try {
             if (sinkFile != null) sinkFile.delete();
             init(null); // 重建空文件（ctx 可空：只用 sinkFile 路径）
