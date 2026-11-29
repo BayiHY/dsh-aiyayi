@@ -35,22 +35,66 @@ public final class BootLogFeed {
 
     private static final Object LOCK = new Object();
     private static final List<Line> LINES = new ArrayList<>();
-    private static File sinkFile; // 面板侧读的 jsonl
     private static SimpleDateFormat fmt =
             new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
 
     private BootLogFeed() {}
 
+    // ==================== v0.5.16 写入链根修（终验落第二格：jsonl 两版修复仍零落盘） ====================
+    // 【诊断】病灶不在 scrub（修两版没治好）——断点在写入端发起之前：init 静默吞异常
+    // （路径错/权限拒都无声）、log() 无 Throwable 兜底（单点异常弄死调用线程）。
+    // 三层：①首行无条件先写（链活/没启动当场区分）；②log 全链 catch Throwable 降级
+    // 内存流+Log.e；③路径自证（探针文件）+失败改道 app-specific external，面板双源读。
+
+    private static volatile File sinkFile;      // 主落点（Download）或替代落点（app-specific）
+    private static volatile boolean sinkIsAppSpecific = false;
+
     public static void init(Context ctx) {
+        // ③ 路径自证：Download 先探针（mkdirs+写 probe.txt+删），拒则改道 app-specific
+        File dlDir = new File(android.os.Environment
+                .getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS), "DSH-Go");
+        boolean dlOk = probeWritable(dlDir);
+        if (dlOk) {
+            sinkFile = new File(dlDir, "boot-log.jsonl");
+            sinkIsAppSpecific = false;
+        } else {
+            File altDir = ctx.getExternalFilesDir(null);
+            if (altDir == null) altDir = ctx.getFilesDir();
+            if (!altDir.exists()) altDir.mkdirs();
+            sinkFile = new File(altDir, "boot-log.jsonl");
+            sinkIsAppSpecific = true;
+            android.util.Log.e("BootLogFeed",
+                    "Download/DSH-Go 探针失败（scoped storage 拒），改道 app-specific："
+                            + altDir.getAbsolutePath());
+        }
+        // ① 首行无条件先写：文件存在=链活只是后续断；不存在=链根本没启动
         try {
-            File dir = new File(android.os.Environment
-                    .getExternalStoragePublicDirectory(
-                            android.os.Environment.DIRECTORY_DOWNLOADS), "DSH-Go");
-            if (!dir.exists()) dir.mkdirs();
-            sinkFile = new File(dir, "boot-log.jsonl");
             if (!sinkFile.exists()) sinkFile.createNewFile();
-        } catch (Exception e) {
-            sinkFile = null;
+            java.io.FileOutputStream o = new java.io.FileOutputStream(sinkFile, true);
+            o.write((Json.write(map("t", "init", "phase", "boot",
+                    "sink", sinkIsAppSpecific ? "app-specific" : "download",
+                    "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
+            o.close();
+        } catch (Throwable t) {
+            // 首行失败=写入链死，打系统日志（Log.e）绝不静默
+            android.util.Log.e("BootLogFeed", "init 首行写入失败 sink="
+                    + sinkFile.getAbsolutePath(), t);
+        }
+    }
+
+    /** 路径写权限探针：mkdirs+写 probe.txt 一行+删。 */
+    private static boolean probeWritable(File dir) {
+        try {
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File probe = new File(dir, "probe.txt");
+            java.io.FileOutputStream o = new java.io.FileOutputStream(probe);
+            o.write("probe".getBytes("UTF-8"));
+            o.close();
+            probe.delete();
+            return true;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
@@ -79,33 +123,53 @@ public final class BootLogFeed {
     public static long lastEventAt() { return lastEventAt; }
 
     public static void log(String level, String text) {
-        lastEventAt = System.currentTimeMillis();
-        long t0 = System.currentTimeMillis();
-        String safe = scrubDisabled ? text : timedScrub(text);
-        if (safe == null) { // 看门狗熔断返回
-            safe = "[MASK-FAILED] " + text; // 本行放行原文+标记（安全/可用权衡记录在案）
-            scrubDisabled = true;
-            safe = safe.length() > 2000 ? safe.substring(0, 2000) + "…" : safe;
-        }
-        Line l = new Line(fmt.format(new Date()), level, safe);
-        synchronized (LOCK) {
-            LINES.add(l);
-            if (LINES.size() > 500) LINES.remove(0); // 防爆内存
-        }
+        // ② v0.5.16：log 全链 catch Throwable——任何单点异常降级内存流+Log.e 全栈，
+        // 绝不许弄死调用线程（两版修 scrub 的教训：真正死掉的是线程本身）。
         try {
-            if (sinkFile != null) {
-                java.io.FileOutputStream o = new java.io.FileOutputStream(sinkFile, true);
-                String rec = Json.write(map("ts", l.ts, "level", l.level, "text", l.text)) + "\n";
-                o.write(rec.getBytes("UTF-8"));
-                o.close();
+            lastEventAt = System.currentTimeMillis();
+            long t0 = System.currentTimeMillis();
+            String safe = scrubDisabled ? text : timedScrub(text);
+            if (safe == null) { // 看门狗熔断返回
+                safe = "[MASK-FAILED] " + text; // 本行放行原文+标记（安全/可用权衡记录在案）
+                scrubDisabled = true;
+                safe = safe.length() > 2000 ? safe.substring(0, 2000) + "…" : safe;
             }
-        } catch (Exception ignore) {}
-        long cost = System.currentTimeMillis() - t0;
-        if (cost > 50 && !scrubDisabled) { // 看门狗：本行虽完成但超预算，后续熔断
-            scrubDisabled = true;
-            LINES.add(new Line(fmt.format(new Date()), "INFO",
-                    "[MASK-FAILED] scrub 耗时 " + cost + "ms 超预算 50ms——本会话熔断正则，"
-                            + "后续行放行原文（宁可漏脱敏不卡死主流程）"));
+            Line l = new Line(fmt.format(new Date()), level, safe);
+            synchronized (LOCK) {
+                LINES.add(l);
+                if (LINES.size() > 500) LINES.remove(0); // 防爆内存
+            }
+            File sf = sinkFile; // 提到外层：catch 里可引用
+            try {
+                if (sf != null) {
+                    java.io.FileOutputStream o = new java.io.FileOutputStream(sf, true);
+                    String rec = Json.write(map("ts", l.ts, "level", l.level, "text", l.text)) + "\n";
+                    o.write(rec.getBytes("UTF-8"));
+                    o.close();
+                }
+            } catch (Throwable dt) {
+                android.util.Log.e("BootLogFeed", "jsonl 写失败（内存流不受影响）sink="
+                        + (sf == null ? "null" : sf.getAbsolutePath()), dt);
+            }
+            long cost = System.currentTimeMillis() - t0;
+            if (cost > 50 && !scrubDisabled) { // 看门狗：本行虽完成但超预算，后续熔断
+                scrubDisabled = true;
+                Line m = new Line(fmt.format(new Date()), "INFO",
+                        "[MASK-FAILED] scrub 耗时 " + cost + "ms 超预算 50ms——本会话熔断正则，"
+                                + "后续行放行原文（宁可漏脱敏不卡死主流程）");
+                synchronized (LOCK) { LINES.add(m); }
+            }
+        } catch (Throwable fatal) {
+            // 全链兜底：脱敏/构造/内存操作任何异常都只降级，绝不向外抛
+            android.util.Log.e("BootLogFeed", "log() Throwable（降级内存流）level=" + level, fatal);
+            try {
+                synchronized (LOCK) {
+                    LINES.add(new Line(fmt.format(new Date()), level,
+                            text == null ? "" : text.length() > 500
+                                    ? text.substring(0, 500) + "…" : text));
+                    if (LINES.size() > 500) LINES.remove(0);
+                }
+            } catch (Throwable ignore) {}
         }
     }
 

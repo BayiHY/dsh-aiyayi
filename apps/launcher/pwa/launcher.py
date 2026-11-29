@@ -741,23 +741,35 @@ ENGINE_CMD_EXAMPLES = [
 
 
 def api_boot_log():
-    """v0.5.7：APP 拉起链事件流（Download/DSH-Go/boot-log.jsonl，APK BootLogFeed 双写）。
-    面板控制台围观用：终端深色系渲染，与 APP 内日志区同款风格。"""
-    path = "/sdcard/Download/DSH-Go/boot-log.jsonl"
+    """v0.5.7：APP 拉起链事件流（BootLogFeed 双写）。v0.5.16 双源读：
+    Download/DSH-Go/boot-log.jsonl 优先；scoped storage 拒写时 APK 改道
+    app-specific external（/storage/emulated/0/Android/data/com.aiyayi.launcher/files/
+    boot-log.jsonl，proot 同样可读）——两处都试，谁有读谁。"""
+    candidates = [
+        "/sdcard/Download/DSH-Go/boot-log.jsonl",
+        "/storage/emulated/0/Android/data/com.aiyayi.launcher/files/boot-log.jsonl",
+    ]
     events = []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    events.append(json.loads(line))
-                except Exception:
-                    events.append({"ts": "?", "level": "RAW", "text": line[:120]})
-    except OSError as exc:
-        return {"ok": False, "error": f"boot-log.jsonl 读不到（{exc}）", "events": []}
-    return {"ok": True, "count": len(events), "events": events[-200:]}
+    used = None
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        events.append(json.loads(line))
+                    except Exception:
+                        events.append({"ts": "?", "level": "RAW", "text": line[:120]})
+            used = path
+            break
+    except OSError:
+        continue
+    if used is None:
+        return {"ok": False, "error": "boot-log.jsonl 两处都读不到（Download + app-specific）",
+                "events": []}
+    return {"ok": True, "count": len(events), "source": used, "events": events[-200:]}
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
 
     target=runtime（v0.5.3 案1）：优先返回"拉起环境创建的新实例"（面板文件账 instance.pid
