@@ -254,7 +254,7 @@ public class AccountActivity extends Activity {
         // v0.4.1 主通路：OAuthWebActivity 从官方页 localStorage 收割 token（qr/status 已证
         // 不可用——fresh qrId 也回 expired，网页版也不消费该端点）。
         String tokenJson = data == null ? null : data.getStringExtra("tokenJson");
-        if (tokenJson != null && tokenJson.contains("accessToken")) {
+        if (tokenJson != null && tokenJson.contains("accessToken") && !tokenJson.contains("\"a\":null")) {
             try {
                 Object o = Json.parse(tokenJson);
                 Map<?, ?> m = o instanceof Map ? (Map<?, ?>) o : new java.util.LinkedHashMap();
@@ -270,9 +270,15 @@ public class AccountActivity extends Activity {
                 OauthDebug.log(this, "harvest-parse-fail", tokenJson);
             }
         }
-        // 退路：没拿到 token（老版本 WebView/时序差异）——走 qr/status 轮询观察（日志继续取证）
+        // v0.5.3 案2：授权页回传 RESULT_OK=已落到官方终态页（qr-complete//app）——
+        // 此时就算没拿到 token 也绝不判"二维码过期"（harvest 空是读取时机问题，不是码过期）。
+        if (resultCode == RESULT_OK && oauthQrId != null) {
+            showAuthError("授权已完成，但令牌未获取到（请在 dsh.r2049.cn 网页端确认登录后重试；日志已记录）");
+            return;
+        }
+        // 退路：RESULT_CANCELED（用户返回）且确有 qrId——走 qr/status 轮询观察（日志继续取证）
         if (oauthQrId == null) {
-            showAuthError("授权完成但未取得登录态，请重试");
+            showAuthError("授权未完成，请重试");
             return;
         }
         pollOauth(oauthQrId, false);

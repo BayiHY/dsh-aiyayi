@@ -28,6 +28,7 @@ public class AdbActivity extends Activity {
     private static final int SUB = Color.parseColor("#8A93A6");
     private static final int GREEN = Color.parseColor("#3DDC84");
     private static final int RED = Color.parseColor("#FF5C5C");
+    private static final int ACCENT = Color.parseColor("#4C8DFF");
 
     private TextView adbStatus;
     private TextView adbPairMsg;
@@ -117,28 +118,28 @@ public class AdbActivity extends Activity {
         adbPairMsg.setTextSize(12);
         adbPairMsg.setPadding(0, dp(2), 0, 0);
         adbPairMsg.setVisibility(View.GONE);
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        // v0.5.3 案3：配对提级为显式主按钮（用户实测没找到它），一键连接放次行
         Button pairBtn = new Button(this);
-        pairBtn.setText("配对");
+        pairBtn.setText("① 配对新设备（先点这里）");
         pairBtn.setTextColor(Color.WHITE);
-        pairBtn.setTextSize(12);
-        pairBtn.setPadding(dp(10), 0, dp(10), 0);
+        pairBtn.setTextSize(13);
+        pairBtn.setPadding(0, dp(10), 0, dp(10));
+        pairBtn.setBackground(square(ACCENT, dp(6)));
         pairBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showPairDialog(); }
         });
+        card.addView(pairBtn);
         Button connBtn = new Button(this);
-        connBtn.setText("一键连接");
-        connBtn.setTextColor(Color.WHITE);
+        connBtn.setText("② 一键连接");
+        connBtn.setTextColor(FG);
         connBtn.setTextSize(12);
-        connBtn.setPadding(dp(10), 0, dp(10), 0);
+        connBtn.setPadding(0, dp(8), 0, dp(8));
+        connBtn.setBackground(square(CARD, dp(6)));
         connBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { adbConnect(); }
         });
-        row.addView(pairBtn);
-        row.addView(connBtn);
-        card.addView(row);
+        card.addView(connBtn);
         card.addView(adbPairMsg);
 
         adbAuto = new android.widget.Switch(this);
@@ -181,7 +182,7 @@ public class AdbActivity extends Activity {
         return card;
     }
 
-    /** 配对弹窗：地址(IP:配对端口，可只填端口走 mDNS)+6 位码，后台线程跑 pair。 */
+    /** 配对弹窗（v0.5.3 案3 重写）：说明文案 + 1 分钟有效期提示 + 空值行内校验。 */
     private void showPairDialog() {
         final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this).create();
         dlg.setTitle("ADB 配对");
@@ -189,28 +190,60 @@ public class AdbActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int p = dp(16);
         box.setPadding(p, dp(8), p, 0);
+
+        TextView guide = new TextView(this);
+        guide.setText("手机上打开 开发者选项 → 无线调试 → 使用配对码配对设备，把显示的 IP、配对端口和 6 位码填到下面（配对码 1 分钟有效，过期重取）。");
+        guide.setTextColor(SUB);
+        guide.setTextSize(11);
+        guide.setPadding(0, 0, 0, dp(6));
+        box.addView(guide);
+
         final android.widget.EditText addr = new android.widget.EditText(this);
-        addr.setHint("手机 IP:配对端口（留空自动发现）");
+        addr.setHint("IP:配对端口（如 192.168.0.106:38123）");
         addr.setSingleLine(true);
         final android.widget.EditText code = new android.widget.EditText(this);
         code.setHint("6 位配对码");
         code.setSingleLine(true);
+        final TextView inlineErr = new TextView(this);
+        inlineErr.setTextColor(RED);
+        inlineErr.setTextSize(11);
+        inlineErr.setVisibility(View.GONE);
         box.addView(addr);
         box.addView(code);
+        box.addView(inlineErr);
         dlg.setButton(android.app.AlertDialog.BUTTON_POSITIVE, "配对",
                 new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
                         final String a = addr.getText().toString().trim();
                         final String c = code.getText().toString().trim();
+                        // 空值/格式行内提示（v0.5.3：不再把空值甩给底层报"码不对"）
+                        if (c.isEmpty() || !c.matches("\\d{6}")) {
+                            inlineErr.setText("请输入 6 位数字配对码");
+                            inlineErr.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        if (a.isEmpty()) {
+                            inlineErr.setText("请填 IP:配对端口（无线调试弹窗里显示的地址）");
+                            inlineErr.setVisibility(View.VISIBLE);
+                            return;
+                        }
                         String host = a;
                         Integer port = null;
                         if (a.contains(":")) {
                             int i = a.lastIndexOf(':');
                             try { port = Integer.valueOf(a.substring(i + 1)); } catch (Exception ig) {}
                             host = a.substring(0, i);
-                        } else if (!a.isEmpty()) {
-                            try { port = Integer.valueOf(a); host = null; } catch (Exception ig) {}
+                        } else {
+                            inlineErr.setText("地址格式：IP:配对端口（两段都要填）");
+                            inlineErr.setVisibility(View.VISIBLE);
+                            return;
                         }
+                        if (port == null || port <= 0) {
+                            inlineErr.setText("端口无效（配对端口与主端口不同，以弹窗显示为准）");
+                            inlineErr.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        inlineErr.setVisibility(View.GONE);
                         pairInBackground(host, port, c);
                     }
                 });
@@ -222,7 +255,7 @@ public class AdbActivity extends Activity {
     private void pairInBackground(final String host, final Integer port, final String code) {
         final AdbManager m = AdbKeepService.sharedAdb;
         if (m == null) { setPairMsg("服务未运行：稍候重试", false); return; }
-        setPairMsg("配对中…", false);
+        setPairMsg("配对中…（25 秒内无响应会提示超时）", false);
         new Thread(new Runnable() {
             @Override public void run() {
                 final boolean ok = m.pair(code, host, port);
@@ -236,8 +269,10 @@ public class AdbActivity extends Activity {
                             }
                             updateAdbCard();
                         } else {
-                            AdbManager.Status s = m.status();
-                            setPairMsg("配对失败：" + (s.lastError.isEmpty() ? "码或端口不对" : s.lastError), true);
+                            String why = m.pairFailReason == null ? "" : m.pairFailReason;
+                            if (why.contains("empty-code")) why = "配对码为空";
+                            else if (why.contains("bad-code-format")) why = "配对码须为 6 位数字";
+                            setPairMsg("配对失败：" + why, true);
                         }
                     }
                 });

@@ -96,23 +96,41 @@ public class OAuthWebActivity extends Activity {
         // 先导航到 /app（token 交接页），加载完成后再读
         w.loadUrl("https://dsh.r2049.cn/app");
         w.setWebViewClient(new WebViewClient() {
-            private boolean harvested = false;
-            @Override public void onPageFinished(WebView v, String u2) {
-                if (harvested) return;
-                harvested = true;
+            private int reads = 0;
+            private void readOnce(final WebView v) {
                 v.evaluateJavascript(
                     "(function(){try{var a=localStorage.getItem('dsh.remote.accessToken');"
                   + "var r=localStorage.getItem('dsh.remote.refreshToken');"
                   + "return JSON.stringify({a:a,r:r});}catch(e){return '{}'}})()",
                     new android.webkit.ValueCallback<String>() {
                         @Override public void onReceiveValue(String json) {
-                            OauthDebug.log(OAuthWebActivity.this, "harvest", json);
-                            android.content.Intent out = new android.content.Intent();
-                            out.putExtra("tokenJson", json == null ? "" : json);
-                            setResult(RESULT_OK, out);
-                            finish();
+                            OauthDebug.log(OAuthWebActivity.this, "harvest", "read" + reads + " " + json);
+                            boolean has = json != null && json.contains("accessToken")
+                                    && !json.contains("\"a\":null");
+                            if (has || reads >= 3) {
+                                // 拿到 token 或三次读完：回传（无 token 也如实回传，
+                                // 上层报"授权完成但令牌未获取"而不是误判过期）
+                                android.content.Intent out = new android.content.Intent();
+                                out.putExtra("tokenJson", json == null ? "" : json);
+                                setResult(RESULT_OK, out);
+                                finish();
+                                return;
+                            }
+                            // v0.5.3 案2：localStorage 写入可能在导航完成后仍有时序差
+                            //（前端 SPA 异步落 storage）——延迟 1.5s 二次/三次读
+                            reads++;
+                            v.postDelayed(new Runnable() {
+                                @Override public void run() { readOnce(v); }
+                            }, 1500);
                         }
                     });
+            }
+            @Override public void onPageFinished(WebView v, String u2) {
+                if (reads > 0) return; // 已在重读循环
+                reads = 1;
+                v.postDelayed(new Runnable() {
+                    @Override public void run() { readOnce(v); }
+                }, 1000); // 首读也延迟 1s：给 SPA 一拍落 storage 的余量
             }
         });
     }

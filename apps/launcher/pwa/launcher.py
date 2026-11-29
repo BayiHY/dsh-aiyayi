@@ -740,12 +740,43 @@ ENGINE_CMD_EXAMPLES = [
 ]
 
 
-def api_instance_url():
-    """「进入 DSH」与「绑定 Remote 账号」用的动态地址：从实例日志解析最新 token 拼 URL。
+def api_instance_url(target=None):
+    """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
+
+    target=runtime（v0.5.3 案1）：优先返回"拉起环境创建的新实例"（面板文件账 instance.pid
+    记 pidfile 端口 / APP 侧 EngineManager 拉起者固定 3090）——朗读按钮要的是新环境引擎页，
+    不是当前对话实例（45973）。新实例不可达时如实返回 ok=false，前端转告"新环境未拉起"。
+    无 target 时维持现行为（当前受管实例）。
 
     token 每次实例重启都会变（独立 DSH_HOME 各自生成），静态 dsh_url 裸访问只会撞 401；
     这里实时读 logs/instance.log 尾部 64KB，取最后一条 `dsh web: ...?token=...` 的 token。
     解析不到（实例没跑/日志轮转）时兜底 dsh_url，前端按 fallback 提示。"""
+    if target == "runtime":
+        # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
+        # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
+        # token。判据=日志里出现 3090 端口的 dsh web 行（新环境专用端口）。
+        try:
+            with open(LOG_FILE, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 65536))
+                tail = f.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "target": "runtime",
+                    "error": f"新环境未拉起（读不到实例日志：{exc}）"}
+        toks = []
+        for u in re.findall(r"dsh web:\s*(\S+)", tail):
+            if ":3090/" not in u and ":3090?" not in u:
+                continue
+            m = re.search(r"[?&]token=([A-Za-z0-9_.\-]+)", u)
+            if m:
+                toks.append(m.group(1))
+        if toks:
+            return {"ok": True, "target": "runtime",
+                    "url": f"http://127.0.0.1:3090/?token={toks[-1]}", "token": toks[-1],
+                    "source": "runtime-log"}
+        return {"ok": False, "target": "runtime",
+                "error": "新环境未拉起或日志无 3090 token 行（先在 APP 里点「拉起环境」）"}
     cfg = load_config()
     # base 用实例实际端口（pidfile 记账优先）——动态端口切换后 instance_url 必须跟过去
     rec = read_pidfile()
@@ -1727,7 +1758,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
             elif path == "/api/logs":
                 self._send_json(api_logs(urlparse(self.path).query))
             elif path == "/api/instance_url":
-                self._send_json(api_instance_url())
+                q = parse_qs(urlparse(self.path).query)
+                self._send_json(api_instance_url(target=q.get("target", [None])[0]))
             elif path == "/api/plugin/status":
                 self._send_json(api_plugin_status())
             elif path == "/api/plugin/check":

@@ -38,6 +38,7 @@ DSH-Go 蒸馏版的第一块拼图：自带 APK 壳 + ADB 保活模块。引擎�
 | v0.5.0-alpha | 环境自举 A 批（RuntimeExtractor/EngineManager/GuestSetup） | 4.4 MB |
 | v0.5.1 | 指纹修复（压缩流锚点）+ verify 进度 + 权限/日志 + 悬浮全撤 + 面板 scheme 入口 | 4.47 MB |
 | v0.5.2 | 读屏之眼（AiyayiA11yService）+ 桥 16 工具对表 + 完成判据修复（Bug1/Bug2 同根） | 4.49 MB |
+| v0.5.3 | 朗读开错门修复（target=runtime）+ OAuth 假过期 + 配对超时/可见性 | 4.49 MB |
 | v0.5.0-alpha | **环境自举 A 批**：检测 DSH-Go → 流式 sha256 校验直取 rootfs → 解包落位 → proot 拉起自家引擎 3090/面板 3091 | 4.47 MB |
 
 交付位置：`/sdcard/Download/DSH-Go/娅伊面板-v0.3.0.apk`（装机用这个；旧版保留对照）。
@@ -317,6 +318,43 @@ config 钉 3091 + launcher-patch AY_SKIP_SHARED_PORT_FILE 跳共享写（v0.5.1 
 交付物：娅伊面板-v0.5.2.apk（versionCode 15）；无障碍迁移命令清单
 docs/无障碍迁移命令清单-只备不执行.md（执行等李浩口令）。验证深度：静态三绿 + dex
 ALL-GREEN + 桥动词对表 16/16；无障碍真机行为/迁移迁移效果等装机实测。
+
+## v0.5.3：装机反馈修复批（2026-11-29，四案一锅端）
+
+### 案1 朗读开错门（实锤修复）
+朗读经 /api/instance_url 拿到的是当前对话实例（45973）不是新环境 3090——目标选错。修：
+- 面板 launcher.py：`/api/instance_url?target=runtime` 新分支——从实例日志找 **3090** 端口的
+  `dsh web: …?token=` 行（新环境专用端口判据），拼带 token 的 3090 地址；无 target 维持现行为；
+  新环境未拉起如实返回 `{ok:false, error:"新环境未拉起…"}`。
+- APK openReadAloud：带 `target=runtime` 请求；`ok=false` 时 **toast 如实转告**，绝不再静默
+  开错门；兜底链（WebView 当前地址/panelUrl）仅保留给网络类异常。
+
+### 案2 OAuth 假过期（实锤修复）
+完成知乎授权回到 APP 却报"二维码过期"——harvest 空/判定未认出成功形态，兜底误报。修：
+- OAuthWebActivity harvest：首读延迟 1s（给 SPA 一拍落 storage），未取到则 1.5s×3 次重读，
+  每次读落 oauth-debug.log（read1/read2/read3 带原文）；三次仍空也如实回传。
+- AccountActivity：RESULT_OK（已落官方终态页）但无 token → 报「授权已完成，但令牌未获取到
+  （请在网页端确认登录后重试；日志已记录）」，**绝不判 expired**；qr/status 轮询只保留给
+  用户主动取消（RESULT_CANCELED）场景。
+
+### 案3 配对不可用（bytecode 实锤修复）
+用户点「配对」报"配对码或端口不对"且"没有输入码的地方"。bytecode 级实锤：libadb-android
+`PairingConnectionCtx.start()`（client Role）建 `new Socket(host, port)` **无连接超时**——
+地址不可达时无限阻塞（UI 永远"配对中"）。修三层：
+- AdbManager.pair：整体包 25s 守护线程（超时弃线留守并如实报 pairing-timeout）；失败原因
+  语义化（pairFailReason：empty-code / bad-code-format / pairing-timeout / 库异常原文），
+  UI 不再统一猜"码或端口不对"。
+- AdbActivity 弹窗重写：说明文案（开发者选项→无线调试→使用配对码配对设备）+「配对码
+  1 分钟有效」提示 + 空值/格式/端口无效行内校验（不再甩底层报错）。
+- 按钮提级：「① 配对新设备（先点这里）」主按钮 +「② 一键连接」次按钮，两步显式引导。
+
+### 案4 连接不可用（待诊）
+与案3 同根概率高（未配对时一键连接守门拒绝是设计行为；配对修好后才能验真连接链路）。
+等下一轮用户反馈。
+
+验证深度：静态三绿 + dex ALL-GREEN（新文案串全在、老误导文案"请重试或用密码登录/
+码或端口不对"零残留）；运行位双端点模式实测（无 target=45973 现行为、target=runtime
+如实报未拉起）。真机配对/授权/朗读全链等装机复测。
 
 ### v0.3.2 候选
 - Custom Tab 深链回调 OAuth（省轮询）；

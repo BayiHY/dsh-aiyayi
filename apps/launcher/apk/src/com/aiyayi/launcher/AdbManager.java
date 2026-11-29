@@ -280,8 +280,19 @@ public class AdbManager {
      *  回环配对永远失败；现在显式传 host:port。 */
     public boolean pair(String code, Integer port) { return pair(code, null, port); }
 
+    /** 配对失败的可读原因（v0.5.3 案3：UI 不再统一猜"码或端口不对"）。 */
+    public volatile String pairFailReason = "";
+
     public boolean pair(String code, String host, Integer port) {
-        if (code == null || !code.matches("\\d{6}")) return false;
+        pairFailReason = "";
+        if (code == null || code.isEmpty()) {
+            pairFailReason = "empty-code";
+            return false;
+        }
+        if (!code.matches("\\d{6}")) {
+            pairFailReason = "bad-code-format";
+            return false;
+        }
         try {
             Integer target = port;
             InetAddress foundHost = null;
@@ -310,16 +321,48 @@ public class AdbManager {
             }
             String pairHost = host != null && !host.trim().isEmpty() ? host.trim()
                     : (foundHost != null ? foundHost.getHostAddress() : "127.0.0.1");
-            boolean ok = manager().pair(pairHost, target, code);
+            // v0.5.3 案3【bytecode 实锤】libadb PairingConnectionCtx.start() 建
+            // Socket(host,port) 无连接超时——地址不可达时无限阻塞（"配对中"永不返回）。
+            // 包一层守护线程：25s 仍未返回即中断并如实报错。
+            final String fHost = pairHost;
+            final int fPort = target;
+            final String fCode = code;
+            final Object[] result = new Object[]{Boolean.FALSE, ""};
+            Thread worker = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        result[0] = manager().pair(fHost, fPort, fCode);
+                    } catch (Exception e) {
+                        result[1] = e.getClass().getSimpleName()
+                                + (e.getMessage() == null ? "" : ": " + e.getMessage());
+                    }
+                    synchronized (result) { result.notifyAll(); }
+                }
+            }, "aiyayi-pair-worker");
+            synchronized (result) {
+                worker.start();
+                result.wait(25_000L);
+                if (worker.isAlive()) {
+                    // 阻塞在无超时 socket 上：中断不破 TLS 流，只能弃线留守（线程标记 daemon）
+                    worker.setDaemon(true);
+                    pairFailReason = "pairing-timeout（地址不可达或端口不对："
+                            + fHost + ":" + fPort + "）";
+                    lastStatus.lastError = pairFailReason;
+                    return false;
+                }
+            }
+            boolean ok = Boolean.TRUE.equals(result[0]);
             if (ok) {
                 try { new FileOutputStream(pairedFlag).write("ok".getBytes("UTF-8")); } catch (Exception ignore) {}
                 try { android.system.Os.chmod(pairedFlag.getPath(), 0600); } catch (Exception ignore) {}
             } else {
-                lastStatus.lastError = "pairingFailed";
+                pairFailReason = String.valueOf(result[1]).isEmpty() ? "pairingFailed" : String.valueOf(result[1]);
+                lastStatus.lastError = pairFailReason;
             }
             return ok;
         } catch (Exception e) {
-            lastStatus.lastError = "pairing:" + e.getClass().getSimpleName();
+            pairFailReason = "pairing:" + e.getClass().getSimpleName();
+            lastStatus.lastError = pairFailReason;
             return false;
         }
     }

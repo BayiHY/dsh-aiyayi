@@ -505,19 +505,21 @@ public class MainActivity extends Activity {
         mErrorView.setVisibility(View.VISIBLE);
     }
 
-    // ---------- v0.5.1 「朗读」外跳（原 v0.4.2 悬浮钮逻辑，入口改面板 scheme aiyayi://read）----------
+    // ---------- v0.5.1 「朗读」外跳（v0.5.3 案1：带 target=runtime，要的是新环境 3090）----------
 
-    /** 面板 /api/instance_url -> {ok, url(带 token 的引擎地址), token, source}；取 url 字段。 */
+    /** 面板 /api/instance_url?target=runtime -> {ok, url(带 token 的 3090 地址)} 或 ok=false（新环境未拉起）；
+     *  失败兜底：WebView 当前地址 → panelUrl()。 */
     private void openReadAloud() {
         final android.content.Context ctx = this;
         final String panel = panelUrl();
         new Thread(new Runnable() {
             @Override public void run() {
                 String url = null;
+                String apiErr = null;
                 java.net.HttpURLConnection conn = null;
                 try {
                     conn = (java.net.HttpURLConnection)
-                            new java.net.URL(panel + "api/instance_url").openConnection();
+                            new java.net.URL(panel + "api/instance_url?target=runtime").openConnection();
                     conn.setConnectTimeout(4000);
                     conn.setReadTimeout(6000);
                     int code = conn.getResponseCode();
@@ -530,17 +532,26 @@ public class MainActivity extends Activity {
                     if (in != null) in.close();
                     if (code >= 200 && code < 300) {
                         org.json.JSONObject o = new org.json.JSONObject(sb.toString());
-                        url = o.optString("url", null);
+                        if (o.optBoolean("ok")) url = o.optString("url", null);
+                        else apiErr = o.optString("error", "新环境未拉起");
                     }
-                } catch (Exception ignore) {
-                    // 兜底链②：API 失败用 WebView 当前地址
+                } catch (Exception e) {
+                    apiErr = e.getClass().getSimpleName();
                 } finally {
                     if (conn != null) try { conn.disconnect(); } catch (Exception ignore) {}
                 }
+                final String apiError = apiErr;
                 if (url == null || url.isEmpty()) {
                     final String fromApi = url;
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
+                            // 新环境未拉起：如实转告（不再悄悄开 45973——那是选错门的老 bug）
+                            if (apiError != null) {
+                                android.widget.Toast.makeText(ctx,
+                                        "朗读：新环境未拉起（" + apiError + "）",
+                                        android.widget.Toast.LENGTH_LONG).show();
+                                return;
+                            }
                             // 兜底链②：API 失败用 WebView 当前地址（WebView 方法须在 UI 线程调）
                             String u = fromApi;
                             try { if (u == null || u.isEmpty()) u = mWebView.getUrl(); } catch (Exception ignore) {}
