@@ -127,7 +127,7 @@ DEFAULT_CONFIG = {
     "remote_hosts": [],
 }
 
-START_LOCK = threading.Lock()
+START_LOCK = threading.RLock()  # 2026-11-29 panel-fix：改 RLock 修 _plugin_worker 外锁嵌套 api_stop/api_start 的非重入自死锁
 ACTIVE_PROCS = {}  # pid -> Popen（用于收尸 reaping；launcher 重启后为空也能靠 /proc 兜底）
 
 
@@ -2242,7 +2242,7 @@ async function act(url){
 $('btnStart').onclick = () => act('/api/start');
 $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
-  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
+  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
 };
 $('btnDsh').onclick = async (e) => {
