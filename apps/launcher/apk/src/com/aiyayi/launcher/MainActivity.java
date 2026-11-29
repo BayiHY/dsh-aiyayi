@@ -7,6 +7,7 @@ import android.graphics.Typeface;
 import android.os.Build;
 import android.content.Intent;
 import android.os.Bundle;
+import java.io.File;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -208,6 +209,19 @@ public class MainActivity extends Activity {
                     });
                     return;
                 }
+                // vc44 ④：首启自动拉起一次性用完后，非首启场景走用户开关（默认关）——
+                // 开=环境死时也自动替用户点（autoTapRelaunch），关=插页等用户手点。
+                // 开关本体在 3091 控制页设置区（launcher.py PAGE，经 /api/config 落盘，
+                // APP 侧读 config 同款 panel-port.json 目录文件）。
+                if (autoRelaunchEnabled()) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { if (!isFinishing()) showEngineDown(); }
+                    });
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { autoTapRelaunch(); }
+                    });
+                    return;
+                }
                 runOnUiThread(new Runnable() {
                     @Override public void run() { if (!isFinishing()) showEngineDown(); }
                 });
@@ -236,6 +250,19 @@ public class MainActivity extends Activity {
     private static final String K_AUTOLAUNCH_VER = "autoLaunchDoneVer";
 
     /** 本次安装后首启判定：包 versionCode 与标记不一致=新装/升级后首启。 */
+    /** vc44 ④：自动拉起开关（默认关）——读 3091 面板 config.json 的 auto_relaunch
+     *  键（面板设置区写 /api/config 落盘；APP 侧经 runtime pidfile 同款 rootfs 内路径读）。
+     *  读不到/解析失败=关（安全侧）。 */
+    private boolean autoRelaunchEnabled() {
+        try {
+            File f = new File(getFilesDir(),
+                    "runtime/rootfs/root/workspace/aiyayi-launcher/config.json");
+            if (!f.isFile()) return false;
+            String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+            return new org.json.JSONObject(s).optBoolean("auto_relaunch", false);
+        } catch (Exception e) { return false; }
+    }
+
     private boolean isFirstLaunchAfterInstall() {
         try {
             android.content.SharedPreferences p = getSharedPreferences("engine", MODE_PRIVATE);

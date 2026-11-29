@@ -1159,6 +1159,8 @@ def _mig_detect_instances():
         if name.startswith(".dsh"):
             p = os.path.join("/root", name)
             if os.path.isdir(p):
+                if SELF_MODE and p == SELF_HOME:
+                    continue  # vc44 ②：自家环境不是可迁移实例（迁移=老世界→新世界单程票）
                 homes.append(p)
     # 引擎进程 cmdline 扫描（bin.js 标识 + --port 参数；纯元数据）
     ports = set()
@@ -1599,10 +1601,22 @@ def api_engine_status():
             s["step"] = "已检查（" + str(saved.get("ts", "")) + "）"
     except Exception:
         pass
-    return {"ok": True, "engine": s}
+    if SELF_MODE:
+        s["desc_idle"] = "引擎包在自家 rootfs /opt/dsh；装完请在 APP「拉起环境/重启引擎」生效。"
+        s["desc_confirm"] = "把自家引擎包（rootfs /opt/dsh）从 {from} 更新到 {to}？流程：备份→安装→验证；装完请在 APP 重启引擎生效。"
+    else:
+        s["desc_idle"] = "升级影响 3082 专用隔离目录，不动官方 3080 的 /opt/dsh 共享包。"
+        s["desc_confirm"] = "把 3082 专用引擎从 {from} 更新到 {to}？流程：备份→停实例→安装→重启→验证。"
+    return {"ok": True, "engine": dict(s, self_mode=SELF_MODE)}
 
 
 def api_engine_check():
+    if SELF_MODE:
+        # vc44 ⑥（李浩点破"更新引擎更新的是 308x 的？"）：自家引擎随环境版本走（rootfs
+        # 资产整包），面板内 npm in-place 更新=错误动作（且面板无权重启引擎，动作链断头）。
+        # 诚实行为优于错误动作：check 直接拒，UI 显示禁用文案。
+        return {"ok": False, "self_mode": True, "local": _engine_local_version(),
+                "error": "自家引擎随环境版本走，暂不支持面板内更新（rootfs 资产整包，更新=环境换代经 APP）"}
     local = _engine_local_version()
     try:
         r = subprocess.run(["npm", "view", "@deepseek-ai/dsh", "version",
@@ -1627,6 +1641,9 @@ def api_engine_check():
 
 
 def api_engine_update(body):
+    if SELF_MODE:
+        return {"ok": False, "self_mode": True,
+                "error": "自家引擎随环境版本走，暂不支持面板内更新（rootfs 资产整包，更新=环境换代经 APP）"}
     target = str((body or {}).get("version", "")).strip()
     if not _ver_ok(target):
         raise ApiError("version 必须是 x.y.z 形式（仅数字与点）")
@@ -1800,6 +1817,8 @@ def api_config_post(body):
             raise ApiError("panel_port 必须是整数")
         if p != cur.get("panel_port"):
             raise ApiError("panel_port 在启动器启动时绑定，运行期修改无效；请编辑 config.json 后重启启动器")
+    if "auto_relaunch" in body:  # vc44 ④：APP 自动拉起开关（默认关；3091 设置区写）
+        updates["auto_relaunch"] = bool(body["auto_relaunch"])
     if "exec_enabled" in body:
         if body["exec_enabled"] is True:
             raise ApiError("exec_enabled 不接受 true：/api/exec 是预留门，如确要开启请手动编辑 config.json 并自担风险")
@@ -1826,7 +1845,7 @@ def api_config_post(body):
             cleaned.append(item)
         updates["remote_hosts"] = cleaned
     if not updates:
-        raise ApiError("没有可更新的字段（允许：engine_cmd / instance_port / env_whitelist / dsh_url / exec_enabled=false / remote_hosts）")
+        raise ApiError("没有可更新的字段（允许：engine_cmd / instance_port / env_whitelist / dsh_url / exec_enabled=false / auto_relaunch / remote_hosts）")
     cur.update(updates)
     save_config(cur)
     return {"ok": True, "updated": updates, "config": cur,
@@ -1973,12 +1992,9 @@ body.view-console #viewDsh{display:none}
     <span style="font-size:17px;display:block">🛠 手机调试</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
   </a>
-  <a class="btn ghost quick-tile" id="btnMigrate" href="aiyayi://migrate" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
-    <span style="font-size:17px;display:block">📦 迁移</span>
-    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">老实例配置一键搬家</span>
-  </a>
+__MIG_TILE__
 </div>
-<p class="note" style="margin:0 0 12px;font-size:11px;color:#666">三入口在 APP 内经原生层完成；浏览器打开时无动作。</p>
+<p class="note" style="margin:0 0 12px;font-size:11px;color:#666">__TILE_NOTE__</p>
 
 <div class="card">
   <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
@@ -2004,7 +2020,7 @@ body.view-console #viewDsh{display:none}
 
 <div class="card">
   <h2>DSH引擎检查 <span id="ekVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <p class="note">引擎跑在隔离目录 /opt/dsh2-engine（3082 专用）——升级不影响官方 3080（它用 /opt/dsh 共享包）。更新流程：备份 → 停实例 → npm 定版 → 重启 → 验证，失败自动回滚。</p>
+  <p class="note">__EK_DESC__</p>
   <div class="kv" id="ekKv"></div>
   <div class="actions">
     <button id="btnEkCheck" class="btn primary">检查更新</button>
@@ -2044,7 +2060,7 @@ body.view-console #viewDsh{display:none}
 <details class="card api">
   <summary>API 文档</summary>
   <ul>
-    <li><code>GET /api/status</code> — 实例状态 + node 进程概览（只读）+ 官方引擎 watchdog</li>
+    <li><code>GET /api/status</code> — 实例状态 + node 进程概览（只读）+ 引擎 watchdog__WD_NOTE__</li>
     <li><code>POST /api/start</code> — 按 config.json 的 engine_cmd 拉起受管实例（写 pidfile，日志进 logs/）</li>
     <li><code>POST /api/stop</code> — 只停 pidfile 登记的进程（SIGTERM → 等3s → SIGKILL）</li>
     <li><code>GET /api/logs?n=100</code> — 实例日志尾部（最多 1000 行）</li>
@@ -2057,7 +2073,7 @@ body.view-console #viewDsh{display:none}
     <li><code>POST /api/exec</code> — 预留门，默认锁死（exec_enabled:false）</li>
     <li><code>GET /manifest.webmanifest · /sw.js · /icons/*</code> — PWA 支持</li>
   </ul>
-  <p class="note">红线：只管理自己拉起的实例；3080（官方引擎）与 52123（TTS 桥）只读监控、绝不操作。</p>
+  <p class="note">__REDLINE_NOTE__</p>
 </details>
 
 <footer>aiyayi-launcher v__VERSION__ · 127.0.0.1:__PORT__ · __FOOTER_EXTRA__</footer>
@@ -2117,12 +2133,16 @@ async function refresh(){
       bd.setAttribute('aria-disabled', 'true');
       bd.textContent = '实例未运行';
     }
+    const selfMode = !!(inst.self_mode);
+    const engUp = !!inst.running;   // self 口径：instance_status 已做 TCP 3090 探活兜底
     const w = s.engine_watch || {};
     const rows = [
       ['pid', inst.pid ?? '—'],
       ['运行时长', inst.uptime || '—'],
       ['启动时间', inst.started_at || '—'],
-      ['watchdog · 官方引擎 ' + (w.port ?? '3080'), w.state === 'watch' ? ('在线 pid=' + w.pid) : (w.state || '—')],
+      selfMode
+        ? ['引擎探活 · 自家 3090', engUp ? ('在线' + (inst.pid ? ' pid=' + inst.pid : '')) : '无监听（APP 拉起后显示）']
+        : ['watchdog · 引擎 ' + (w.port ?? ''), w.state === 'watch' ? ('在线 pid=' + w.pid) : (w.state || '—')],  // vc44：3080 字样数据化（w.port 自带）
     ];
     $('kv').innerHTML = rows.map(([k,v]) =>
       '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
@@ -2296,7 +2316,8 @@ function ekRender(s){
   const running = p.phase === 'running';
   $('btnEkCheck').disabled = running;
   $('btnEkUpdate').disabled = running || !p.latest || p.latest === p.local_now;   // 由服务端 latest 驱动，页面刷新不丢
-  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : '升级影响 3082 专用隔离目录，不动官方 3080 的 /opt/dsh 共享包。'));
+  const ekIdle = p.desc_idle || '';
+  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : ekIdle));
 }
 async function ekRefresh(){ try{ ekRender(await jfetch('/api/engine/status')); }catch(e){} }
 async function ekPoll(){
@@ -2321,7 +2342,7 @@ $('btnEkCheck').onclick = async () => {
 $('btnEkUpdate').onclick = async () => {
   const p = (await (await fetch('/api/engine/status')).json()).engine;
   if(!p.latest || p.latest === p.local_now){ toast('当前已是最新，无需更新'); return; }
-  if(!confirm('把 3082 专用引擎从 ' + p.local_now + ' 更新到 ' + p.latest + '？流程：备份→停实例→安装→重启→验证。')) return;
+  if(!confirm((p.desc_confirm || '把引擎从 ' + p.local_now + ' 更新到 ' + p.latest + '？').replace('{from}', p.local_now).replace('{to}', p.latest))) return;
   try{
     await jfetch('/api/engine/update', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({version: p.latest})});
@@ -2404,11 +2425,31 @@ class LauncherHandler(BaseHTTPRequestHandler):
         if SELF_MODE:
             page = page.replace("__FOOTER_EXTRA__",
                 "自家环境面板（管理页）· 引擎 3090 · 停止/拉起引擎请在 APP 侧操作")
+            page = page.replace("__EK_DESC__",
+                "引擎在自家环境 rootfs 内 /opt/dsh（本面板管理自家环境 3090）。更新流程：备份 → 安装 → 验证；装完请在 APP「拉起环境/重启引擎」生效（面板无权重启引擎）。")
+            page = page.replace("__REDLINE_NOTE__",
+                "红线：自家面板只描述/管理自家环境（3090 引擎/3091 面板）；宿主 308x 账本不掺和。")
+            page = page.replace("__WD_NOTE__", "（自家面板=自家引擎探活 3090）")
+            # vc44 ③：迁移卡在自家页面整个隐藏（迁移=老世界→新世界单程票，SELF 世界无迁移需求；
+            # 入口只保留在 APP 迁移页）
+            page = page.replace("__MIG_TILE__", "")
+            page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。")
         else:
             page = page.replace("__FOOTER_EXTRA__",
                 '<a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a>'
                 ' · <a class="legacy" href="http://127.0.0.1:3082" target="_blank" rel="noopener">旧受管实例→3082（寄宿 DSH-Go）</a>'
                 ' · <a class="legacy" href="http://127.0.0.1:3091" target="_blank" rel="noopener">自家环境面板→3091</a>')
+            page = page.replace("__EK_DESC__",
+                "引擎跑在隔离目录 /opt/dsh2-engine（3082 专用）——升级不影响官方 3080（它用 /opt/dsh 共享包）。更新流程：备份 → 停实例 → npm 定版 → 重启 → 验证，失败自动回滚。")
+        page = page.replace("__REDLINE_NOTE__",
+            "红线：只管理自己拉起的实例；3080（官方引擎）与 52123（TTS 桥）只读监控、绝不操作。")
+        page = page.replace("__WD_NOTE__", "")
+        page = page.replace("__MIG_TILE__",
+            '<a class="btn ghost quick-tile" id="btnMigrate" href="aiyayi://migrate" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">'
+            '<span style="font-size:17px;display:block">📦 迁移</span>'
+            '<span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">老实例配置一键搬家</span>'
+            '</a>')
+        page = page.replace("__TILE_NOTE__", "三入口在 APP 内经原生层完成；浏览器打开时无动作。")
         return page
 
     def _serve_icon(self, path):
