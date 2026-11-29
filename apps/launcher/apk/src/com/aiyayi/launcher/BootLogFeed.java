@@ -51,9 +51,12 @@ public final class BootLogFeed {
         }
     }
 
-    /** 追加一条事件（内存+jsonl 双写；jsonl 写失败只静默——内存是主消费源）。 */
+    /** 追加一条事件（内存+jsonl 双写；jsonl 写失败只静默——内存是主消费源）。
+     *  v0.5.7 合规层【李浩点名，单一闸门】：写入前统一脱敏——token/secret 值只留
+     *  前 4 后 3 字符中间 ***。消费端（APP 日志区/面板 /api/boot_log）不做二次脱敏，
+     *  流里保证无明文凭据。 */
     public static void log(String level, String text) {
-        Line l = new Line(fmt.format(new Date()), level, text);
+        Line l = new Line(fmt.format(new Date()), level, scrub(text));
         synchronized (LOCK) {
             LINES.add(l);
             if (LINES.size() > 500) LINES.remove(0); // 防爆内存
@@ -66,6 +69,47 @@ public final class BootLogFeed {
                 o.close();
             }
         } catch (Exception ignore) {}
+    }
+
+    /**
+     * 脱敏（写入层单闸门）：键值对形态 token=…/token:…/token=…（URL query 亦命中），
+     * 值保留前 4 后 3 中间 ***；纯 JWT/长 hex 串（≥16 字符的高熵段）整段按同规则截断。
+     * EngineLog.scrub 的 token=<masked> 形态已在源头打码，此处对剩余形态兜底。
+     */
+    static String scrub(String s) {
+        if (s == null || s.isEmpty()) return s;
+        String out = s;
+        // ① 键值形态：token/secret/key 后跟值（=: 两种分隔，URL 与一般文本通吃）
+        java.util.regex.Pattern kv = java.util.regex.Pattern.compile(
+                "((?:token|secret|password|passwd|key|authorization|bearer)[\\s=:]*)([A-Za-z0-9_.\\-]{8,})",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.util.regex.Matcher m = kv.matcher(out);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            m.appendReplacement(sb,
+                    java.util.regex.Matcher.quoteReplacement(m.group(1) + mask(m.group(2))));
+        }
+        m.appendTail(sb);
+        out = sb.toString();
+        // ② 裸高熵串兜底：JWT 三段式 / ≥32 位连续 hex / ≥16 位 base64 段（Basic auth 值形态）
+        java.util.regex.Pattern bare = java.util.regex.Pattern.compile(
+                "(\\b[A-Za-z0-9_\\-]{16,}(?:\\.[A-Za-z0-9_\\-]{16,}){1,2}\\b)"
+                + "|(\\b[0-9a-fA-F]{32,}\\b)"
+                + "|(\\b[A-Za-z0-9+/]{16,}={0,2}\\b)");
+        m = bare.matcher(out);
+        sb = new StringBuffer();
+        while (m.find()) {
+            m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(mask(m.group(0))));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    /** 前 4 后 3 中间 ***（不足 8 字符整段 ***）。 */
+    static String mask(String v) {
+        if (v == null) return v;
+        if (v.length() < 8) return "***";
+        return v.substring(0, 4) + "***" + v.substring(v.length() - 3);
     }
 
     // ---- 便捷级别 ----

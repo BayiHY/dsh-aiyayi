@@ -279,8 +279,11 @@ public final class EngineManager {
                 if (m.find()) {
                     baseUrl = m.group(1);
                     token = m.group(2);
+                    // v0.5.7 合规：源头只报长度+4 位前缀，明文不进日志流（脱敏闸门兜底）
                     BootLogFeed.ok("③ token 捕获完成（耗时 "
-                            + (System.currentTimeMillis() - startedAt) / 1000 + "s）");
+                            + (System.currentTimeMillis() - startedAt) / 1000 + "s，长度 "
+                            + token.length() + "，前缀 " + token.substring(0, Math.min(4, token.length()))
+                            + "***）");
                     break;
                 }
             }
