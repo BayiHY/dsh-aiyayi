@@ -5,6 +5,15 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.26.0（2026-12-01）
+- **新增 `memory_organize` 的 `rules-edit` / `rules-forget`：rules.md 段落级改与删**。此前规则文件只进不出（move to:"rules" 只能追加，改/删只能手改文件——手改正是引导里明令禁止的），重复段落悄悄累积。现在 `rules-edit` 用 match（段落开头文字，精确优先其次包含）或 line（行号，落在哪段算哪段）定位一个段落，content 给新正文整段替换；`rules-forget` 同款定位删整段，删除后在返回里给被删原文全文留痕。模糊命中多个段落时列候选不猜（which 挑），0 命中列出全部段落预览帮你定位。红线成套：只允许落盘到 rules.md / index.md 两个文件（memory.md 与 memories/ 档案永远够不着）；HTML 注释块（schema 标记 + 文件头注释块）与 `#` 标题行不属于任何段落，不可被改删误伤；写入走临时文件 + rename 原子落盘，改前自动留 `.bak-时间戳` 备份；返回改动前后 SHA256 与字节差（与条目 edit 的"其余字节不动"纪律同款）。
+- **move to:"rules" 升格查重闸门 + `override`**：升格追加前先按"内容关键词重合度（分词 + 中文二元 bigram，重合度 ≥0.55）"扫 rules.md 现有段落，命中嫌疑即中止追加、列出候选段落（区间/开头预览/重合分），确认不是同一规则才传 `override: true` 强制追加。这是堵"同一规则在 rules 和预设里悄悄存双份"的病根——rules.md 只进不出时代累积的重复段落就是这么来的。完全相同的段落不算嫌疑，仍走原有的幂等去重路径（跳过追加但照样删来源）。
+- **新增 `memory_organize` 的 `index-check` / `index-edit`：索引对账与单行编辑**。`index-check` 把 index.md 与 memories/ 实际目录树对账，只报不改，输出五类结构化清单：①孤儿（目录树有档案、索引无行）②死链（索引有行、档案不存在）③裸行（自动登记但无简述）④循环描述（简述与路径/叶子段同文、零信息量）⑤重复行 + 近重复（路径互为前缀包含）。`index-edit` 按路径定位索引单行，brief（新简述）/when（新"何时翻"）只改该行、其余行字节不动；命中重复行（同路径多行）或无此行时列候选/近似行不猜。两者同样遵守原子写 + 自动 .bak + SHA256 前后对账纪律。
+- **新增 `memory_organize` 的 `suggest-path`：只读归属建议**。写条目前拿不准该进哪个分类时，content 给待写内容（或关键词，可带 kind），按 memories/ 目录树条目 + index.md 各行的"简述/何时翻"描述做分词重合打分（索引描述 2 分/词、档案内容 1 分/词），返回 top-3 候选——每个带完整路径、该档案索引行原文（含"何时翻"原文）、现有条目数。完全无命中时明说"无现成归属"并给建议（新建什么 path 或先入 <kind>/杂记）。绝不写任何文件——把"写条目时选分类"从纯手感变成有参照。
+- **tree 体检触发**：rules.md 超 8KB（8192 字节）时 tree 输出加 ⚠ 体量预警（注入侧 MAX_RULES_CHARS 截断提醒 + 指路 rules-edit/rules-forget）；index.md 的裸行/循环描述/死链/重复行计数超零同样提示，明细指路 index-check。只报信，不改任何东西。
+- 新增 `test/memory-rules-index-tools.test.mjs`（77 断言：SHA256 前后对账、候选不猜、原子写无 .tmp 残留、schema 头保留、查重闸门 override、六类对账、top-3 结构、宿主 output.schema 形状守卫）。
+- 这版没有破坏性变更，你不需要做任何操作；升级后重启 DSH 生效（patchReload 不拾取 bundle 内变化，见坑 #37）。
+
 ## 1.25.5（2026-12-01）
 - **修复手机 proot 侧晓晓桥探活假警报**：新会话首轮探活原来靠 `spawn 'curl'` 打 `/health`，但 proot 环境里没装 curl，spawn 必 ENOENT——于是活着的桥被误判成挂了，每次都白拉一轮 `tts_keepalive` 自愈（3090 侧实测根因）。本版探活改用 node 原生 `http.get`（1500ms 超时，判 HTTP 200 + 响应体 `ok` / `{"ok":true}`），不依赖任何外部命令，proot 与桌面同一口径，与记忆根 `toolbox/tts_keepalive.js` 的同款修复对齐。探活不再起任何子进程；拉起逻辑（linux 走 keepalive 脚本 / win32 走 WMI 无窗拉起）不变。
 - 这版没有破坏性变更，你不需要做任何操作；升级后重启 DSH 生效（patchReload 不拾取 bundle 内变化，见坑 #37）。
