@@ -6,8 +6,10 @@
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
 ## 1.27.0（2026-12-03）
+- **修复迁移指路落点错位：读指针支持双路径回退**。mig-pack 迁移工具曾把 location.json 落在 `$DSH_HOME/aiyayi/`，而读指针只认主路径 `~/.dsh/aiyayi/location.json`——迁移后指路永不生效（seed-tracer 取证定性）。现在读指针按候选序列走：先主路径（现役口径），**不存在**才尝试副路径（`$DSH_HOME/aiyayi/location.json`，DSH_HOME 取环境变量、未设则无此候选），两处都没有再走 AIYAYI_HOME/内置默认。**只加读路径，写入仍按现役口径只落主路径**（不影响已稳定环境的布局）；主路径存在但坏时不静默跳副路径（防两份记忆分叉，坏指针照旧硬失败）。生效的指路文件在 `resolveRoot().pointerPath` 里报实际读取的文件路径。
+- **`engine_whoami` 的档案/端口路径支持环境变量注入**。`RUNTIME_URL_PATH` / `DEVICE_ARCHIVE_PATH` 原来写死 `/sdcard/1/dsh/…`——现在 `AIYAYI_RUNTIME_URL_PATH` / `AIYAYI_ARCHIVE_PATH` 优先（空白串按未设），手机现役路径作默认值兜底，非 proot 环境不必硬造 /sdcard 布局。默认值常量（`RUNTIME_URL_DEFAULT_PATH` / `DEVICE_ARCHIVE_DEFAULT_PATH`）照旧导出且不随环境变量变。
 - **新增 `engine_whoami`（查门牌号）：她亲用的身份自报动词**。多壳生活（手机 proot / 单位机 / 家里机）里写报告、排障、落台账都要先答"我现在跑在哪个引擎、哪台设备上"——这类信息靠记忆会撒谎（端口会变、机型记错、旧快照过期），本动词只做动态查询：`engine`＝引擎端口（读 `/sdcard/1/dsh/runtime-url.json` 的 `port` 字段，文件里另有 token/url——只取 port 一个字节不外带）；`dsh`＝引擎侧版本（`$DSH_HOME/env-version.json` 的 `version`，桌面端没有这文件就如实报"不可得"）；`device`＝机型+系统版本（Android 走 `/system/bin/getprop`，市售名 `ro.product.marketname` 优先、`ro.product.model` 兜底；PC 走 `os.hostname()`+`os.type()`/`os.release()`；机型取不到以别名兜底）；`alias`＝设备别名（手机/单位/家里）——不造第二份配置，从记忆库 `memories/用户/设备.md` 动态匹配（锚优先级：引擎端口 > 机型串 > 机型基础款——Pro 类衍生款的档案常记基础名；一行并列三台设备时取离锚最近的别名词，不是最靠前的）；`ts`＝生成时刻。任何字段取不到都标"不可得"（附缘由），alias 查不到返回空串由本体 recall 补——不编造、不猜。12-03 实证动态查询的价值：记忆记"Redmi K60"，getprop 现查是"Redmi K60 Pro"。工具为无参数只读零副作用，进了 own-tools 免派行（静态兜底 + registerOwnTool 双保险）。
-- 新增 `test/whoami.test.mjs`（29 断言：port/token 隔离、文件缺/JSON 坏/字段缺三态、marketname 优先链、getprop 不可得、别名三锚与"查不到不猜"、PC hostname 兜底链、ts 形状、真实 apply() 注册与白名单放行）。
+- 新增 `test/whoami.test.mjs`（29 断言：port/token 隔离、文件缺/JSON 坏/字段缺三态、marketname 优先链、getprop 不可得、别名三锚与"查不到不猜"、PC hostname 兜底链、ts 形状、真实 apply() 注册与白名单放行）+ `test/home-pointer-fallback.test.mjs`（12 断言：指路文件主/副/两无三态、坏指针不静默回退、写路径仍只落主路径）+ `test/whoami-env-path.test.mjs`（8 断言：env 注入生效/trim/未注入走默认/空白串按未设）。
 - 这版没有破坏性变更，你不需要做任何操作；升级后重启 DSH 生效（patchReload 不拾取 bundle 内变化，见坑 #37）。
 
 ## 1.26.0（2026-12-01）
