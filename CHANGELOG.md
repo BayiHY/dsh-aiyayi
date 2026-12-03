@@ -5,6 +5,11 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.27.0（2026-12-03）
+- **新增 `engine_whoami`（查门牌号）：她亲用的身份自报动词**。多壳生活（手机 proot / 单位机 / 家里机）里写报告、排障、落台账都要先答"我现在跑在哪个引擎、哪台设备上"——这类信息靠记忆会撒谎（端口会变、机型记错、旧快照过期），本动词只做动态查询：`engine`＝引擎端口（读 `/sdcard/1/dsh/runtime-url.json` 的 `port` 字段，文件里另有 token/url——只取 port 一个字节不外带）；`dsh`＝引擎侧版本（`$DSH_HOME/env-version.json` 的 `version`，桌面端没有这文件就如实报"不可得"）；`device`＝机型+系统版本（Android 走 `/system/bin/getprop`，市售名 `ro.product.marketname` 优先、`ro.product.model` 兜底；PC 走 `os.hostname()`+`os.type()`/`os.release()`；机型取不到以别名兜底）；`alias`＝设备别名（手机/单位/家里）——不造第二份配置，从记忆库 `memories/用户/设备.md` 动态匹配（锚优先级：引擎端口 > 机型串 > 机型基础款——Pro 类衍生款的档案常记基础名；一行并列三台设备时取离锚最近的别名词，不是最靠前的）；`ts`＝生成时刻。任何字段取不到都标"不可得"（附缘由），alias 查不到返回空串由本体 recall 补——不编造、不猜。12-03 实证动态查询的价值：记忆记"Redmi K60"，getprop 现查是"Redmi K60 Pro"。工具为无参数只读零副作用，进了 own-tools 免派行（静态兜底 + registerOwnTool 双保险）。
+- 新增 `test/whoami.test.mjs`（29 断言：port/token 隔离、文件缺/JSON 坏/字段缺三态、marketname 优先链、getprop 不可得、别名三锚与"查不到不猜"、PC hostname 兜底链、ts 形状、真实 apply() 注册与白名单放行）。
+- 这版没有破坏性变更，你不需要做任何操作；升级后重启 DSH 生效（patchReload 不拾取 bundle 内变化，见坑 #37）。
+
 ## 1.26.0（2026-12-01）
 - **新增 `memory_organize` 的 `rules-edit` / `rules-forget`：rules.md 段落级改与删**。此前规则文件只进不出（move to:"rules" 只能追加，改/删只能手改文件——手改正是引导里明令禁止的），重复段落悄悄累积。现在 `rules-edit` 用 match（段落开头文字，精确优先其次包含）或 line（行号，落在哪段算哪段）定位一个段落，content 给新正文整段替换；`rules-forget` 同款定位删整段，删除后在返回里给被删原文全文留痕。模糊命中多个段落时列候选不猜（which 挑），0 命中列出全部段落预览帮你定位。红线成套：只允许落盘到 rules.md / index.md 两个文件（memory.md 与 memories/ 档案永远够不着）；HTML 注释块（schema 标记 + 文件头注释块）与 `#` 标题行不属于任何段落，不可被改删误伤；写入走临时文件 + rename 原子落盘，改前自动留 `.bak-时间戳` 备份；返回改动前后 SHA256 与字节差（与条目 edit 的"其余字节不动"纪律同款）。
 - **move to:"rules" 升格查重闸门 + `override`**：升格追加前先按"内容关键词重合度（分词 + 中文二元 bigram，重合度 ≥0.55）"扫 rules.md 现有段落，命中嫌疑即中止追加、列出候选段落（区间/开头预览/重合分），确认不是同一规则才传 `override: true` 强制追加。这是堵"同一规则在 rules 和预设里悄悄存双份"的病根——rules.md 只进不出时代累积的重复段落就是这么来的。完全相同的段落不算嫌疑，仍走原有的幂等去重路径（跳过追加但照样删来源）。

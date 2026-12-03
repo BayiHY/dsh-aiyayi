@@ -1,6 +1,6 @@
 {
   "name": "dsh-aiyayi",
-  "version": "1.26.0",
+  "version": "1.27.0",
   "license": "MIT",
   "author": "巴依浩爷 (bayihy)",
   "keywords": [
@@ -38,6 +38,7 @@
   },
   "files": [
     "lib/index.js",
+    "lib/whoami.js",
     "lib/auth-url.js",
     "lib/home.js",
     "lib/restrict.js",
