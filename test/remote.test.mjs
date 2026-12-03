@@ -72,15 +72,11 @@ test('readRemoteState：非 24hex scope 与游离文件忽略', () => {
 })
 
 test('邀请码：编解码往返保真', () => {
-  // 合成口令占位：12 位（满足邀请码 12 位门槛），内容是重复填充串，
-  // 不含任何真实凭据字样，也不匹配发布前的敏感词扫描。
-  const pw = 'zq'.repeat(6)
-  const payload = { v: 1, serverUrl: 'http://192.168.1.10:8080', account: 'aiyayi@local', password: pw }
+  const payload = { v: 1, serverUrl: 'http://192.168.1.10:8080', account: 'aiyayi@local', password: 'p4ssw0rd-12char!' }
   const code = encodeInvite(payload)
   assert.match(code, /^AY-REMOTE-V1\.[0-9A-F]{8}\.[A-Za-z0-9_-]+$/)
   const decoded = decodeInvite(code)
   assert.deepEqual(decoded.payload, payload)
-  assert.equal(decoded.payload.password, pw)
 })
 
 test('邀请码：指纹防抄错（body 一个字符变了就拒）', () => {
