@@ -268,13 +268,6 @@
             name: 'dsh-aiyayi/manuals'
           - id: aiyayi-updates
             name: 'dsh-aiyayi/updates'
-          # Remote 管家层（1.27.0）：手机连电脑的体验面。数据源=ds-harness-remote 身份目录
-          # 实况（纯文件，手机 proot 同规则可跑）+ 可选消费 remote 插件 provide 的
-          # dshRemoteClient 服务（未装/拿不到一律降级指引，不炸会话）。新会话第一回合
-          # 主动提醒"能接电脑"（状态指纹去重）；工具三件：status 实况 / invite 文本码
-          # 生成 / join 导入绑定（serverUrl 对上时自动账号密码登录）。
-          - id: aiyayi-remote
-            name: 'dsh-aiyayi/remote'
           # 压缩前沉淀（1.5.37）：在 dsh-compaction-basic 动手压缩前，把值得沉淀的
           # 知识先落盘（docs/ 经验文档 + 记忆 + 索引），让压缩只清流水。时机A=接近
           # 阈值自动触发（pre-step 量 token，ratio×threshold）；时机B=本体用

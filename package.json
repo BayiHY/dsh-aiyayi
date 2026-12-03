@@ -1,6 +1,6 @@
 {
   "name": "dsh-aiyayi",
-  "version": "1.27.0",
+  "version": "1.26.0",
   "license": "MIT",
   "author": "巴依浩爷 (bayihy)",
   "keywords": [
@@ -20,7 +20,6 @@
     "./presence": "./lib/presence.js",
     "./pwsh-check": "./lib/pwsh-check.js",
     "./updates": "./lib/updates.js",
-    "./remote": "./lib/remote.js",
     "./own-tools": "./lib/own-tools.js",
     "./net": "./lib/net.js",
     "./doc": "./lib/doc.js",
@@ -45,7 +44,6 @@
     "lib/presence.js",
     "lib/tts-check.js",
     "lib/updates.js",
-    "lib/remote.js",
     "lib/pwsh-check.js",
     "lib/own-tools.js",
     "lib/net.js",

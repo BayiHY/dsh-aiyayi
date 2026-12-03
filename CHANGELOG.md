@@ -5,14 +5,6 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
-## 1.27.0（2026-12-03）
-- **新增 aiyayi-remote「Remote 管家层」：手机连电脑的体验面**。设备互联本身走官方的 ds-harness-remote 插件 + 自建单账号服务器，这版不重做连接，只加一层"管家"：让"手机连电脑"这件事被主动看见、被一段文本码绑好。
-- **在场检测与主动提醒**：读 ds-harness-remote 的身份/凭证目录实况（device.json=装了并建了身份；server-credentials.json=该角色已登录；trusted-peers.json=钉过的设备），新会话第一回合把"能接电脑"这件事主动递到她面前——她提到"手机连电脑/远程/看看电脑"时手里就有现成信息，不用等用户从零解释。状态指纹落盘去重，状态没变就只提醒一次，不重复唠叨。
-- **新增三个工具**：`aiyayi_remote_status`（查本机 Remote 实况：装没装、哪些角色已登录、连的哪台服务器、本地钉过的设备数；remote 插件服务可用时还带在线设备列表）、`aiyayi_remote_invite`（生成 Remote 绑定邀请码：把「服务器地址+账号+密码」整理成一段带指纹的 AY-REMOTE-V1 文本，给另一台设备用 `aiyayi_remote_join` 导入）、`aiyayi_remote_join`（导入邀请码绑定：服务器地址与本机 Remote 当前一致时自动完成账号密码登录，对不上时给出精确到输入框的绑定指引——该填哪个框、填什么，一句一句说清楚）。
-- **数据源为纯文件**：路径规则与 ds-harness-remote 的 IdentityStore 一致（`DSH_HOME` 优先，否则 `~/.dsh`），手机 proot 同规则可跑，不挑平台。可选消费 remote 插件 provide 的 `dshRemoteClient` 服务（status/devices/账号密码登录）——**拿不到一律降级成指引文本，绝不报错炸会话**：没装 remote 插件、或版本不 provide 这个服务，本版依旧能查状态、能生成邀请码、能给手动绑定指引。
-- 新增 `test/remote.test.mjs`（7 断言）。
-- 这版没有破坏性变更，你不需要做任何操作；升级后重启 DSH 生效（patchReload 不拾取 bundle 内变化，见坑 #37）。
-
 ## 1.26.0（2026-12-01）
 - **新增 `memory_organize` 的 `rules-edit` / `rules-forget`：rules.md 段落级改与删**。此前规则文件只进不出（move to:"rules" 只能追加，改/删只能手改文件——手改正是引导里明令禁止的），重复段落悄悄累积。现在 `rules-edit` 用 match（段落开头文字，精确优先其次包含）或 line（行号，落在哪段算哪段）定位一个段落，content 给新正文整段替换；`rules-forget` 同款定位删整段，删除后在返回里给被删原文全文留痕。模糊命中多个段落时列候选不猜（which 挑），0 命中列出全部段落预览帮你定位。红线成套：只允许落盘到 rules.md / index.md 两个文件（memory.md 与 memories/ 档案永远够不着）；HTML 注释块（schema 标记 + 文件头注释块）与 `#` 标题行不属于任何段落，不可被改删误伤；写入走临时文件 + rename 原子落盘，改前自动留 `.bak-时间戳` 备份；返回改动前后 SHA256 与字节差（与条目 edit 的"其余字节不动"纪律同款）。
 - **move to:"rules" 升格查重闸门 + `override`**：升格追加前先按"内容关键词重合度（分词 + 中文二元 bigram，重合度 ≥0.55）"扫 rules.md 现有段落，命中嫌疑即中止追加、列出候选段落（区间/开头预览/重合分），确认不是同一规则才传 `override: true` 强制追加。这是堵"同一规则在 rules 和预设里悄悄存双份"的病根——rules.md 只进不出时代累积的重复段落就是这么来的。完全相同的段落不算嫌疑，仍走原有的幂等去重路径（跳过追加但照样删来源）。
