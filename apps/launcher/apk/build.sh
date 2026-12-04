@@ -172,7 +172,7 @@ echo "[ok] javac ($(find "$BUILD/classes" -name '*.class' | wc -l) classes)"
 # ---- 2.5 manifest 相对名组件解析自检（11 组件+1 action 必须在新包 dex 里）----
 CLS_DIR="$BUILD/classes/$(echo "$MANIFEST_PKG" | tr '.' '/')"
 for comp in MainActivity AdbKeepService 'BootJob$Receiver' OAuthWebActivity AccountActivity \
-            AdbActivity MigrationActivity YiYiToolsActivity AiyayiA11yService ConfirmReceiver; do
+            AdbActivity MigrationActivity AiyayiA11yService ConfirmReceiver; do
   # 内部类（$Receiver）按外部类文件检查
   OUTER=$(echo "$comp" | sed 's/\$.*//')
   if [ ! -f "$CLS_DIR/${OUTER}.class" ]; then
@@ -180,7 +180,7 @@ for comp in MainActivity AdbKeepService 'BootJob$Receiver' OAuthWebActivity Acco
   fi
 done
 ls "$CLS_DIR" | grep -q 'BootJob' && echo "[ok] BootJob 内部类已编译（$(ls "$CLS_DIR" | grep -c BootJob) 个 BootJob*）"
-echo "[ok] 10 个 manifest 组件类在 $MANIFEST_PKG 包下全部存在（+action CONFIRM 已随 manifest 编译）"
+echo "[ok] 9 个 manifest 组件类在 $MANIFEST_PKG 包下全部存在（+action CONFIRM 已随 manifest 编译）"
 
 # ---- 3. dx（多输入合流：自家 classes + 全部依赖 jar，防 NoClassDefFoundError）
 #   --multi-dex 只收目录/归档输出 → 先出到 build/dexout/ 再搬回 BUILD 根

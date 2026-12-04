@@ -52,7 +52,7 @@ public final class PanelWatchdog {
     /** 重启冷却：刚重启过 60s 内不再判死（拉起+3s 存活确认+首探给足窗口）。 */
     static final long RESTART_COOLDOWN_MS = 60_000L;
     /** 自家面板端口（=GuestSetup.PANEL_PORT，静态常量直引避免运行时耦合）。 */
-    static final int PANEL_PORT = 3093;   // selftest 变体
+    static final int PANEL_PORT = 3091;   // selftest 变体
 
     private static volatile Thread wd;
     private static volatile long lastRestartAt = 0;
@@ -127,7 +127,7 @@ public final class PanelWatchdog {
                 switch (a) {
                     case RESET:
                         if (fails >= FAIL_THRESHOLD) {
-                            EngineLog.append(ctx, "[panel-wd] 3093 恢复应答（此前连续失败 "
+                            EngineLog.append(ctx, "[panel-wd] 3091 恢复应答（此前连续失败 "
                                     + fails + " 次，未达重启）");
                         }
                         fails = 0;
@@ -135,7 +135,7 @@ public final class PanelWatchdog {
                     case COUNT:
                         fails++;
                         if (fails == 1) {
-                            EngineLog.append(ctx, "[panel-wd] 3093 HTTP 探活失败 #1"
+                            EngineLog.append(ctx, "[panel-wd] 3091 HTTP 探活失败 #1"
                                     + "（进程存活=" + procAlive + "；TCP backlog 代答不计活，"
                                     + "复用 vc49 ② HTTP 口径）");
                         }
@@ -147,7 +147,7 @@ public final class PanelWatchdog {
                                 + "），跳过重启，计数保留");
                         break;
                     case RESTART:
-                        EngineLog.append(ctx, "[panel-wd] 判定面板挂起（3093 HTTP 连续 "
+                        EngineLog.append(ctx, "[panel-wd] 判定面板挂起（3091 HTTP 连续 "
                                 + (fails + 1) + " 次失败 × " + (INTERVAL_MS / 1000) + "s"
                                 + "，进程仍存活=lost-wakeup 形态）→ 重启面板 proot"
                                 + "（reapOrphanPanelProcs+startPanel）");
@@ -162,7 +162,7 @@ public final class PanelWatchdog {
         wd.setDaemon(true);
         wd.start();
         EngineLog.append(ctx, "[panel-wd] 看门狗启动（每 " + (INTERVAL_MS / 1000)
-                + "s 探 3093 HTTP，连续 " + FAIL_THRESHOLD + " 次失败且进程存活→重启面板 proot）");
+                + "s 探 3091 HTTP，连续 " + FAIL_THRESHOLD + " 次失败且进程存活→重启面板 proot）");
     }
 
     /** 真实 HTTP 探活（vc49 ②口径）：任何 HTTP 应答（含 401）=活；超时/拒连=死。
@@ -282,8 +282,8 @@ public final class PanelWatchdog {
             killPanelProcs();
             File rootfs = EngineManager.rootfsDir(ctx); // vc53：复用权威 rootfs 路径（RuntimeExtractor 常量）
             boolean ok = EngineManager.startPanelForWatchdog(ctx, rootfs);
-            EngineLog.append(ctx, "[panel-wd] 面板重启 " + (ok ? "完成（3093 3s 探测 OK）"
-                    : "未确认（3093 不通；下一轮探活继续盯）"));
+            EngineLog.append(ctx, "[panel-wd] 面板重启 " + (ok ? "完成（3091 3s 探测 OK）"
+                    : "未确认（3091 不通；下一轮探活继续盯）"));
         } catch (Throwable t) {
             EngineLog.append(ctx, "[panel-wd] 面板重启异常: " + t.getClass().getSimpleName()
                     + (t.getMessage() == null ? "" : (": " + t.getMessage())));

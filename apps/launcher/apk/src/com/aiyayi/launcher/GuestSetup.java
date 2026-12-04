@@ -25,8 +25,8 @@ import java.io.OutputStream;
  */
 public final class GuestSetup {
 
-    public static final String ENGINE_PORT = "3092";   // selftest 变体
-    public static final String PANEL_PORT = "3093";   // selftest 变体
+    public static final String ENGINE_PORT = "3090";   // selftest 变体
+    public static final String PANEL_PORT = "3091";   // selftest 变体
     static final String DSH_HOME = "/root/.dsh-launch";
     /** launcher.py 红线闸门的第二实例白名单标记串（_is_second_instance_cmd 判据②）。 */
     static final String MARK = "aiyayi-launcher/second-instance";
@@ -177,7 +177,7 @@ public final class GuestSetup {
         if (optReal.isFile()) return "/opt/python/bin/python3.12";   // 实体直用
         if (usrLocal.isFile()) return "/usr/local/bin/python3";      // 备选链
         throw new Exception("rootfs 内找不到 python3（查过 /opt/python/bin/python3、"
-                + "python3.12、/usr/local/bin/python3）——3093 管理页拉起会静默失败，停止拉起链请核对 rootfs 模板");
+                + "python3.12、/usr/local/bin/python3）——3091 管理页拉起会静默失败，停止拉起链请核对 rootfs 模板");
     }
 
     // ---- ① 目录（对齐 rtbuild.py:1082-1097 清单）----

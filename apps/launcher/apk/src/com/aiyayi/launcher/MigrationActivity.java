@@ -186,7 +186,7 @@ public class MigrationActivity extends Activity {
             + "echo " + ADB_EOF;
 
     /** 用 APK 自带 libadb 连手机原生 127.0.0.1:5555，shell 读 /proc/*\/cmdline 发现引擎实例。
-     *  3090/3092 自家引擎 proot 内可读但 3080/3082 原生进程只有 adbd 视角能读——所以走 adb。 */
+     *  3090/3090 自家引擎 proot 内可读但 3080/3082 原生进程只有 adbd 视角能读——所以走 adb。 */
     private void detect() {
         status("经 adb 检测本机 DSH 实例（读原生 /proc/cmdline，只探不改）…");
         listCard.removeAllViews();
@@ -551,7 +551,7 @@ public class MigrationActivity extends Activity {
         TextView note = mkSub(localPackMode
                 ? "本地包模式：直接用 APP external dir 里最新的 aiyayi-mig-pack-*.tar.gz"
                 + " + .manifest.json（MigImporter 校验+staging+幂等 apply）。"
-                : ("凭证值全程不经 API 展示/落日志（只见指纹）；打包在管理面板（3093）侧完成，"
+                : ("凭证值全程不经 API 展示/落日志（只见指纹）；打包在管理面板（3091）侧完成，"
                 + "传输只在本机内存通道（APP external dir / 127.0.0.1）。"));
         sheet.addView(note);
 
@@ -837,7 +837,7 @@ public class MigrationActivity extends Activity {
         h.setText("重启引擎？");
         h.setTextColor(FG); h.setTextSize(16); h.setTypeface(Typeface.DEFAULT_BOLD);
         sheet.addView(h);
-        TextView msg = mkSub("将停止当前自家环境引擎（3092）并重新拉起：\n"
+        TextView msg = mkSub("将停止当前自家环境引擎（3090）并重新拉起：\n"
                 + "· 引擎会话会断开（未保存的对话内容请先保存）\n"
                 + "· 重启后迁移落位的配置（插件接线/模型路由）才会生效\n"
                 + "· pnpm 依赖守卫会在拉起链里自动重跑");
@@ -869,7 +869,7 @@ public class MigrationActivity extends Activity {
     private void doRestartEngine() {
         busy = true;
         if (restartLine != null) { ((android.view.ViewGroup) restartLine.getParent()).removeView(restartLine); restartLine = null; }
-        status("正在停止引擎（3092）…", SUB);
+        status("正在停止引擎（3090）…", SUB);
         new Thread(new Runnable() { @Override public void run() {
             EngineManager.stop(self());
             ui.post(new Runnable() { @Override public void run() {
@@ -886,7 +886,7 @@ public class MigrationActivity extends Activity {
     private static boolean engineUpProbe() {
         try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                    new URL("http://127.0.0.1:3092/").openConnection();
+                    new URL("http://127.0.0.1:3090/").openConnection();
             c.setConnectTimeout(1500);
             c.setReadTimeout(1500);
             int code = c.getResponseCode();
@@ -962,7 +962,7 @@ public class MigrationActivity extends Activity {
                 ui.post(new Runnable() { @Override public void run() {
                     // vc37（李浩拍板）：拉起完成停留迁移页，就绪态显示「进入管理页」——
                     // 目标=3091 自家环境管理页（管理/进引擎两层分明，入口唯一）。
-                    status("✅ 环境已拉起（3092）——迁移的家当已生效", GREEN);
+                    status("✅ 环境已拉起（3090）——迁移的家当已生效", GREEN);
                     showReadyEntry();
                 } });
             } catch (final Exception e) {
@@ -976,10 +976,10 @@ public class MigrationActivity extends Activity {
 
     private Button readyBtn;
 
-    /** vc37：拉起成功后的就绪态——「进入管理页（3093）」按钮（finish 回主壳载 3091）。 */
+    /** vc37：拉起成功后的就绪态——「进入管理页（3091）」按钮（finish 回主壳载 3091）。 */
     private void showReadyEntry() {
         if (readyBtn != null) return;
-        readyBtn = btn("进入管理页（3093）", GREEN);
+        readyBtn = btn("进入管理页（3091）", GREEN);
         readyBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { goReadyPanel(); }
         });
@@ -990,17 +990,17 @@ public class MigrationActivity extends Activity {
         page.addView(readyBtn, 0, lp); // 置顶显眼位
         // 3091 判活（profile.d 钩子可能慢于引擎）：活之前按钮等待态
         readyBtn.setEnabled(false);
-        readyBtn.setText("等待管理页就绪（3093）…");
+        readyBtn.setText("等待管理页就绪（3091）…");
         new Thread(new Runnable() { @Override public void run() {
             for (int i = 0; i < 40; i++) {   // ≤60s
                 try {
                     java.net.Socket s = new java.net.Socket();
-                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 1200);
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 1200);
                     s.close();
                     ui.post(new Runnable() { @Override public void run() {
                         if (readyBtn != null) {
                             readyBtn.setEnabled(true);
-                            readyBtn.setText("进入管理页（3093）");
+                            readyBtn.setText("进入管理页（3091）");
                         }
                     } });
                     return;
@@ -1053,8 +1053,8 @@ public class MigrationActivity extends Activity {
     }
 
     private String readPanelPort() {
-        for (String path : new String[]{"/sdcard/1/dsh/panel-port-selftest.json",
-                "/storage/emulated/0/1/dsh/panel-port-selftest.json"}) {
+        for (String path : new String[]{"/sdcard/1/dsh/panel-port.json",
+                "/storage/emulated/0/1/dsh/panel-port.json"}) {
             try {
                 String s = new String(java.nio.file.Files.readAllBytes(
                         new File(path).toPath()), "UTF-8");

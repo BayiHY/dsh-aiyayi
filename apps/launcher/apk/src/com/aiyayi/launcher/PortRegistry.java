@@ -18,9 +18,9 @@ import java.util.List;
  *
  * 设计：
  *  - ADB 端口=5555（adb 经典 TCP 固定端口，非 DSH 环境端口，集中一处）。
- *  - 面板候选端口=从 panel-port-selftest.json 动态读 + APP 运行约定 fallback（3093 selftest 面板 / 3091 面板 APP）。
+ *  - 面板候选端口=从 panel-port.json 动态读 + APP 运行约定 fallback（3091 selftest 面板 / 3091 面板 APP）。
  *  - 本环境(self)引擎端口=动态识别：优先问"谁起的面板"——self 面板 /api/status 的
- *    instance.port + self_mode；兜底 APP 自己写的 runtime-url-selftest.json；再兜底
+ *    instance.port + self_mode；兜底 APP 自己写的 runtime-url.json；再兜底
  *    EngineManager.ENGINE_PORT 编译常量。换机器/换端口配置时改一处即可。
  *  - 端口身份表：固定语义端口（3080/3082/3090）集中登记；self 端口动态覆盖成"本环境"。
  *    未登记端口=unknown，绝不猜成"当前"。
@@ -33,18 +33,18 @@ public final class PortRegistry {
     public static final String ADB_HOST = "127.0.0.1";
 
     // ---- APP 运行约定 fallback（动态源读不到时才用；集中一处）----
-    public static final int SELF_PANEL_FALLBACK = 3093;   // selftest 自家面板（vc53）
+    public static final int SELF_PANEL_FALLBACK = 3091;   // selftest 自家面板（vc53）
     public static final int LEGACY_PANEL_FALLBACK = 3091; // 面板 APP 面板
     public static final int MAIN_ENGINE_FALLBACK = 3090;  // 娅依本体主引擎（生产）
 
     // ---- 面板端口文件动态源（APP/面板自己写的运行事实）----
     private static final String[] PANEL_PORT_FILES = {
-            "/sdcard/1/dsh/panel-port-selftest.json",
-            "/storage/emulated/0/1/dsh/panel-port-selftest.json"
+            "/sdcard/1/dsh/panel-port.json",
+            "/storage/emulated/0/1/dsh/panel-port.json"
     };
     private static final String[] SELF_RUNTIME_FILES = {
-            "/sdcard/1/dsh/runtime-url-selftest.json",
-            "/storage/emulated/0/1/dsh/runtime-url-selftest.json"
+            "/sdcard/1/dsh/runtime-url.json",
+            "/storage/emulated/0/1/dsh/runtime-url.json"
     };
 
     // self 角色名（唯一特殊标注：UI 据此标"本环境"并跳过作迁移源）。
@@ -75,7 +75,7 @@ public final class PortRegistry {
                 }
             } catch (Exception ignore) { }
         }
-        // ② APP 自己写的 runtime-url-selftest.json（拉起链写出的 port）
+        // ② APP 自己写的 runtime-url.json（拉起链写出的 port）
         for (String path : SELF_RUNTIME_FILES) {
             try {
                 String s = readFile(path);

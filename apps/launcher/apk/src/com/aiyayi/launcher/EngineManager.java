@@ -30,7 +30,7 @@ import com.aiyayi.launcher.PanelWatchdog;
  */
 public final class EngineManager {
 
-    public static final int ENGINE_PORT = 3092;   // selftest 变体：错开生产 3090
+    public static final int ENGINE_PORT = 3090;   // selftest 变体：错开生产 3090
     static final long TOKEN_TIMEOUT_MS = 180_000;
     static final long PORT_PROBE_MS = 90_000;
 
@@ -301,7 +301,7 @@ public final class EngineManager {
             // 主落点：/sdcard/1/dsh/（proot 可读）
             try {
                 java.io.FileOutputStream fo = new java.io.FileOutputStream(
-                        new File("/sdcard/1/dsh/runtime-url-selftest.json"));
+                        new File("/sdcard/1/dsh/runtime-url.json"));
                 fo.write(data);
                 fo.close();
             } catch (Throwable primaryFail) {
@@ -329,8 +329,8 @@ public final class EngineManager {
     /** 引擎就绪后的面板地址（带 token 一次换 cookie；cookie 由引擎落盘跨进程有效）。 */
     public static String panelUrl() {
         return (token == null || token.isEmpty())
-                ? "http://127.0.0.1:3093/"
-                : "http://127.0.0.1:3092/?token=" + token;
+                ? "http://127.0.0.1:3091/"
+                : "http://127.0.0.1:3090/?token=" + token;
     }
 
     /** 拉起引擎（阻塞至 token 捕获 + 端口连通，或超时失败）。回调均在调用线程。 */
@@ -358,7 +358,7 @@ public final class EngineManager {
                 EngineLog.append(ctx, "orphan takeover: engine alive on " + ENGINE_PORT
                         + ", token restored from prefs");
                 BootLogFeed.resetSession();
-                BootLogFeed.ok("孤儿接管：引擎已在 3092 活着，token 从盘上恢复（未重新拉起）");
+                BootLogFeed.ok("孤儿接管：引擎已在 3090 活着，token 从盘上恢复（未重新拉起）");
                 return token;
             }
             // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
@@ -504,15 +504,15 @@ public final class EngineManager {
                 boolean up = false;
                 try {
                     java.net.Socket s = new java.net.Socket();
-                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 1500);
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 1500);
                     s.close();
                     up = true;
                 } catch (Exception ignore) { }
                 if (up) {
-                    BootLogFeed.ok("②b 管理页 3093 已就绪（3s 存活确认过，vc53 startPanel 链）");
+                    BootLogFeed.ok("②b 管理页 3091 已就绪（3s 存活确认过，vc53 startPanel 链）");
                     return;
                 }
-                BootLogFeed.stage("②b 管理页 3093 未起（3s 存活确认失败）——launcher.out 尾部：");
+                BootLogFeed.stage("②b 管理页 3091 未起（3s 存活确认失败）——launcher.out 尾部：");
                 try {
                     File outF = new File(rootfsDir(fctx), "root/workspace/aiyayi-launcher/launcher.out");
                     if (outF.isFile()) {
@@ -533,7 +533,7 @@ public final class EngineManager {
                 } catch (Throwable t) {
                     BootLogFeed.raw("launcher.out 读取失败: " + t.getClass().getSimpleName());
                 }
-            } }, "mig-3093-alive");
+            } }, "mig-3091-alive");
             mon.setDaemon(true);
             mon.start();
         }
@@ -647,10 +647,10 @@ public final class EngineManager {
                 Thread.sleep(250);
             }
             if (running && !up) {
-                BootLogFeed.fail("④ 端口 3092 连通失败（90s 预算，attempts=" + attempts + "）");
-                throw new Exception("token 已出但 90s 内端口 3092 未连通");
+                BootLogFeed.fail("④ 端口 3090 连通失败（90s 预算，attempts=" + attempts + "）");
+                throw new Exception("token 已出但 90s 内端口 3090 未连通");
             }
-            BootLogFeed.ok("④ 端口 3092 连通（引擎应答正常，attempts=" + attempts + "）");
+            BootLogFeed.ok("④ 端口 3090 连通（引擎应答正常，attempts=" + attempts + "）");
             EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
                     + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
             BootLogFeed.ok("⑤ 引擎就绪（总耗时 "
@@ -784,11 +784,11 @@ public final class EngineManager {
                 }
                 sb.append("} ");
             }
-            // ② TCP 3092 Recv-Q（/proc/net/tcp 解析 :0C14，selftest 变体；3090=0C12/3091=0C13）
+            // ② TCP 3090 Recv-Q（/proc/net/tcp 解析 :0C12，selftest 变体；3090=0C12/3091=0C13）
             try {
                 for (String line : java.nio.file.Files.readAllLines(new File("/proc/net/tcp").toPath())) {
                     String[] f = line.trim().split("\\s+");
-                    if (f.length > 4 && f[1].endsWith(":0C14")) {
+                    if (f.length > 4 && f[1].endsWith(":0C12")) {
                         sb.append("RecvQ=").append(f[2]).append(' ');
                         break;
                     }
@@ -973,11 +973,11 @@ public final class EngineManager {
             boolean up = false;
             try {
                 java.net.Socket s = new java.net.Socket();
-                s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 1500);
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 1500);
                 s.close();
                 up = true;
             } catch (Exception ignore) {}
-            EngineLog.append(ctx, "[panel] vc53 独立 proot 拉起 " + (up ? "OK（3s TCP 3093 确认）" : "未确认（3093 不通；②b/⑥通道取证）"));
+            EngineLog.append(ctx, "[panel] vc53 独立 proot 拉起 " + (up ? "OK（3s TCP 3091 确认）" : "未确认（3091 不通；②b/⑥通道取证）"));
             // vc53 c)：看门狗生命周期挂钩——拉起确认即启动；未确认也启动（窗口计在途），
             // 启动失败路径（异常 return false 前）已由 catch 块 notePanelStartFailed 收口。
             if (up) PanelWatchdog.notePanelUp(ctx);
@@ -1476,7 +1476,7 @@ public final class EngineManager {
     }
 
     /**
-     * ②升级窗隔离：停 3093 面板 proot（自家 uid 同窗句柄的最大嫌疑源）。
+     * ②升级窗隔离：停 3091 面板 proot（自家 uid 同窗句柄的最大嫌疑源）。
      * reapOrphanPanelProcs 判据=cmdline 含 launcher.py 且 environ 含 AY_SELF_MODE=1
      * （只 SIGTERM 自家面板，3081 宿主面板别的 uid 天然豁免）。面板死了看门狗
      * decide() 走"进程消失=SKIP"分支不会中途拉回（PanelWatchdog 现行判定核语义）。
@@ -1484,7 +1484,7 @@ public final class EngineManager {
      */
     private static void quarantinePanelForUpgrade(Context ctx) {
         try {
-            BootLogFeed.stage("[vc13] 升级窗隔离：停 3093 面板 proot（同 uid 句柄占用嫌疑源）");
+            BootLogFeed.stage("[vc13] 升级窗隔离：停 3091 面板 proot（同 uid 句柄占用嫌疑源）");
             reapOrphanPanelProcs(ctx);
             // 补刀确认：SIGTERM 后最多等 4s 让 proot 收口（含 python 子进程退出）
             long deadline = System.currentTimeMillis() + 4000L;
@@ -1559,7 +1559,7 @@ public final class EngineManager {
      */
     private static void upgradeInPlace(Context ctx, File nm, File backup,
                                        String tag, boolean forward, boolean stopEngineFirst) throws Exception {
-        // ②升级窗隔离（3093 面板 proot=同 uid 句柄最大嫌疑）
+        // ②升级窗隔离（3091 面板 proot=同 uid 句柄最大嫌疑）
         quarantinePanelForUpgrade(ctx);
         // ④开窗前收尸（残留备份+半残检查，逐字日志）
         preUpgradeSweep(ctx, nm, backup);

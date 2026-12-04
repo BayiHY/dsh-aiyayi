@@ -76,7 +76,7 @@ public class PhoneBridgeServer {
         // bridge.json 带上 tcpPort，跨 uid 的 proot 侧走 TCP 读屏。token 握手照旧。
         try {
             // Android ART 对 v4 地址默认建 dual-stack v6 socket（netstat 显示 ::ffff:127.0.0.1），
-            // 实测该形态的 loopback 口 v4 connect 全超时（对照：python AF_INET 的 3081/3093 全通）。
+            // 实测该形态的 loopback 口 v4 connect 全超时（对照：python AF_INET 的 3081/3091 全通）。
             // 强制 IPv4-only 栈后再 bind（必须在第一个 socket 创建前设）。
             System.setProperty("java.net.preferIPv4Stack", "true");
             tcpServer = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));

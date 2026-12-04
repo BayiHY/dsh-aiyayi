@@ -96,11 +96,6 @@
             android:exported="false"
             android:label="迁移"/>
 
-        <!-- selftest v0.2：四区工具页（体检/练靶/端口扳机/shell 沙盒，v0.1 并入） -->
-        <activity android:name=".YiYiToolsActivity"
-            android:exported="false"
-            android:label="自测工具"/>
-
         <!-- v0.5.2 读屏之眼：配置按需订阅（typeWindowStateChanged 单事件），
              界面指向 res/xml/aiyayi_a11y_config.xml。 -->
         <service android:name=".AiyayiA11yService"

@@ -32,8 +32,8 @@ public class MainActivity extends Activity {
         // 读不到直接回落 3081（可能也是错的）。加重试 3 次×1s；仍读不到才回落 3081。
         for (int attempt = 0; attempt < 3; attempt++) {
             for (String path : new String[]{
-                    "/sdcard/1/dsh/panel-port-selftest.json",
-                    "/storage/emulated/0/1/dsh/panel-port-selftest.json"}) {
+                    "/sdcard/1/dsh/panel-port.json",
+                    "/storage/emulated/0/1/dsh/panel-port.json"}) {
                 try {
                     java.io.BufferedReader r = new java.io.BufferedReader(
                             new java.io.FileReader(path));
@@ -75,7 +75,7 @@ public class MainActivity extends Activity {
 
     private void gateMigrateByAdb5555() {
         // 本地 socket 主判据：APP 与手机共享网络栈，5555 TCP 可达性与端点/面板版本无关，
-        // 绕开 3091 旧 launcher 的 404 和 3093 端点无 adb 二进制的 probe-failed。
+        // 绕开 3091 旧 launcher 的 404 和 3091 端点无 adb 二进制的 probe-failed。
         toast("检测 5555 adb 中…");
         new Thread(new Runnable() {
             @Override public void run() {
@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
         }, "adb5555-gate").start();
     }
 
-    /** 5555 不通引导框：说明原因 + 按钮跳手机调试页（aiyayi://adb），照 YiYiTools adbReady 门禁模式。 */
+    /** 5555 不通引导框：说明原因 + 按钮跳手机调试页（aiyayi://adb），照迁移页 adb5555 门禁模式。 */
     private void showAdb5555GateDialog(String why) {
         String msg = "迁移需要先在手机调试中检测 127.0.0.1:5555 adb 可达。\n"
                 + "当前检测：" + (why == null || why.isEmpty() ? "未通过" : why)
@@ -196,10 +196,6 @@ public class MainActivity extends Activity {
                         gateMigrateByAdb5555();
                         return true;
                     }
-                    if ("selftest-tools".equals(host)) { // selftest v0.2：四区工具页（体检/练靶/扳机/沙盒）
-                        startActivity(new Intent(MainActivity.this, YiYiToolsActivity.class));
-                        return true;
-                    }
                     // vc54 ①：engine-start/env-upgrade 深链——路由核 deeplinkRoute 单测覆盖；
                     // 最小拦截不碰正常导航（先例教训）。
                     String act = deeplinkRoute(u.getScheme(), host);
@@ -281,8 +277,8 @@ public class MainActivity extends Activity {
                         // vc52 冻结案残留的孤儿（startPanel 不会跑=看门狗没挂靠点）。挂上后
                         // 冻结面板（TCP 通但 HTTP 零应答的 lost-wakeup 形态）90s 内被判定重启。
                         PanelWatchdog.notePanelUp(MainActivity.this);
-                        final String u = p91 ? "http://127.0.0.1:3093/"
-                                : "http://127.0.0.1:3092/?token=" + t;
+                        final String u = p91 ? "http://127.0.0.1:3091/"
+                                : "http://127.0.0.1:3090/?token=" + t;
                         runOnUiThread(new Runnable() {
                             @Override public void run() { mWebView.loadUrl(u); }
                         });
@@ -582,7 +578,7 @@ public class MainActivity extends Activity {
                 EngineManager.start(MainActivity.this,
                         EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                 EngineLog.append(MainActivity.this, "[vc58] 快修还原+重拉完成");
-                BootLogFeed.ok("[vc58] 快修还原完成，引擎已重拉（3092 回活）");
+                BootLogFeed.ok("[vc58] 快修还原完成，引擎已重拉（3090 回活）");
                 envUpgrading = false;
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
@@ -952,7 +948,7 @@ public class MainActivity extends Activity {
     /** 3090 引擎可达性（401/200 均算活）。 */
     private static boolean engineUp() {        try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                    new java.net.URL("http://127.0.0.1:3092/").openConnection();
+                    new java.net.URL("http://127.0.0.1:3090/").openConnection();
             c.setConnectTimeout(1200);
             c.setReadTimeout(1200);
             int code = c.getResponseCode();
@@ -1015,7 +1011,7 @@ public class MainActivity extends Activity {
         page.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("引擎（127.0.0.1:3092）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
+        msg.setText("引擎（127.0.0.1:3090）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(13);
         msg.setGravity(android.view.Gravity.CENTER);
@@ -1190,7 +1186,7 @@ public class MainActivity extends Activity {
         int code = -1;
         try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                    new java.net.URL("http://127.0.0.1:3092/").openConnection();
+                    new java.net.URL("http://127.0.0.1:3090/").openConnection();
             c.setConnectTimeout(1500);
             c.setReadTimeout(1500);
             code = c.getResponseCode();
@@ -1198,7 +1194,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             android.util.Log.e("MainActivity", "forensics curl", t);
         }
-        b.append("## ② curl 探活 127.0.0.1:3092\n\nHTTP ").append(code)
+        b.append("## ② curl 探活 127.0.0.1:3090\n\nHTTP ").append(code)
                 .append(code > 0 ? "（引擎有应答）" : "（引擎无应答/连不上）").append("\n\n");
         // ③ boot-log.jsonl 尾 5 行（双落点同查）
         b.append("## ③ boot-log.jsonl 尾 5 行\n### Download\n```\n");
@@ -1219,7 +1215,7 @@ public class MainActivity extends Activity {
         b.append(shOut(new String[]{"/system/bin/logcat", "-v", "time", "-d", "-t", "100"}));
         b.append("\n```\n");
         // ⑥ vc42 ①：launcher.py 存在性+size+launcher.out 尾 30 行（3091 静默死案取证通道）
-        b.append("## ⑥ launcher.py / launcher.out（3093 面板静默死案通道）\n```\n");
+        b.append("## ⑥ launcher.py / launcher.out（3091 面板静默死案通道）\n```\n");
         java.io.File lp = new java.io.File(getFilesDir(),
                 "runtime/rootfs/root/workspace/aiyayi-launcher/launcher.py");
         if (lp.isFile()) {
@@ -1557,7 +1553,7 @@ public class MainActivity extends Activity {
     /** 引擎就绪：恢复 WebView 视图（v0.5.1：悬浮控件全撤，纯净 WebView）；先探 3091 自家面板（2s），可达加载面板，否则直载引擎 token URL。 */
     /** vc42 状态机重跑入口（60s 判活失败后「重试」按钮）：重跑 3091 判活链。 */
     private void retryPanelProbe(final Button go) {
-        postBoot("重试管理页判活（3093）…", 100);
+        postBoot("重试管理页判活（3091）…", 100);
         new Thread(new Runnable() { @Override public void run() {
             boolean up = false;
             for (int i = 0; i < 20; i++) {   // 重试轮 ≤30s
@@ -1566,8 +1562,8 @@ public class MainActivity extends Activity {
             }
             final boolean fup = up;
             runOnUiThread(new Runnable() { @Override public void run() {
-                if (fup) enterPanel("http://127.0.0.1:3093/", true);
-                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3093 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+                if (fup) enterPanel("http://127.0.0.1:3091/", true);
+                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3091 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
             } });
         } }, "aiyayi-panel-retry").start();
     }
@@ -1634,7 +1630,7 @@ public class MainActivity extends Activity {
             });
         }
         // 平行说明行（终端区上方）：引擎就绪不受影响
-        BootLogFeed.ok("引擎已就绪（3092），「进入 DSH」不受影响——管理页问题单独修，不挡用");
+        BootLogFeed.ok("引擎已就绪（3090），「进入 DSH」不受影响——管理页问题单独修，不挡用");
     }
 
     private void switchToPanelAfterBoot(final Button go) {
@@ -1651,10 +1647,10 @@ public class MainActivity extends Activity {
                     t = EngineManager.token();
                 }
                 final String engineUrl = (t == null || t.isEmpty())
-                        ? "http://127.0.0.1:3093/" : "http://127.0.0.1:3092/?token=" + t;
+                        ? "http://127.0.0.1:3091/" : "http://127.0.0.1:3090/?token=" + t;
                 boolean p91 = false;
                 long t0 = System.currentTimeMillis();
-                for (int i = 0; i < 40; i++) {   // ≤60s：3093 判活轮询（插页心跳照跳）
+                for (int i = 0; i < 40; i++) {   // ≤60s：3091 判活轮询（插页心跳照跳）
                     if (panelProbe()) { p91 = true; break; }
                     try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
                     final long sec = (System.currentTimeMillis() - t0) / 1000;
@@ -1664,11 +1660,11 @@ public class MainActivity extends Activity {
                 }
                 if (p91) {
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        enterPanel("http://127.0.0.1:3093/", true);
+                        enterPanel("http://127.0.0.1:3091/", true);
                     } });
                 } else {
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        showPanelFail(go, "TCP 127.0.0.1:3093 不通（60s 判活超时；python 进程未存活——"
+                        showPanelFail(go, "TCP 127.0.0.1:3091 不通（60s 判活超时；python 进程未存活——"
                                 + "取证看⑥通道 launcher.out 尾部）");
                     } });
                 }
@@ -1680,7 +1676,7 @@ public class MainActivity extends Activity {
     private static boolean panelProbe() {
         try {
             java.net.Socket s = new java.net.Socket();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 2000);
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 2000);
             s.close();
             return true;
         } catch (Exception e) { return false; }
@@ -1850,7 +1846,7 @@ public class MainActivity extends Activity {
         title.setLayoutParams(tp);
 
         TextView msg = new TextView(this);
-        msg.setText("面板暂不可达：请回 APP 点「拉起环境」（管理页 3093 随环境拉起）后再打开");
+        msg.setText("面板暂不可达：请回 APP 点「拉起环境」（管理页 3091 随环境拉起）后再打开");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(14);
 

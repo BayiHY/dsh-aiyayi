@@ -425,7 +425,7 @@ public class AdbActivity extends Activity {
             @Override public void run() {
                 boolean localOk = probe5555Local();     // 主判据
                 String detail = "";
-                // 端点仅作补充信息（3093/3091 谁 200 用谁，404/无 adb 都不改变主判据）
+                // 端点仅作补充信息（3091/3091 谁 200 用谁，404/无 adb 都不改变主判据）
                 for (String base : panelBases()) {
                     try {
                         java.net.HttpURLConnection c = (java.net.HttpURLConnection)
