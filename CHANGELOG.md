@@ -5,6 +5,10 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 未发布（会话收口巡查；发版时并入对应版本号）
+- **新增「会话收口巡查」：把"收口落记忆"的提醒自动化**。此前只有手动习惯撑着——新建会话时回旧会话喊一嗓子"收口落记忆"，普通用户没这习惯，重要上下文经常死在忘了收口的老会话里。现在两条腿：**A. 新会话首轮注入**——扫描引擎会话存档（`$DSH_HOME/sessions`，只读），筛出阿依娅伊本体预设（`presetNames`，默认 `aiyayi`）的其他会话，判"结尾是否收口落记忆"，疑似未收口的整理成事实行注入（`[收口巡查]` 行，风格照 `[闹钟]`/`[重逢]`；事实与决策分离：只报会话标识+最后活动时间+判定依据，处置留给会话里的助手）；**B. 老会话复活自查**——未收口的老会话下次复活首轮，注入 `[收口巡查·补收口]`（"先补收口落记忆再干别的"）。收口判据：尾部 `tailTurns`（默认 2）轮内出现过 `closureTools`（remember/update_state/memory_organize/precompact_run/wish）落记忆类工具调用=已收口；否则最后活动距今超过 `idleHours`（默认 24h）判疑似未收口。防打扰三件套：每个会话每行只注一次（`<记忆根>/closure-patrol.json` 落盘去重）；自己不报自己；`presetNames` 之外的派生预设（worker/bag/retriever）不进扫描面。存档解包用 `node:zlib` 内建 `zstdDecompressSync`（Node ≥23.7），带 mtime/size 增量缓存；另有 B 腿进阶 `proactive`（主动向未收口会话投递提醒，默认关——被动等复活已够用）。`cordis.patch.yml` 里 `enabled`/`presetNames`/`tailTurns`/`idleHours`/`maxListed` 等可配；不硬编码任何用户专属路径/设备名/人名。新增 `test/closure-patrol.test.mjs`（53 断言，A/B 两腿全覆盖）。
+- 这版没有破坏性变更，你不需要做任何操作；升级后重启 DSH 生效（patchReload 不拾取 bundle 内变化，见坑 #37）。
+
 ## 1.27.1（2026-12-04）
 - **`engine_whoami` 的 engine/dsh 字段换上"本会话真源"优先链**（修掉两个设计缝）。此前 engine 只读 `/sdcard/1/dsh/runtime-url.json`（APP 受管 3090 的名牌），dsh 只读 `$DSH_HOME/env-version.json`——在自测壳引擎等"名牌写的是别的引擎、env-version 不存在"的环境里，两字段双双失真。现在：**engine** 优先解析 `DSH_WEB_URL` 的端口（本会话引擎亲自注入的伺服地址），未设/解析不出再落回名牌文件链路（1.27.0 逻辑保留）；**dsh** 优先读 `DSH_INSTALL_DIR` 自身及其向上逐级（最多 4 级）的 package.json（包根直读命中现役布局、包内深处也能兜到宿主引擎根），读不到再落回 `env-version.json` 链路。返回值新增 `engineFrom`（dsh_web_url/nameplate）与 `dshFrom`（install_pkg/env_version）来源标记，detail 人话里同步标注来源；环境变量全缺时行为与 1.27.0 完全一致（向后兼容）。名牌文件里的 token/url 照旧一个字节不外带。
 - **实弹验证修正：env 缺席时从 cmdline 解析**。env 优先链在引擎主进程落空——`DSH_WEB_URL`/`DSH_INSTALL_DIR` 只注入会话子进程，引擎主进程 environ 只有 `DSH_HOME`（doorplate-audit 2026-12-04 坐实），实报 engine=3090（名牌）/dsh=不可得。补第三级：读本进程 `/proc/self/cmdline`（null 分隔解析）提取 `--port` 与 bin.js 路径里的引擎目录——engine 优先链变 **DSH_WEB_URL → cmdline → 名牌**，dsh 候选链变 **DSH_INSTALL_DIR → cmdline 引擎目录 → env-version**，`engineFrom`/`dshFrom` 标记加 `cmdline`。

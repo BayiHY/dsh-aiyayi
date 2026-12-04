@@ -268,6 +268,25 @@
             name: 'dsh-aiyayi/manuals'
           - id: aiyayi-updates
             name: 'dsh-aiyayi/updates'
+          # 会话收口巡查（2026-12-04）：新会话首轮扫描引擎会话存档，把"疑似没收口
+          # 落记忆"的本体会话整理成事实行注入（[收口巡查]，风格照 [闹钟]/[重逢]；
+          # 事实与决策分离：插件只报事实，处置留给会话里的助手）。老会话复活首轮
+          # 注入 [收口巡查·补收口]（B 腿）。判据：尾部 tailTurns 轮内出现过
+          # closureTools 落记忆类工具调用=已收口；否则空闲超 idleHours 判疑似。
+          # 防打扰：每会话每行只注一次（<记忆根>/closure-patrol.json 去重）；
+          # 自己不报自己；presetNames 之外的派生 preset（worker/bag/retriever）不进扫描面。
+          # 扫描源：$DSH_HOME/sessions 的会话存档（.jsonl.zstd 用 node:zlib 内建
+          # zstdDecompressSync 解包，Node ≥23.7），只读、带 mtime/size 增量缓存。
+          - id: aiyayi-closure-patrol
+            name: 'dsh-aiyayi/closure-patrol'
+            config:
+              enabled: true
+              presetNames: ['aiyayi']
+              tailTurns: 2
+              idleHours: 24
+              maxListed: 3
+              resurrection: true
+              proactive: false
           # 压缩前沉淀（1.5.37）：在 dsh-compaction-basic 动手压缩前，把值得沉淀的
           # 知识先落盘（docs/ 经验文档 + 记忆 + 索引），让压缩只清流水。时机A=接近
           # 阈值自动触发（pre-step 量 token，ratio×threshold）；时机B=本体用
