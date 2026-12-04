@@ -1429,6 +1429,53 @@ public final class EngineManager {
     }
 
     /**
+     * 【第四刀·1.0 独立目录模式最小集④改写件】staging sweep（backport-plan §四判裁）。
+     * 原地模式的 preUpgradeSweep 收尸对象是 node_modules.vc56-backup（升级备份占坑）；
+     * 独立目录模式（装新目录→验活→切 shim→留旧→清旧，提案原则 c）下形态变了：
+     * 上轮失败残局 = staging 目录残留（/opt/dshN-new 半成品 / planb 式 *.bak-* 指针备份）。
+     * 纪律不变：逐字报错、如实报残缺形态、失败拒绝继续——只是收尸对象从"备份占坑"
+     * 换成"staging 残留"。四件套在独立模式下的去留总表：
+     *   ①errno 透出=保留原样（staging→新目录搬移/shim 指针原子换/旧目录清退仍有 rename，
+     *     诊断价值不随架构消失，见 osRename()）；
+     *   ②退避=降级（EBUSY 主链不再需要——新目录无人持句柄、shim 是小文件；
+     *     仅"清退旧目录"可能撞句柄，留一次重试或失败报 errno 人工介入，主链不移植）；
+     *   ③隔离=不移植（原则 c 事务里没有"停别人"步骤，独立模式不动活目录）；
+     *   ④收尸=本件（staging sweep 改写保留）；升级暂停窗=保留原样（UPGRADE_PAUSE_UNTIL，
+     *     独立模式装新目录仍跑 npm install 仍起 proot，reapOrphanProots 误杀风险同在）。
+     * 触发时机：1.0 升级事务开窗前调用（对应原地模式的 preUpgradeSweep 位）。
+     *
+     * @param stagingRoots 候选 staging 残留根（如 /opt/dshN-new、/opt/dshN-new/node_modules 等）
+     * @return 实际清掉的残留路径清单（空=干净，常态）
+     */
+    static java.util.List<String> stagingSweep(Context ctx, File... stagingRoots) {
+        java.util.List<String> swept = new java.util.ArrayList<>();
+        for (File root : stagingRoots) {
+            boolean exist = root.exists();
+            boolean dir = root.isDirectory();
+            BootLogFeed.log("INFO", "[1.0-staging-sweep] 残留检查：" + root.getAbsolutePath()
+                    + "(dir=" + dir + ",exist=" + exist + ")");
+            if (!exist) continue;
+            if (!dir) {
+                // 半残形态：存在但非目录=上轮半途残骸，如实报、删之（文件级残留无递归风险）
+                BootLogFeed.log("WARN", "[1.0-staging-sweep] 半残（存在但非目录）——清之");
+            }
+            try {
+                RuntimeExtractor.rmrf(root);
+            } catch (Throwable t) {
+                throw new IllegalStateException("[1.0-staging-sweep] 收尸失败：" + t.getClass().getSimpleName()
+                        + ": " + t.getMessage() + " —— 上轮事务残局，人工处理 " + root.getAbsolutePath());
+            }
+            if (root.exists()) {
+                throw new IllegalStateException("[1.0-staging-sweep] rmrf 后仍在（delete 全静默失败，多见句柄占用/SELinux）"
+                        + " —— 拒绝继续 " + root.getAbsolutePath());
+            }
+            swept.add(root.getAbsolutePath());
+            BootLogFeed.ok("[1.0-staging-sweep] 已清：" + root.getAbsolutePath());
+        }
+        return swept;
+    }
+
+    /**
      * ②升级窗隔离：停 3093 面板 proot（自家 uid 同窗句柄的最大嫌疑源）。
      * reapOrphanPanelProcs 判据=cmdline 含 launcher.py 且 environ 含 AY_SELF_MODE=1
      * （只 SIGTERM 自家面板，3081 宿主面板别的 uid 天然豁免）。面板死了看门狗
