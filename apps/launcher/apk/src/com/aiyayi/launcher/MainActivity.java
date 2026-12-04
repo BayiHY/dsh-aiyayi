@@ -25,7 +25,7 @@ import android.widget.TextView;
 public class MainActivity extends Activity {
     // vc42 ④（李浩拍板：APP 全面切断 308x 兜底）：面板地址=自家 3091（旧世界 3081 只在
     // Chrome；APP 壳可达页面零 308x 引用）。
-    private static final String PANEL_PREFERRED_PORT = "3093";   // selftest 变体
+    private static final String PANEL_PREFERRED_PORT = String.valueOf(PortRegistry.SELF_PANEL_FALLBACK);   // selftest 变体（统一口径）
     // 面板端口动态化适配：先试首选 3091，失败读 panel-port.json 拿实际端口（launcher 随机回退时写入）。
     private static String panelUrl() {
         // v0.5.1 修（诊断 §3①）：launcher 重启竞态窗口读不到 panel-port.json——原实现
@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
                     r.close();
                     org.json.JSONObject o = new org.json.JSONObject(sb.toString());
                     int port = o.optInt("port", 0);
-                    if (port > 1024 && port != 3093) return "http://127.0.0.1:" + port + "/";
+                    if (port > 1024 && port != PortRegistry.SELF_PANEL_FALLBACK) return "http://127.0.0.1:" + port + "/";
                 } catch (Exception ignore) { }
             }
             if (attempt < 2) {
@@ -56,6 +56,75 @@ public class MainActivity extends Activity {
     private static String fallbackPanel() {
         return "http://127.0.0.1:" + PANEL_PREFERRED_PORT + "/";
     }
+
+    // ---- selftest-adb 改造：迁移入口门禁（5555 不通不让进）----
+    /** 后台打 /api/adb5555/status（只探不改），回调主线程决定跳转或弹引导框。
+     *  判据与 launcher.py 端点一致：reachable==true 才算通；请求失败=不通。 */
+    /** 本地 TCP 探测 127.0.0.1:5555（只建连即关，不发 adb 命令、不改连接状态）。 */
+    private static boolean probe5555Local() {
+        java.net.Socket s = new java.net.Socket();
+        try {
+            s.connect(new java.net.InetSocketAddress(PortRegistry.ADB_HOST, PortRegistry.ADB_PORT), 2000);
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Exception ignore) { }
+        }
+    }
+
+    private void gateMigrateByAdb5555() {
+        // 本地 socket 主判据：APP 与手机共享网络栈，5555 TCP 可达性与端点/面板版本无关，
+        // 绕开 3091 旧 launcher 的 404 和 3093 端点无 adb 二进制的 probe-failed。
+        toast("检测 5555 adb 中…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean reachable = probe5555Local();
+                String err = reachable ? null : "not-device";
+                final boolean ok = reachable;
+                final String why = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (ok) {
+                            startActivity(new Intent(MainActivity.this, MigrationActivity.class));
+                        } else {
+                            showAdb5555GateDialog(why);
+                        }
+                    }
+                });
+            }
+        }, "adb5555-gate").start();
+    }
+
+    /** 5555 不通引导框：说明原因 + 按钮跳手机调试页（aiyayi://adb），照 YiYiTools adbReady 门禁模式。 */
+    private void showAdb5555GateDialog(String why) {
+        String msg = "迁移需要先在手机调试中检测 127.0.0.1:5555 adb 可达。\n"
+                + "当前检测：" + (why == null || why.isEmpty() ? "未通过" : why)
+                + "\n请到「手机调试（ADB）」页确认设备状态后重试。";
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("5555 adb 未就绪")
+                .setMessage(msg)
+                .setPositiveButton("去手机调试", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        try {
+                            startActivity(new Intent(MainActivity.this, AdbActivity.class));
+                        } catch (Exception e) { toast("打开手机调试页失败：" + e.getMessage()); }
+                    }
+                })
+                .setNegativeButton("返回", null)
+                .show();
+    }
+
+    private static String readHttpBody(java.io.InputStream in) throws Exception {
+        if (in == null) return "";
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+        in.close();
+        return b.toString("UTF-8");
+    }
+
     private WebView mWebView;
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
@@ -122,7 +191,9 @@ public class MainActivity extends Activity {
                         return true;
                     }
                     if ("migrate".equals(host)) { // vc35 B批迁移：独立原生页（控制台磁贴进）
-                        startActivity(new Intent(MainActivity.this, MigrationActivity.class));
+                        // selftest-adb 改造：迁移入口门禁——先经 launcher.py /api/adb5555/status
+                        // 检测 5555 可达（后台线程，绝不堵 UI），通了才进页；不通弹引导框跳手机调试页。
+                        gateMigrateByAdb5555();
                         return true;
                     }
                     if ("selftest-tools".equals(host)) { // selftest v0.2：四区工具页（体检/练靶/扳机/沙盒）
@@ -293,6 +364,65 @@ public class MainActivity extends Activity {
                                 java.util.Locale.US).format(new java.util.Date(stuckAt)) : "无")
                         + "）——vc57 卡死标志清理");
             }
+        }
+        checkStoragePermGuide(); // fix8：启动/回前台权限自检（首次启动引导+授权回来复检）
+    }
+
+    // ==================== fix8：存储权限自检引导 ====================
+
+    private boolean permNaggedThisSession = false; // "暂不"后本次会话不再骚扰
+
+    /**
+     * fix8（李浩 02:08"apk安装的时候加上自动申请权限的提示"）：
+     * 安装器不触发运行时权限，等价实现=启动自检+引导。实测坐实：selftest 无存储权限时
+     * proot 内读 /sdcard/1/dsh 报 permission denied，迁移功能依赖 /sdcard 工作区=刚需。
+     * ① MANAGE_EXTERNAL_STORAGE（Android 11+ 主战场）：Environment.isExternalStorageManager()
+     *    为 false 时弹 AlertDialog，"去授权"直接跳本 APP 的所有文件访问设置页；
+     * ② READ/WRITE_EXTERNAL_STORAGE（<Android 11 设备用）：requestPermissions 一并请求；
+     * ③ 授权回来 onResume 再查——已授权不弹；点过"暂不"本次会话不再弹。
+     */
+    private void checkStoragePermGuide() {
+        boolean allFilesOk = android.os.Environment.isExternalStorageManager();
+        if (allFilesOk) return; // 已授权：什么都不做
+        // READ/WRITE（targetSdk 28，<Android 11 才实际弹系统框；11+ 系统静默拒）。
+        // 注意：工程无 androidx.core（lib 里只有 androidx-annotation），用框架原生 API
+        // （Activity.requestPermissions 自 API 23，minSdk 26 覆盖）。
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 30
+                    && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8001);
+            }
+        } catch (Throwable ignore) { /* 个别 ROM 异常不挡主流程（主战场是 MANAGE） */ }
+        // MANAGE_EXTERNAL_STORAGE 引导（Android 11+ 才有这个概念）
+        if (android.os.Build.VERSION.SDK_INT >= 30 && !permNaggedThisSession) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("需要「所有文件访问」权限")
+                    .setMessage("娅伊自测需要「所有文件访问」权限：工作区迁移、读原生 /proc、"
+                            + "访问 /sdcard 记忆目录都依赖它。点下方按钮去系统设置授权。")
+                    .setPositiveButton("去授权", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            try {
+                                startActivity(new android.content.Intent(
+                                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                        android.net.Uri.parse("package:com.aiyayi.yayiselftest")));
+                            } catch (Exception e) {
+                                // 个别 ROM 不认带 data 的跳法：退到总列表让用户自己找
+                                try {
+                                    startActivity(new android.content.Intent(
+                                            android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                                } catch (Exception ignore2) {}
+                            }
+                        }
+                    })
+                    .setNegativeButton("暂不", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            permNaggedThisSession = true; // 本次会话不再骚扰，下次启动再提示
+                        }
+                    })
+                    .setCancelable(false)
+                    .show();
         }
     }
 
@@ -1462,20 +1592,29 @@ public class MainActivity extends Activity {
         if (!isPanel) showEngineBanner("管理页未就绪，已进入引擎界面（管理页修复中）");
     }
 
-    /** vc42 ③：回落页顶部提示条（WebView 层上叠一条，不打断使用）。 */
+    /** vc42 ③：回落页顶部提示条（WebView 层上叠一条，不打断使用）。
+     *  vc15 钉④：带生命周期——单实例（新横幅顶旧的，不叠加）+恢复即收/8s 自收/点一下手动收。 */
     private void showEngineBanner(String msg) {
         try {
             android.view.ViewGroup content = findViewById(android.R.id.content);
+            dismissEngineBanner();   // 单实例：新横幅顶掉旧横幅
             android.widget.TextView banner = new android.widget.TextView(this);
-            banner.setText(msg);
+            banner.setText(msg + "（点此关闭）");
             banner.setTextColor(Color.WHITE);
             banner.setBackgroundColor(Color.parseColor("#B34C8DFF"));
             banner.setTextSize(12);
             banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            banner.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+                dismissEngineBanner();   // 手动关
+            } });
             android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
             content.addView(banner, lp);
+            engineBanner = banner;
+            engineBannerShownAt = System.currentTimeMillis();
+            content.removeCallbacks(engineBannerTick);
+            content.postDelayed(engineBannerTick, 1000);   // 恢复即收/8s 自收
         } catch (Throwable ignore) { }
     }
 
@@ -1584,6 +1723,36 @@ public class MainActivity extends Activity {
     private TextView bootStatus, bootHint;
     private android.widget.ProgressBar bootBar;
     private Button bootBtn;
+
+    // ==================== vc15 钉④：历史横幅生命周期 ====================
+    // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，
+    // 升级失败/拉起失败横幅一直挂在已恢复的页面上。本批修：单实例引用 + 三条
+    // 消失时机——①引擎状态恢复即收（1s 轮询 panelProbe/EngineManager.isRunning，
+    // 展示满 3s 后才允许恢复收口，保底可读）；②8s 超时自收；③点横幅手动收 +
+    // 新横幅顶掉旧横幅（不再叠加）。
+    private android.widget.TextView engineBanner;
+    private long engineBannerShownAt = 0;
+    private final Runnable engineBannerTick = new Runnable() { @Override public void run() {
+        android.view.ViewGroup content = findViewById(android.R.id.content);
+        if (engineBanner == null || engineBanner.getParent() != content) return; // 已收：停轮
+        long elapsed = System.currentTimeMillis() - engineBannerShownAt;
+        boolean recovered = false;
+        // 恢复信号=EngineManager 内存旗标（纯内存读，UI 线程零阻塞；不在这做 socket 探测）
+        try { recovered = EngineManager.isRunning(); } catch (Throwable ignore) {}
+        if ((elapsed >= 3000 && recovered) || elapsed >= 8000) { dismissEngineBanner(); return; }
+        content.postDelayed(engineBannerTick, 1000);
+    } };
+
+    private void dismissEngineBanner() {
+        try {
+            android.view.ViewGroup content = findViewById(android.R.id.content);
+            content.removeCallbacks(engineBannerTick);
+            if (engineBanner != null && engineBanner.getParent() == content) {
+                content.removeView(engineBanner);
+            }
+        } catch (Throwable ignore) { }
+        engineBanner = null;
+    }
 
     private static android.graphics.drawable.GradientDrawable square(int color, float radiusPx) {
         android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();

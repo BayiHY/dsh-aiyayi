@@ -14,6 +14,8 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.File;
+
 /**
  * v0.5.1：手机调试独立原生页（原 v0.4.3 MainActivity 悬浮 ADB 卡整体迁入——李浩晨间
  * 定稿戒律：壳层悬浮控件全撤，入口改面板控制台页 aiyayi://adb scheme）。
@@ -32,7 +34,8 @@ public class AdbActivity extends Activity {
 
     private TextView adbStatus;
     private TextView adbPairMsg;
-    private android.widget.EditText adbConnInput;
+    private TextView adb5555CheckStatus;   // selftest-adb：5555 纯检测状态行（只探不改）
+    // 外层手动 LAN 输入框已删（李浩 12-02：配对框已有 IP:端口输入，外层冗余）。
     private android.widget.Switch adbAuto;
     private android.widget.Switch adbKeep5555;
     private Handler uiHandler;
@@ -104,14 +107,8 @@ public class AdbActivity extends Activity {
         adbStatus.setPadding(0, dp(4), 0, dp(4));
         card.addView(adbStatus);
 
-        // 手动连接地址（v0.5.1 降级为手动输入：LAN IP 漂移，回环 5555 才是第一顺位）
-        adbConnInput = new android.widget.EditText(this);
-        adbConnInput.setHint("手动 LAN 地址 IP:端口（可空，一般不用填）");
-        adbConnInput.setTextColor(FG);
-        adbConnInput.setHintTextColor(SUB);
-        adbConnInput.setTextSize(12);
-        adbConnInput.setSingleLine(true);
-        card.addView(adbConnInput);
+        // 外层手动 LAN 输入框已删（李浩 12-02：配对框已有 IP:端口输入，两处重复易困惑）。
+        // 一键连接保留 ①127.0.0.1 回环 + ③mDNS/缓存自动链；如需手动地址走配对框。
 
         adbPairMsg = new TextView(this);
         adbPairMsg.setTextColor(GREEN);
@@ -141,6 +138,25 @@ public class AdbActivity extends Activity {
         });
         card.addView(connBtn);
         card.addView(adbPairMsg);
+
+        // selftest-adb：5555 纯检测（只探不改，绝不 connect）——走 launcher.py /api/adb5555/status。
+        // APK 自身 exec 不了 adb（设备原生无 /system/bin/adb），必须经面板端点代跑。
+        Button check5555Btn = new Button(this);
+        check5555Btn.setText("检测 " + PortRegistry.ADB_HOST + ":" + PortRegistry.ADB_PORT + " 能否访问（只探不改）");
+        check5555Btn.setTextColor(FG);
+        check5555Btn.setTextSize(12);
+        check5555Btn.setPadding(0, dp(8), 0, dp(8));
+        check5555Btn.setBackground(square(CARD, dp(6)));
+        check5555Btn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkAdb5555(); }
+        });
+        card.addView(check5555Btn);
+        adb5555CheckStatus = new TextView(this);
+        adb5555CheckStatus.setTextColor(SUB);
+        adb5555CheckStatus.setTextSize(12);
+        adb5555CheckStatus.setPadding(0, dp(2), 0, dp(4));
+        adb5555CheckStatus.setText(PortRegistry.ADB_PORT + " 检测：未检测");
+        card.addView(adb5555CheckStatus);
 
         adbAuto = new android.widget.Switch(this);
         adbAuto.setText("自动重连");
@@ -306,27 +322,17 @@ public class AdbActivity extends Activity {
         }, "aiyayi-pair").start();
     }
 
-    /** 一键连接（v0.5.1 策略）：① 127.0.0.1:5555 回环（实测真通）→ ② 手动输入 → ③ mDNS/缓存自动链。 */
+    /** 一键连接：① 127.0.0.1:5555 回环（实测真通）→ ② mDNS/缓存自动链。
+     *  外层手动 LAN 输入框已删（配对框有 IP:端口输入），手动地址需求走配对框。 */
     private void adbConnect() {
         final AdbManager m = AdbKeepService.sharedAdb;
         if (m == null) { setPairMsg("服务未运行：稍候重试", false); return; }
         if (!m.status().paired) { setPairMsg("未配对：先点「配对」", true); return; }
-        final String input = adbConnInput == null ? "" : adbConnInput.getText().toString().trim();
         setPairMsg("连接中…", false);
         new Thread(new Runnable() {
             @Override public void run() {
-                boolean ok = m.connectOnce("127.0.0.1", 5555); // ① 回环第一顺位
-                if (!ok && !input.isEmpty()) {                 // ② 手动 LAN
-                    String host = input;
-                    int port = 0;
-                    if (input.contains(":")) {
-                        int i = input.lastIndexOf(':');
-                        try { port = Integer.parseInt(input.substring(i + 1)); } catch (Exception ig) { port = 0; }
-                        host = input.substring(0, i);
-                    }
-                    ok = m.connectOnce(host, port);
-                }
-                if (!ok) ok = m.connectOnce();                 // ③ 自动链
+                boolean ok = m.connectOnce(PortRegistry.ADB_HOST, PortRegistry.ADB_PORT); // ① 回环第一顺位
+                if (!ok) ok = m.connectOnce();  // ② mDNS/缓存自动链（手动地址走配对框）
                 final boolean fok = ok;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
@@ -386,6 +392,92 @@ public class AdbActivity extends Activity {
         adbPairMsg.setTextColor(isErr ? RED : GREEN);
         adbPairMsg.setText(s);
         adbPairMsg.setVisibility(View.VISIBLE);
+    }
+
+    // ---------- selftest-adb：5555 纯检测（只探不改）----------
+
+    /** 检测端点候选基址——统一从 PortRegistry 取（动态端口文件 + APP 约定 fallback），
+     *  谁返回 200 用谁，不依赖端口文件是否存在。端口口径单一真相源，不在此写死数字。 */
+    private static String[] panelBases() {
+        return PortRegistry.panelBases();
+    }
+
+    /** 本地 TCP 探测 127.0.0.1:5555（只建连即关，不发 adb 命令、不改连接状态）。
+     *  APP 与手机原生共享网络栈，端点/面板版本都影响不到这个判据——作为检测主信号。 */
+    private static boolean probe5555Local() {
+        java.net.Socket s = new java.net.Socket();
+        try {
+            s.connect(new java.net.InetSocketAddress(PortRegistry.ADB_HOST, PortRegistry.ADB_PORT), 2000);
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Exception ignore) { }
+        }
+    }
+
+    /** 检测 5555：本地 socket 主判据给真实 ✓通/✗不通；端点仅取补充 detail（失败不影响判定）。 */
+    private void checkAdb5555() {
+        if (adb5555CheckStatus == null) return;
+        adb5555CheckStatus.setTextColor(SUB);
+        adb5555CheckStatus.setText(PortRegistry.ADB_PORT + " 检测：检测中…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean localOk = probe5555Local();     // 主判据
+                String detail = "";
+                // 端点仅作补充信息（3093/3091 谁 200 用谁，404/无 adb 都不改变主判据）
+                for (String base : panelBases()) {
+                    try {
+                        java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                                new java.net.URL(base + "api/adb5555/status").openConnection();
+                        c.setConnectTimeout(1200);
+                        c.setReadTimeout(2000);
+                        int code = c.getResponseCode();
+                        String body = read5555Body(code >= 400 ? c.getErrorStream() : c.getInputStream());
+                        c.disconnect();
+                        if (code == 200) {
+                            org.json.JSONObject o = new org.json.JSONObject(body);
+                            detail = o.optString("detail", "");
+                            break;
+                        }
+                    } catch (Exception ignore) { }
+                }
+                final String v = localOk ? "device" : "not-device";
+                final String d = detail;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (adb5555CheckStatus == null) return;
+                        String text;
+                        if ("device".equals(v)) {
+                            adb5555CheckStatus.setTextColor(GREEN);
+                            text = PortRegistry.ADB_PORT + " 检测：✓ 通（device，只探未改连接状态）";
+                        } else if ("not-device".equals(v) || "probe-failed".equals(v)) {
+                            adb5555CheckStatus.setTextColor(RED);
+                            text = PortRegistry.ADB_PORT + " 检测：✗ 不通（" + v + "）"
+                                    + (d == null || d.isEmpty() ? "" : " " + safe5555(d));
+                        } else {
+                            adb5555CheckStatus.setTextColor(RED);
+                            text = PortRegistry.ADB_PORT + " 检测：请求失败（端点不可达：" + (d == null ? "" : safe5555(d)) + "）";
+                        }
+                        adb5555CheckStatus.setText(text);
+                    }
+                });
+            }
+        }, "adb5555-check").start();
+    }
+
+    private static String read5555Body(java.io.InputStream in) throws Exception {
+        if (in == null) return "";
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+        in.close();
+        return b.toString("UTF-8");
+    }
+
+    private static String safe5555(String s) {
+        return s == null ? "" : (s.length() > 80 ? s.substring(0, 80) : s);
     }
 
     /** 状态行：读 sharedAdb 实时快照（未配对/已配对未连/已连接 host:port）。 */

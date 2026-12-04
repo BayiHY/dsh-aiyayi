@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.aiyayi.yayiselftest"
-    android:versionCode="12"
-    android:versionName="0.2.0-alpha">
+    android:versionCode="16"
+    android:versionName="0.2.4-alpha">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
 
@@ -13,6 +13,9 @@
          ③ 存储权限（targetSdk 28 legacy 语义）：bridge.json/黑匣子尽力落公共目录用。 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+    <!-- fix8（2026-12-03）：「所有文件访问」——迁移/proot 读 /sdcard 工作区刚需；
+         启动自检引导见 MainActivity.checkStoragePermGuide() -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
     <queries>
         <package android:name="io.github.ccch1mneyyy.dsh_app"/>
     </queries>

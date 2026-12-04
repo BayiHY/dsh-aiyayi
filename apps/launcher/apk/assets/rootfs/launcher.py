@@ -1335,6 +1335,162 @@ def _mig_state_snapshot():
     return dict(MIG_STATE)
 
 
+
+# ---- adb 5555 门禁 + 实例发现（selftest-adb 改造，仅显示层/门禁）----
+ADB5555_HOST = "127.0.0.1"
+ADB5555_PORT = 5555
+ADB5555_TIMEOUT_S = 5
+# adb 二进制候选路径：宿主机 proot=/usr/bin/adb；APP 自家 proot 可能没有——
+# instances-via-adb 用，找不到时如实返回，不影响 5555 可达性判定（走 socket）。
+ADB5555_BIN_CANDIDATES = ["/usr/bin/adb", "/system/bin/adb",
+                          "/usr/local/bin/adb", "/opt/android-sdk/platform-tools/adb"]
+# 11-29 历史静态快照（只读展示补全字段，非实时）。端口/PID/补丁集走实时 adb（可用时）。
+ADB5555_SNAPSHOT = "/sdcard/1/dsh/tmp/vc43-inst.json"
+
+
+def _adb5555_find_bin():
+    for p in ADB5555_BIN_CANDIDATES:
+        try:
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _adb5555_socket_probe(host=ADB5555_HOST, port=ADB5555_PORT, timeout_s=ADB5555_TIMEOUT_S):
+    """纯 TCP connect 探测 5555——只建连即关（不是 adb 协议握手，不改连接状态）。
+    proot 共享网络栈，任一 proot 层都能用；不依赖 adb 二进制。
+    返回 (reachable: bool, detail: str)。"""
+    try:
+        import socket
+        s = socket.create_connection((host, port), timeout=timeout_s)
+        s.close()
+        return True, ""
+    except Exception as exc:
+        return False, f"{exc.__class__.__name__}: {exc}"
+
+
+def api_adb5555_status():
+    """GET /api/adb5555/status：只探不改（TCP connect 即关，绝不发 adb 命令）。
+    TCP 能连上 5555 即 device（通）；连不上=not-device；异常=probe-failed。
+    另附 adb_bin_available 供上层判断实例发现能力，不参与通/不通判定。"""
+    reachable, detail = _adb5555_socket_probe()
+    return {"ok": True,
+            "reachable": reachable,
+            "state": "device" if reachable else None,
+            "verdict": ("device" if reachable
+                        else ("not-device" if "Timeout" not in detail and "timeout" not in detail
+                              else "probe-failed")),
+            "detail": "" if reachable else detail[:200],
+            "probe": "tcp-connect-127.0.0.1:5555",
+            "adb_bin_available": _adb5555_find_bin() is not None}
+
+
+def _adb5555_run(args, timeout_s=ADB5555_TIMEOUT_S):
+    """spawn 找到的 adb（多路径），返回 (rc, stdout, stderr)；无 adb 返回 rc=-2+明确错误。"""
+    binary = _adb5555_find_bin()
+    if binary is None:
+        return -2, "", "adb binary not found in proot (tried: %s)" % ",".join(ADB5555_BIN_CANDIDATES)
+    cmd = [binary, "-s", f"{ADB5555_HOST}:{ADB5555_PORT}"] + list(args)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        return p.returncode, (p.stdout or ""), (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return -1, "", "adb timeout"
+    except Exception as exc:
+        return -1, "", f"{exc.__class__.__name__}: {exc}"
+
+
+def _adb5555_parse_proc_cmdline(raw):
+    """解析 adb shell 输出的 /proc/<pid>/cmdline（NUL 已转空格），只取 node bin.js 引擎进程。
+    返回 {port: {"pid", "port", "node_modules_root", "patch_tags", "role"}}。"""
+    found = {}
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line.startswith("/proc/"):
+            continue
+        parts = line.split(" ", 1)
+        if len(parts) != 2:
+            continue
+        pid = parts[0].split("/")[2]
+        if not pid.isdigit():
+            continue
+        cl = parts[1]
+        # 只认真正的 dsh web 引擎进程（node ...bin.js web ...），排除 proot/sh/script 包装层
+        if "bin.js" not in cl or " web " not in cl:
+            continue
+        port = None
+        toks = cl.split()
+        for i, t in enumerate(toks):
+            if t == "--port" and i + 1 < len(toks):
+                port = toks[i + 1]
+        if not port or not port.isdigit():
+            continue
+        tags = [t.split("/")[-1].replace(".patch.yml", "") for t in toks if t.endswith(".patch.yml")]
+        root = ""
+        for t in toks:
+            if "/node_modules/" in t:
+                idx = t.index("/node_modules/")
+                root = t[:idx + len("/node_modules")]
+                break
+        # 角色口径：3080=原生官方引擎(PROTECTED，只读监控)，3082=旧受管实例，
+        # 3090=当前 AI 引擎，3092=selftest 变体。其余一律标 unknown，不猜。
+        role = {"3080": "native-official", "3082": "legacy-managed",
+                "3090": "current-engine", "3092": "selftest-variant"}.get(port, "unknown")
+        found[port] = {"pid": int(pid), "port": port,
+                       "node_modules_root": root, "patch_tags": tags, "role": role}
+    return found
+
+
+def api_migrate_instances_via_adb():
+    """GET /api/migrate/instances-via-adb：经 adb 5555 实时读 /proc/*/cmdline 发现
+    3080/3082 等原生实例（端口/PID/node_modules 根/补丁集）；私有目录字段拿不到，
+    用 11-29 静态快照补全并明确标 historical。3090 当前引擎仅元数据、不当迁移源。
+    不碰 mig_pack / run / package，纯只读发现。"""
+    rc, out, err = _adb5555_run(["shell",
+        'for f in $(grep -al -- "--port" /proc/[0-9]*/cmdline 2>/dev/null); do '
+        'printf "%s " "${f%/cmdline}"; tr "\\000" " " < "$f"; echo; done'],
+        timeout_s=12)
+    live = _adb5555_parse_proc_cmdline(out) if rc == 0 else {}
+    snap = {"instances": []}
+    snap_ok = False
+    try:
+        with open(ADB5555_SNAPSHOT, "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+            snap_ok = bool(snap.get("ok"))
+    except Exception:
+        pass
+    # 快照按端口建索引，给实时发现的实例补完整卡片字段（标注历史来源）
+    snap_by_port = {}
+    for inst in snap.get("instances", []):
+        for p in inst.get("engine_ports", []) or []:
+            snap_by_port[str(p)] = inst
+    instances = []
+    for port in sorted(live, key=lambda x: int(x)):
+        meta = live[port]
+        item = dict(meta)
+        hist = snap_by_port.get(port)
+        if hist:
+            for k in ("home", "bytes", "plugins", "plugin_names", "config_files",
+                      "profiles", "credentials_fingerprint"):
+                if k in hist:
+                    item[k] = hist[k]
+            item["historical_fields"] = ["home", "bytes", "plugins", "plugin_names",
+                                         "config_files", "profiles", "credentials_fingerprint"]
+        item["exists"] = True
+        item["data_source"] = "live-adb:/proc/cmdline"
+        instances.append(item)
+    return {"ok": True, "instances": instances,
+            "source_semantics": ("实时=端口/PID/node_modules根/补丁集(adb /proc/cmdline)；"
+                                 "历史快照=home/bytes/plugins/config/profiles/凭证指纹"
+                                 "（11-29 静态快照，非实时，仅供展示）"),
+            "snapshot_available": snap_ok,
+            "snapshot_path": ADB5555_SNAPSHOT,
+            "adb_rc": rc, "adb_error": (err or "")[:200],
+            "note": "只读发现；私有目录字段 adb 无权限，取历史快照补全；3090 为当前引擎不当迁移源"}
+
+
 def api_migrate_instances():
     """GET /api/migrate/instances：实例清单+体积/插件数/配置数估算字段。凭证值零返回。"""
     try:
@@ -1821,28 +1977,68 @@ def _npm_latest_compare():
             "rollback": _rollback_state()}
 
 
+def _engine_http_alive(timeout=2.0):
+    """vc15 钉⑤：引擎 3092 HTTP 探活——任何 HTTP 应答（含 401/4xx）=活，
+    连接拒绝/超时=死。存在性（目录在）≠健康度，半残现场靠这个分辨。"""
+    import urllib.error as _ue
+    try:
+        import urllib.request as _ur
+        req = _ur.Request("http://127.0.0.1:%d/" % SELF_ENGINE_PORT,
+                          headers={"User-Agent": "aiyayi-launcher-vc15"})
+        try:
+            with _ur.urlopen(req, timeout=timeout) as f:
+                f.read(1)
+            return True
+        except _ue.HTTPError:
+            return True   # 401 等也是 HTTP 应答：引擎活着
+    except Exception:
+        return False
+
+
 def _rollback_state():
-    """vc58 ④：快修还原状态探测（只读，零动作）——vc57 升级挂死现场：
-    node_modules 被原子备份挪走（node_modules.vc56-backup）未还原，引擎死于
-    ERR_MODULE_NOT_FOUND。backup 在 + node_modules 不在 = rescue 可用。
-    注意：这条在升级「成功收尾」或「失败回滚」时都会变回 in_place（真三态，不猜）。"""
-    st = {"rescue": False, "in_place": False, "backup_version": None}
+    # vc15 钉⑤：rescue 判活升级为「存在性+健康度」——原 TODO（判活被骗）本批修。
+    # 三态扩展：① rescue=nm 缺+备份在（vc57 挂死，原语义不变）；② half-dead=
+    #   nm 在但引擎 3092 HTTP 不可达（401 探测超时）——半残，rescue 按钮亮（APP 侧
+    #   rollbackNodeModules 幂等自判：nm 在就直接重拉引擎）；③ residual=引擎在线但
+    #   残留 .vc56-backup 占坑——残局信号。backup 缺 backup_version 不再让语义模糊，
+    #   只作降级信号进 state 文案。
+    """vc58 ④ + vc15 钉⑤：快修还原状态探测（只读，零动作）。
+    注意：这条在升级「成功收尾」或「失败回滚」时都会变回 in_place/ok。"""
+    st = {"rescue": False, "in_place": False, "backup_version": None,
+          "engine_alive": None, "half_dead": False, "residual": False,
+          "backup_version_ok": False, "state": "absent"}
     try:
         bk = "/opt/dsh/node_modules.vc56-backup"
         nm = "/opt/dsh/node_modules"
-        if os.path.isdir(nm):
+        nm_in = os.path.isdir(nm)
+        bk_in = os.path.isdir(bk)
+        if nm_in:
             st["in_place"] = True
-        if os.path.isdir(bk):
+            st["engine_alive"] = _engine_http_alive()   # 健康度：nm 在才探（避免无谓等待）
+            if st["engine_alive"] is False:
+                st["half_dead"] = True
+            if bk_in:
+                st["residual"] = True   # 残留备份占坑：还原没收尾的残局信号
+        if bk_in:
             pj = os.path.join(bk, "@deepseek-ai", "dsh", "package.json")
             try:
                 with open(pj, "r", encoding="utf-8") as f:
                     st["backup_version"] = (json.load(f) or {}).get("version")
             except Exception:
                 pass
+            st["backup_version_ok"] = bool(st["backup_version"])
             if not st["in_place"] and st["backup_version"]:
                 st["rescue"] = True
+        if st["rescue"]:
+            st["state"] = "rescue"
+        elif st["half_dead"]:
+            st["state"] = "half-dead"
+        elif st["residual"]:
+            st["state"] = "residual"
+        elif st["in_place"]:
+            st["state"] = "ok"
     except Exception:
-        pass
+        st["state"] = "unknown"
     return st
 
 
@@ -1881,7 +2077,35 @@ def _gitee_release_probe():
             "note": "gitee Release 无 aiyayi-rootfs-*.tar.xz 资产（整包升级源未开通）"}
 
 
+def _shim_engine_dir():
+    """解析 /usr/local/bin/dsh shim 实际指向的引擎根目录。
+    支持两种 shim 形态：sh 脚本（exec 行）与 symlink（realpath）。
+    返回引擎根（如 /opt/dsh2-engine）；缺/读不了/解析不出返回 None（调用方兜底）。
+    （2026-12-04 实弹修正：PlanB 切 shim 后 ENGINE_DIR 常量仍是 /opt/dsh（rc.1 残留），
+    启动链已指 dsh2-engine 而版本探针没跟——shim 是启动链真指针，解析它自动跟随。）"""
+    try:
+        real = os.path.realpath("/usr/local/bin/dsh")
+        if real != "/usr/local/bin/dsh" and os.path.isdir(real):
+            return real
+        with open("/usr/local/bin/dsh", "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        m = re.search(r"(/[^'\"\s]+)/node_modules/@deepseek-ai/dsh/", text)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
 def _engine_local_version():
+    """shim 优先版引擎实包版本：shim 解析出的引擎目录 → ENGINE_DIR 兜底。"""
+    shim_dir = _shim_engine_dir()
+    if shim_dir:
+        try:
+            with open(shim_dir + "/node_modules/@deepseek-ai/dsh/package.json", "r", encoding="utf-8") as f:
+                v = json.load(f).get("version")
+                if v:
+                    return v
+        except Exception:
+            pass
     try:
         with open(ENGINE_DIR + "/node_modules/@deepseek-ai/dsh/package.json", "r", encoding="utf-8") as f:
             return json.load(f).get("version")
@@ -2487,8 +2711,12 @@ footer .legacy{color:#5b6472;font-size:10px;text-decoration:underline}
 #toast.show{opacity:1}
 .rh-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #3a4a5f;background:#1a2230;color:#e8eaed;font-size:14px;margin-bottom:8px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 body.view-dsh{max-width:none;padding:8px}
-body.view-dsh #viewConsole{display:none}
-body.view-console #viewDsh{display:none}
+body.view-dsh #viewConsole{display:none!important}
+body.view-console #viewDsh{display:none!important}
+/* vc15 钉⑥：hidden 属性失效兜底——#viewDsh 的 display:flex 会压过 [hidden] 的 UA 样式，
+   脚本早死/状态偏移时两视图叠显（2026-12-03 23:05 聊天页下半部叠管理页实况）。 */
+#viewDsh[hidden]{display:none!important}
+#viewConsole[hidden]{display:none!important}
 #viewDsh{display:flex;flex-direction:column;height:calc(100vh - 16px)}
 .dshbar{display:flex;align-items:center;gap:2px;min-height:36px}
 .back{flex:0 0 auto;background:none;border:none;color:#e8eaed;font-size:20px;padding:2px 12px 2px 4px;cursor:pointer;opacity:.85;-webkit-tap-highlight-color:transparent}
@@ -2496,12 +2724,11 @@ body.view-console #viewDsh{display:none}
 .tabbar{flex:1;display:flex;gap:0;overflow-x:auto;align-items:center}
 .tab{flex:0 0 auto;padding:7px 11px;background:#1a2230;border:none;color:#cdd6e4;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;border-radius:0;margin-right:1px}
 .tab.active{background:#e8eaed;color:#101623}
-.tabwrap{flex:1;display:flex;flex-direction:column}
+.tabwrap{flex:1;display:flex;flex-direction:column;overflow:hidden}   /* vc15 钉⑥：剪裁越界子块 */
 .tabwrap iframe{flex:1;width:100%;height:auto;min-height:60vh;border:0;border-radius:10px;background:#0d1117;display:none}
 .tabwrap iframe.on{display:block}
 </style>
 </head>
-<body class="view-tabs">
 <body class="view-console">
 <div id="viewDsh" hidden>
   <div class="dshbar">
@@ -2855,9 +3082,16 @@ async function tabActivate(id){
   if(!IFRAMES[id]){
     const f = document.createElement('iframe');
     f.src = t.url; f.title = t.name; f.setAttribute('referrerpolicy', 'no-referrer');
+    f.style.display = 'none';   // vc15 钉⑥：入池即藏，激活前绝不露头（防叠显泄漏）
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
   }
-  Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
+  // vc15 钉⑥：非活动 iframe 彻底 display:none（内联样式，权重高于 .tabwrap iframe 规则），
+  // 切回管理页时恢复——同机=iframe 内嵌、跨机=window.open 的既有判定不动。
+  Object.entries(IFRAMES).forEach(([k, f]) => {
+    const on = (k === id);
+    f.classList.toggle('on', on);
+    f.style.display = on ? '' : 'none';
+  });
 }
 rhLoad();
 showView(location.pathname === '/dsh' ? 'dsh' : 'console');   // 初始路由：直达 /dsh 时直接进标签页（不推历史）
@@ -2884,16 +3118,30 @@ async function pkPoll(){  // running 时 1.5s 轮询进度，结束后停轮询
     else { await refresh(); }
   }catch(e){}
 }
+// vc15 钉③：插件「检查更新」同款过程态+结果卡片（ekCheckDone 同型 pkCheckDone）
+function pkCheckDone(kind, text){
+  const el = $('pkNote'); if(!el) return;
+  const tag = kind === 'ok' ? '✓ ' : (kind === 'fail' ? '✗ ' : '');
+  el.textContent = tag + text;
+  el.dataset.lastCheck = kind;
+}
 $('btnPkCheck').onclick = async () => {
-  $('btnPkCheck').disabled = true;
+  const btn = $('btnPkCheck');
+  const btnText = btn.textContent;
+  btn.disabled = true; btn.textContent = '检查中…';
   try{
-    const j = await jfetch('/api/plugin/check');
-    if(!j.ok){ toast(j.error); pkRender(await jfetch('/api/plugin/status')); return; }
-    pkTarget = j.up_to_date ? null : j.latest;   // 已是最新：清目标，更新按钮保持禁用
-    toast(j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
-    await pkRefresh();
-  }catch(e){ toast('检查失败：' + e.message); }
-  $('btnPkCheck').disabled = false;
+    try{
+      const j = await jfetch('/api/plugin/check');
+      if(!j.ok){ pkCheckDone('fail', j.error); pkRender(await jfetch('/api/plugin/status')); return; }
+      pkTarget = j.up_to_date ? null : j.latest;   // 已是最新：清目标，更新按钮保持禁用
+      await pkRefresh();   // 先刷状态卡，检查结论最后落卡不被冲
+      pkCheckDone(j.up_to_date ? 'ok' : 'warn',
+          j.up_to_date ? ('插件已是最新 ' + j.local) : ('插件可更新：' + j.local + ' → ' + j.latest));
+    }catch(e){ pkCheckDone('fail', '检查失败：' + e.message); }
+  } finally {
+    btn.textContent = btnText;   // vc15 钉③：finally 强制恢复——early-return 不得吞
+    btn.disabled = false;
+  }
 };
 $('btnPkUpdate').onclick = async () => {
   if(!pkTarget){ toast('先检查更新'); return; }
@@ -2953,30 +3201,46 @@ async function ekPoll(){
     else { await refresh(); }
   }catch(e){}
 }
+// vc15 钉③：检查更新过程态+结果落卡片（ek/pk 同款）——原文只 toast、early-return 跳过
+// disabled 复位（第一下成功/后续全卡死）。现在：点击即过程态（检查中…禁点），
+// 结果统一 ekCheckDone 落 ekNote 卡片（最新版本/已最新/失败原因三态），finally 恢复按钮。
+function ekCheckDone(kind, text){
+  const el = $('ekNote'); if(!el) return;
+  const tag = kind === 'ok' ? '✓ ' : (kind === 'fail' ? '✗ ' : '');
+  el.textContent = tag + text;
+  el.dataset.lastCheck = kind;   // 供 vc58RescueRefresh 等后续刷写区分覆盖
+}
 $('btnEkCheck').onclick = async () => {
-  $('btnEkCheck').disabled = true;
+  const btn = $('btnEkCheck');
+  const btnText = btn.textContent;
+  btn.disabled = true; btn.textContent = '检查中…';
   try{
-    const j = await jfetch('/api/engine/check');
-    // vc56 ①：self=真对比回执（env_version + npm + gitee 三通道汇总播报）
-    if(j.self_mode && j.npm){
-      ekTarget = null;
-      let msg;
-      if(j.npm.upgrade_pending) msg = '引擎可升级：' + j.npm.local + ' → ' + j.npm.latest + '（npmmirror 线上源）';
-      else if(j.npm.blocked) msg = '引擎最新 ' + j.npm.latest + ' 被拦：' + j.npm.blocked;
-      else if(j.deploy_pending) msg = '检测到新资产 ' + j.env_version.upstream.runtime_version + '（APK ' + (j.env_version.upstream.apk_version || '?') + '）待部署';
-      else if(j.gitee && j.gitee.available) msg = 'gitee 整包资产 v' + j.gitee.version + ' 待下载部署';
-      else if(j.up_to_date === true) msg = '引擎与 APP 资产均已是最新（' + (j.env_version && j.env_version.local ? (j.env_version.local.rootfs || j.npm.local || '未知') : j.npm.local || '未知') + '）';
-      else msg = j.npm.ok ? '版本信息不全：以 APP 侧为准（重装 APK 后再查）' : ('对比失败：' + (j.npm.error || '未知'));
-      toast(msg);
-      await ekRefresh(); return;
-    }
-    if(j.self_mode){ toast(j.guidance || '自家引擎随环境版本走（更新经 APP 装机生效）'); await ekRefresh(); return; }
-    if(!j.ok){ toast(j.error); ekRender(await jfetch('/api/engine/status')); return; }
-    ekTarget = j.up_to_date ? null : j.latest;
-    toast(j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
-    await ekRefresh();
-  }catch(e){ toast('检查失败：' + e.message); }
-  $('btnEkCheck').disabled = false;
+    try{
+      const j = await jfetch('/api/engine/check');
+      // vc56 ①：self=真对比回执（env_version + npm + gitee 三通道汇总播报）
+      if(j.self_mode && j.npm){
+        ekTarget = null;
+        let msg;
+        if(j.npm.upgrade_pending) msg = '引擎可升级：' + j.npm.local + ' → ' + j.npm.latest + '（npmmirror 线上源）';
+        else if(j.npm.blocked) msg = '引擎最新 ' + j.npm.latest + ' 被拦：' + j.npm.blocked;
+        else if(j.deploy_pending) msg = '检测到新资产 ' + j.env_version.upstream.runtime_version + '（APK ' + (j.env_version.upstream.apk_version || '?') + '）待部署';
+        else if(j.gitee && j.gitee.available) msg = 'gitee 整包资产 v' + j.gitee.version + ' 待下载部署';
+        else if(j.up_to_date === true) msg = '引擎与 APP 资产均已是最新（' + (j.env_version && j.env_version.local ? (j.env_version.local.rootfs || j.npm.local || '未知') : j.npm.local || '未知') + '）';
+        else msg = j.npm.ok ? '版本信息不全：以 APP 侧为准（重装 APK 后再查）' : ('对比失败：' + (j.npm.error || '未知'));
+        await ekRefresh();   // 先刷状态卡（ekRender 会重写 ekNote），检查结论最后落卡不被冲
+        ekCheckDone(j.npm.upgrade_pending || j.deploy_pending ? 'warn' : 'ok', msg);
+        return;
+      }
+      if(j.self_mode){ await ekRefresh(); ekCheckDone('warn', j.guidance || '自家引擎随环境版本走（更新经 APP 装机生效）'); return; }
+      if(!j.ok){ ekCheckDone('fail', j.error); ekRender(await jfetch('/api/engine/status')); return; }
+      ekTarget = j.up_to_date ? null : j.latest;
+      await ekRefresh();
+      ekCheckDone(j.up_to_date ? 'ok' : 'warn', j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
+    }catch(e){ ekCheckDone('fail', '检查失败：' + e.message); }
+  } finally {
+    btn.textContent = btnText;   // vc15 钉③：finally 强制恢复——early-return 不得吞（原病灶形态）
+    btn.disabled = false;
+  }
 };
 $('btnEkUpdate').onclick = async () => {
   const p = (await (await fetch('/api/engine/status')).json()).engine;
@@ -3028,8 +3292,23 @@ ehRefresh();
 $('btnRefresh').onclick = () => refreshLog();
 $('autoRefresh').onchange = (e) => { refreshLog(); };
 setInterval(() => { if ($('autoRefresh').checked) refresh(); }, 3000);
-$('hintClose').onclick = () => { $('pwaHint').remove(); try{localStorage.setItem('pwaHintClosed','1');}catch(_){}};
-try{ if (localStorage.getItem('pwaHintClosed') === '1') $('pwaHint').remove(); }catch(_){}
+// vc15 钉②：hintClose 一次点击即收起——旧实现在「两连 body」畸形 DOM 下
+// getElementById('pwaHint') 命中前一个 body 里的孤儿节点，.remove() 落空（事件冒泡的
+// onclick 不受影响、按钮照响，但界面不动 =「两连点不消」）。现在三保险：
+// classList 收起（CSS 为主）+就近祖先收起+remove 兜底，遮罩/hint 容器一并消失。
+$('hintClose').onclick = (ev) => {
+  ev.preventDefault(); ev.stopPropagation();
+  const h = $('pwaHint');
+  try{ localStorage.setItem('pwaHintClosed','1'); }catch(_){}
+  if (h) {
+    h.style.display = 'none';                 // ① 显式收起（最高优先，遮罩/容器一起）
+    const host = h.closest('.hint') || h;     // ② 就近祖先（hint 容器/遮罩层）
+    if (host && host !== h) host.style.display = 'none';
+    setTimeout(() => { try { h.remove(); } catch(_){} }, 0);   // ③ DOM 摘除兜底
+  }
+  document.querySelectorAll('.hint').forEach(x => { x.style.display = 'none'; });  // 畸形 DOM 残影一并盖住
+};
+try{ if (localStorage.getItem('pwaHintClosed') === '1'){ const h0=$('pwaHint'); if(h0){h0.style.display='none'; setTimeout(()=>{try{h0.remove();}catch(_){}},0);} document.querySelectorAll('.hint').forEach(x=>x.style.display='none'); } }catch(_){}
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(()=>{}); }
 
 // ===== vc58 ④：快修还原（vc57 升级挂死现场：node_modules.vc56-backup 原子还原回 node_modules）=====
@@ -3051,6 +3330,17 @@ function vc58RescueRender(){
       if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\\n继续？')) return;
       location.href = 'aiyayi://engine-rollback';
       toast('已交给 APP：快修还原进行中（boot_log 围观）');
+      // vc13 fix9：深链吞没兜底罩（对齐 engine-start 3s 重发形态，r11 第八件）——
+      // rollback 深链此前是裸 location.href，被 singleTask onNewIntent 竞态吞掉就无人管。
+      // 3s 后重探 /api/engine/check：rescue 仍 true（=还原没做成，nm 仍缺+备份仍在）就重发
+      // 一次深链；幂等担保=APP 侧 rollbackNodeModules 三态自判（备份不在+nm 在=直接回 true）。
+      setTimeout(async () => {
+        try {
+          const j2 = await jfetch('/api/engine/check');
+          const rb2 = j2 && j2.npm && j2.npm.rollback ? j2.npm.rollback : null;
+          if (rb2 && rb2.rescue) { location.href = 'aiyayi://engine-rollback'; toast('再次交给 APP：快修还原'); }
+        } catch(_) {}
+      }, 3000);
     };
   }catch(_){}
 }
@@ -3066,6 +3356,17 @@ async function vc58RescueRefresh(){
     btn.textContent = '🚑 快修还原 · 交给 APP';
     btn.className = 'btn primary';
     note.textContent = '检测到升级挂死现场：node_modules 缺失、备份在 ' + bkVer + '。点按钮交给 APP 一键还原+重拉（引擎回旧版起活）。';
+  } else if(rb && rb.half_dead){
+    // vc15 钉⑤：nm 在但引擎 3092 HTTP 不可达=半残——rescue 按钮亮（APP 侧幂等自判）
+    btn.disabled = false;
+    btn.textContent = '🚑 快修还原 · 半残现场';
+    btn.className = 'btn primary';
+    note.textContent = 'node_modules 在但引擎 3092 探测不可达（存在≠健康）。点按钮交给 APP（幂等自判：包在就直接重拉引擎）。';
+  } else if(rb && rb.residual){
+    // vc15 钉⑤：引擎在线但残留 .vc56-backup 占坑=残局信号，不需要点按钮
+    btn.disabled = true;
+    btn.textContent = '快修还原 · 残局信号';
+    note.textContent = '引擎在线但残留 node_modules.vc56-backup 占坑（还原未收尾信号）' + bkVer + '。不影响使用，择时手动清理。';
   } else if(rb && rb.in_place){
     btn.disabled = true;
     btn.textContent = '快修还原 · 无需';
@@ -3205,6 +3506,10 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_instance_url(target=q.get("target", [None])[0]))
             elif path == "/api/migrate/instances":
                 self._send_json(api_migrate_instances())
+            elif path == "/api/adb5555/status":
+                self._send_json(api_adb5555_status())
+            elif path == "/api/migrate/instances-via-adb":
+                self._send_json(api_migrate_instances_via_adb())
             elif path == "/api/migrate/status":
                 self._send_json(api_migrate_status())
             elif path == "/api/migrate/package":

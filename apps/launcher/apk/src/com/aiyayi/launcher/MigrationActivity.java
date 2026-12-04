@@ -71,12 +71,13 @@ public class MigrationActivity extends Activity {
     private Button migrateBtn;
     private Button launchBtn;
     private TextView logTail;                // 滚动细分行（进度/结果摘要）
+    private TextView debugRaw;               // p7 诊断：扫描原文 + 解析结果（ Sally 定位 3080 漏列）
     private int selected = -1;
     private List<JSONObject> instances = new ArrayList<>();
     private boolean busy = false;
 
     private Handler ui;
-    private String panelPort = "3091"; // vc42 ④：自家面板优先（3081 是旧世界，APP 内零可达）
+    private String panelPort = String.valueOf(PortRegistry.LEGACY_PANEL_FALLBACK); // 自家面板优先（统一口径）
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,6 +103,13 @@ public class MigrationActivity extends Activity {
 
         statusLine = mkSub("");
         root.addView(statusLine);
+
+        // p7 诊断区：扫描原文 + 解析结果（定位 3080 漏列；不敏感，就几行）
+        debugRaw = mkSub("调试：等待扫描…");
+        debugRaw.setTextSize(10);
+        debugRaw.setTextColor(SUB);
+        debugRaw.setPadding(0, dp(2), 0, dp(6));
+        root.addView(debugRaw);
 
         listCard = card();
         root.addView(listCard);
@@ -137,9 +145,9 @@ public class MigrationActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         migrateBtn = btn("迁移", ACCENT);
-        migrateBtn.setEnabled(false);
+        migrateBtn.setEnabled(true); // fix7：不再依赖扫描——无实例走本地包模式
         migrateBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { showAuthSheet(); }
+            @Override public void onClick(View v) { onMigrateClicked(); }
         });
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -164,57 +172,264 @@ public class MigrationActivity extends Activity {
 
     // ==================== ① 检测 ====================
 
+    // ==================== ① 检测（APK 自带 libadb 直连手机原生 adbd，shell 读 /proc）====================
+
+    // adb shell 命令：只输出 node bin.js web 引擎进程的 PID + 端口 + 是否 ai.patch。
+    // 末尾哨兵 __AY_PROC_EOF__：shell() 读取循环可能漏掉最后一行（3080 稳定排在末尾），
+    // 有哨兵即证明命令跑完且末尾已读到；detect 见到哨兵才采信，否则重试一次。
+    private static final String ADB_EOF = "__AY_PROC_EOF__";
+    private static final String ADB_PROC_CMD =
+            "for p in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null); "
+            + "case \"$c\" in /opt/node/bin/node*lib/bin.js*web*--port*) "
+            + "echo \"$p: $(echo \"$c\" | grep -o -- '--port [0-9]*' | head -1) "
+            + "$(echo \"$c\" | grep -o 'ai.patch' | head -1)\";; esac; done 2>/dev/null; "
+            + "echo " + ADB_EOF;
+
+    /** 用 APK 自带 libadb 连手机原生 127.0.0.1:5555，shell 读 /proc/*\/cmdline 发现引擎实例。
+     *  3090/3092 自家引擎 proot 内可读但 3080/3082 原生进程只有 adbd 视角能读——所以走 adb。 */
     private void detect() {
-        status("检测本机已有 DSH 实例…");
+        status("经 adb 检测本机 DSH 实例（读原生 /proc/cmdline，只探不改）…");
         listCard.removeAllViews();
+        // fix6（李浩 00:12 拍板"90秒的时限也去掉"）：全链彻底无超时——connect 无超时、
+        // echo 试探无超时、shell 无超时、整体无兜底。扫描线程想跑多久跑多久，握手/读流
+        // 自然完成或自然失败，没有任何主动杀流的地方。代价（已拍板认）：连接永远建不起
+        // 来时页面停在"等待扫描…"——这正是实验要的形态。
         new Thread(new Runnable() { @Override public void run() {
-            String body = null;
-            String err = null;
-            for (int attempt = 0; attempt < 2 && body == null; attempt++) {
-                try {
-                    body = httpGet("http://127.0.0.1:" + panelPort + "/api/migrate/instances", 4000);
-                } catch (Exception e) { err = e.getMessage(); }
-                if (body == null) try { Thread.sleep(800); } catch (InterruptedException ie) { return; }
+            try {
+                // 单次扫描不足以采信：adbd 提前关流会截掉末行（3080 恒排末尾）。
+                // 固定扫两次按端口取并集；串行、间隔 300ms 给 adbd 喘息。
+                String[] r1 = scanOnce();
+                try { Thread.sleep(300); } catch (InterruptedException ie) { /* 继续第二次 */ }
+                String[] r2 = scanOnce();
+                final String out1 = r1[0], fail1 = r1[1];
+                final String out2 = r2[0], fail2 = r2[1];
+
+                if (out1 == null && out2 == null) {
+                    // 两次都失败：debugRaw 回填现场，状态行走错误分支（无"超时"失败类型）
+                    ui.post(new Runnable() { @Override public void run() {
+                        debugRaw.setText(scanBlock(1, null, fail1) + "\n" + scanBlock(2, null, fail2));
+                    } });
+                    final boolean connFail = (fail1 != null && fail1.startsWith("connect"))
+                            && (fail2 != null && fail2.startsWith("connect"));
+                    final String why = (fail2 != null ? fail2 : fail1);
+                    ui.post(new Runnable() { @Override public void run() {
+                        status("adb 读实例失败：" + safe(why)
+                                + (connFail ? "（需先在手机调试页配对/授权 adb）" : ""), RED);
+                    } });
+                    return;
+                }
+                // 动态识别本环境端口（谁起的面板取谁），传给解析器做 self 标注
+                final int selfPort = PortRegistry.selfEnginePort(MigrationActivity.this);
+                // 两次结果按端口去重合并（并集）：同端口取首个，单次独有/单次失败剩一次的也收进。
+                final org.json.JSONArray merged =
+                        mergeByPort(parseAdbProcOutput(out1, selfPort),
+                                    parseAdbProcOutput(out2, selfPort));
+                // p7 诊断接线：成功失败都回填——摘要行 + 两次原文（失败的那次标异常原文）
+                final int rawLines = countDataLines(out1) + countDataLines(out2);
+                final String portsSeen = joinedPorts(merged);
+                final String fullOut = scanBlock(1, out1, fail1) + "\n" + scanBlock(2, out2, fail2);
+                ui.post(new Runnable() { @Override public void run() {
+                    debugRaw.setText("扫描原文 " + rawLines + " 行（两次取并集）/ 解析 "
+                            + merged.length() + " 个实例（端口: " + portsSeen + "）\n" + fullOut);
+                } });
+                ui.post(new Runnable() { @Override public void run() { renderInstances(merged, null); } });
+            } catch (Throwable t) {
+                final String why = t.getClass().getSimpleName()
+                        + (t.getMessage() == null ? "" : ": " + t.getMessage());
+                ui.post(new Runnable() { @Override public void run() {
+                    debugRaw.setText("detect 异常：" + safe(why));
+                    status("adb 读实例失败：" + safe(why), RED);
+                }});
             }
-            final String fbody = body;
-            final String ferr = err;
-            ui.post(new Runnable() { @Override public void run() { renderInstances(fbody, ferr); } });
-        } }, "mig-detect").start();
+        } }, "mig-detect-adb").start();
     }
 
-    private void renderInstances(String body, String err) {
-        if (body == null) {
-            // 降级口径：3081 不可达=如实显示未检测到，绝不错报
-            status("未检测到可迁移实例（管理面板不可达：" + safe(err) + "）", RED);
-            return;
+    /**
+     * 一次完整扫描——fix5（李浩深夜拍板）：
+     *   ① 全链去超时：AdbManager.setTimeout(8s) 已删、shell killer 已删（超时 killer 主动关流
+     *      正是 IOException: Stream closed 的直接制造者）；试探/正式 shell 的 ms 参数仅是形参，
+     *      内部已无 killer，阻塞到 EOF 为止。整体挂死防护=detect() 的 90s 宽兜底（唯一保留超时）。
+     *   ② 优先复用 AdbKeepService 那条 adbConnect()/fallbackLoop 建立的活连接（22:47:36
+     *      status.json connected:true 证明它通）：sharedAdb 判活只信 echo 试探（试探不带超时）；
+     *      半死时用 connectOnce() 整体重建（保活路径，实测能建起连接）——它内部会 disconnect 旧的。
+     *   ③ connectOnce 不可用（未配对/未启用）才退回 connectDirect 全新直连循环。
+     * 返回 {原文, null} 或 {null, 错误摘要}；内部吞掉一切异常，不向上抛。
+     */
+    private String[] scanOnce() {
+        // ① 优先复用保活连接：echo 试探判活（不带超时，握手慢慢完成）
+        AdbManager shared = AdbKeepService.sharedAdb;
+        if (shared != null) {
+            try {
+                String probe = shared.shell("echo ok", 0);
+                if (probe != null && probe.contains("ok")) {
+                    String out = shared.shell(ADB_PROC_CMD, 0);
+                    if (out == null || !out.contains(ADB_EOF)) {
+                        out = shared.shell(ADB_PROC_CMD, 0);  // 哨兵缺失：同一活连接重试一次
+                    }
+                    return new String[]{out, null};
+                }
+                // 试探没回 ok（半死/未连）：connectOnce 整体重建——保活路径，22:47 实证通；
+                // wantConnection=false 或未配对时它直接返回 false，走 ③ 兜底
+            } catch (Throwable ignore) { /* 半死：重建（不断开它，connectOnce 内部自己 disconnect） */ }
+            try {
+                if (shared.connectOnce() && shared.shell("echo ok", 0) != null
+                        && shared.shell("echo ok", 0).contains("ok")) {
+                    String out = shared.shell(ADB_PROC_CMD, 0);
+                    if (out == null || !out.contains(ADB_EOF)) {
+                        out = shared.shell(ADB_PROC_CMD, 0);
+                    }
+                    return new String[]{out, null};
+                }
+            } catch (Throwable ignore2) { /* 重建也死：走 ③ 兜底 */ }
         }
-        try {
-            JSONObject o = new JSONObject(body);
-            if (!o.optBoolean("ok")) {
-                status("检测失败：" + o.optString("error", "未知"), RED);
-                return;
+        // ② connectOnce 不可用（未配对/未启用/重建失败）：connectDirect 全新直连循环
+        String lastErr = "?";
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            if (attempt > 1) { try { Thread.sleep(500); } catch (InterruptedException ie) { /* 继续 */ } }
+            AdbManager adb = new AdbManager(this);
+            try {
+                boolean ok = adb.connectDirect(PortRegistry.ADB_HOST, PortRegistry.ADB_PORT);
+                if (!ok) {
+                    lastErr = "connect#" + attempt + ":" + adb.status().lastError;
+                    continue;
+                }
+                // AUTH 握手确认：轻量试探流（无超时，慢慢等）；半死连接在这里暴露，重建重试
+                String probe = adb.shell("echo ok", 0);
+                if (probe == null || !probe.contains("ok")) {
+                    lastErr = "probe#" + attempt + ":auth-not-ready";
+                    continue;
+                }
+                String out = adb.shell(ADB_PROC_CMD, 0);
+                if (out == null || !out.contains(ADB_EOF)) {
+                    out = adb.shell(ADB_PROC_CMD, 0);  // 哨兵缺失：同一活连接重试一次
+                }
+                return new String[]{out, null};
+            } catch (Throwable t) {
+                lastErr = "attempt#" + attempt + ":" + t.getClass().getSimpleName()
+                        + (t.getMessage() == null ? "" : ": " + t.getMessage());
+            } finally {
+                // 每次尝试结束拆掉本次 transport——绝不把半死连接带进下一次尝试
+                try { adb.disconnectTransport(); } catch (Exception ignore) {}
             }
-            instances.clear();
-            org.json.JSONArray arr = o.optJSONArray("instances");
-            long best = -1;
+        }
+        return new String[]{null, lastErr};
+    }
+
+    /** 诊断原文块：成功=标记行+原文；失败=第 N 次扫描失败+异常原文（成功失败都回填 debugRaw）。 */
+    private static String scanBlock(int n, String out, String err) {
+        if (out != null) return "—— 第 " + n + " 次扫描 ——\n" + out;
+        return "—— 第 " + n + " 次扫描失败：" + (err == null ? "?" : err);
+    }
+
+    /** 解析 adb shell 输出：每行 "/proc/20592: --port 3080 " → JSONObject(port,pid,role,node_modules_root,exists)。
+     *  角色/本环境标识/node_modules 根全从 PortRegistry 单一口径取，selfPort 动态注入。 */
+    private static org.json.JSONArray parseAdbProcOutput(String out, int selfPort) {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        if (out == null) return arr;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String line : out.split("\\r?\\n")) {
+            line = line.trim();
+            if (!line.startsWith("/proc/")) continue;
+            int colon = line.indexOf(':');
+            if (colon <= 0) continue;
+            String pid = line.substring("/proc/".length(), colon).trim();
+            if (!pid.matches("\\d+")) continue;
+            String rest = line.substring(colon + 1).trim();
+            java.util.regex.Matcher pm = java.util.regex.Pattern
+                    .compile("--port\\s+(\\d+)").matcher(rest);
+            if (!pm.find()) continue;
+            String port = pm.group(1);
+            if (!seen.add(port)) continue;   // 同端口多进程只取首个（PID 层去重）
+            boolean aiPatch = rest.contains("ai.patch");
+            String role = PortRegistry.roleOf(port, selfPort);  // 单一口径：动态 self + 固定语义表
+            JSONObject o = new JSONObject();
+            try {
+                o.put("port", port);
+                o.put("pid", Integer.parseInt(pid));
+                o.put("role", role);
+                o.put("exists", true);
+                o.put("port_ai_patch", aiPatch);
+                o.put("data_source", "adb-shell:/proc/cmdline");
+                o.put("node_modules_root", PortRegistry.nodeModulesRootOf(port));
+                o.put("is_self", PortRegistry.ROLE_SELF.equals(role));
+            } catch (Exception ignore) {}
+            arr.put(o);
+        }
+        return arr;
+    }
+
+    /** 两次扫描按端口取并集：同端口只保留首次出现的实例，某次独有的端口也收进。
+     *  目的=单次 adbd 提前关流截掉末行（3080）时，另一次抓到即可补上。 */
+    private static org.json.JSONArray mergeByPort(org.json.JSONArray a, org.json.JSONArray b) {
+        org.json.JSONArray merged = new org.json.JSONArray();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        org.json.JSONArray[] both = {a, b};
+        for (org.json.JSONArray src : both) {
+            if (src == null) continue;
+            for (int i = 0; i < src.length(); i++) {
+                try {
+                    JSONObject o = src.getJSONObject(i);
+                    String port = o.optString("port", "");
+                    if (port.isEmpty() || !seen.add(port)) continue;  // 按端口去重
+                    merged.put(o);
+                } catch (Exception ignore) {}
+            }
+        }
+        return merged;
+    }
+
+    /** 数一次扫描原文里的真实数据行（/proc/ 开头），用于诊断摘要（哨兵/空行不计）。 */
+    private static int countDataLines(String out) {
+        if (out == null) return 0;
+        int n = 0;
+        for (String line : out.split("\\r?\\n")) {
+            if (line.trim().startsWith("/proc/")) n++;
+        }
+        return n;
+    }
+
+    /** 把解析出的端口拼成 "3080,3081,3090" 形式，用于诊断摘要行。 */
+    private static String joinedPorts(org.json.JSONArray arr) {
+        StringBuilder sb = new StringBuilder();
+        if (arr == null) return "";
+        for (int i = 0; i < arr.length(); i++) {
+            try {
+                String p = arr.getJSONObject(i).optString("port", "");
+                if (p.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(",");
+                sb.append(p);
+            } catch (Exception ignore) {}
+        }
+        return sb.toString();
+    }
+
+    private void renderInstances(org.json.JSONArray arr, String err) {
+        instances.clear();
+        int pick = -1;
+        try {
             for (int i = 0; i < (arr == null ? 0 : arr.length()); i++) {
                 JSONObject inst = arr.getJSONObject(i);
                 if (!inst.optBoolean("exists")) continue;
                 instances.add(inst);
-                if (inst.optLong("bytes", 0) > best) { best = inst.optLong("bytes", 0); selected = i; }
+                // self 本环境列出来但默认不选它作迁移源（统一口径：非源=self）
+                String role = inst.optString("role", "");
+                if (PortRegistry.isMigrationSource(role) && pick < 0) pick = i;
             }
-            if (instances.isEmpty()) {
-                status("未检测到可迁移实例（/root 下无 .dsh* 目录）", SUB);
-                return;
-            }
-            buildList();
-            // r10：迁移源语义标注（自测版=从生产面板导入）
-            String sem = o.optString("source_semantics", "");
-            status("检测到 " + instances.size() + " 个可导入实例" + (sem.isEmpty() ? "" : "（" + sem + "）")
-                    + "，已默认选中内容最多者；确认后点「迁移」", GREEN);
         } catch (Exception e) {
             status("解析失败：" + e.getClass().getSimpleName(), RED);
+            return;
         }
+        selected = pick;
+        if (instances.isEmpty()) {
+            status("未检测到可迁移实例（adb /proc/cmdline 无 node 引擎进程）"
+                    + (err == null ? "" : "：" + safe(err)), SUB);
+            return;
+        }
+        buildList();
+        status("检测到 " + instances.size() + " 个实例（实时进程身份：端口/PID/补丁集；"
+                + "私有目录字段 adb 读不到，不冒充完整卡片）"
+                + (selected >= 0 ? "，已默认选中首个可迁移实例" : "（仅本环境，无迁移源）")
+                + "；确认后点「迁移」", GREEN);
     }
 
     private void buildList() {
@@ -223,23 +438,35 @@ public class MigrationActivity extends Activity {
         cap.setText("选择要迁移的实例");
         cap.setTextColor(FG); cap.setTextSize(14); cap.setTypeface(Typeface.DEFAULT_BOLD);
         listCard.addView(cap);
+        // selftest-adb：明确口径——只展示 adb shell 实时读到的进程身份，私有目录字段读不到不冒充。
+        TextView srcNote = new TextView(this);
+        srcNote.setText("实时进程身份（adb shell 读原生 /proc/cmdline）：端口·PID·角色·补丁佐证；"
+                + "私有目录 bytes/插件/配置凭证 adb 无权限，不展示");
+        srcNote.setTextColor(WARN); srcNote.setTextSize(10);
+        srcNote.setPadding(0, dp(2), 0, dp(6));
+        listCard.addView(srcNote);
         for (int i = 0; i < instances.size(); i++) {
             JSONObject in = instances.get(i);
             final int idx = i;
             StringBuilder line = new StringBuilder();
-            String home = in.optString("home", "?");
-            line.append(home.endsWith(".dsh2") || home.endsWith(".dsh") ? home.substring(home.lastIndexOf('/')) : home);
-            line.append("  ·  ").append(fmtBytes(in.optLong("bytes", 0)));
-            line.append("  ·  插件 ").append(in.optInt("plugins", 0));
-            line.append("  ·  配置 ").append(in.optInt("config_files", 0));
-            org.json.JSONArray ports = in.optJSONArray("engine_ports");
-            if (ports != null && ports.length() > 0) {
-                try { line.append("  ·  端口 ").append(ports.join(",")); } catch (Exception ignore) {}
-            } else {
-                line.append("  ·  引擎未运行"); // vc36：空列表=归属不到端口，如实显示（vc35 误显示 3080）
+            String home = in.optString("home", "");
+            String role = in.optString("role", "");
+            String port = in.optString("port", "");
+            // 实时字段优先展示：端口 + PID + 角色
+            if (!port.isEmpty()) line.append("端口 ").append(port);
+            else if (!home.isEmpty()) line.append(home.endsWith(".dsh2") || home.endsWith(".dsh")
+                    ? home.substring(home.lastIndexOf('/')) : home);
+            else line.append("?");
+            if (in.has("pid")) line.append("  ·  PID ").append(in.optInt("pid"));
+            if (!role.isEmpty()) line.append("  ·  ").append(roleLabel(role));
+            if (PortRegistry.ROLE_SELF.equals(role)) line.append("（★本环境·非迁移源）");
+            if (in.has("port_ai_patch")) {
+                line.append(in.optBoolean("port_ai_patch") ? "\n  AI 引擎(ai.patch)" : "\n  面板/桥类(无 ai.patch)");
             }
-            String fp = in.optString("credentials_fingerprint", null);
-            if (fp != null) line.append("\n凭证指纹 ").append(fp).append("…（值零读取）");
+            String root = in.optString("node_modules_root", "");
+            if (!root.isEmpty()) line.append("\n  node_modules: ").append(root);
+            String ds = in.optString("data_source", "");
+            if (!ds.isEmpty()) line.append("\n  来源: ").append(ds);
             TextView row = new TextView(this);
             row.setText(line.toString());
             row.setTextSize(13);
@@ -252,6 +479,12 @@ public class MigrationActivity extends Activity {
         }
         paintSelection();
         migrateBtn.setEnabled(true);
+    }
+
+    /** 角色中文显示（单一口径：只区分 self，其余中性"引擎"，不贴固定身份标签）。 */
+    private static String roleLabel(String role) {
+        if (PortRegistry.ROLE_SELF.equals(role)) return "本环境/self";
+        return "引擎";
     }
 
     private void paintSelection() {
@@ -268,9 +501,26 @@ public class MigrationActivity extends Activity {
 
     // ==================== ④ 授权屏（一次点按） ====================
 
+    /**
+     * fix7：迁移入口分流——列表有选中实例走实例模式（照旧）；
+     * 列表空/扫描挂死走**本地包模式**（授权屏文案注明，startMigration 分支导入）。
+     */
+    private void onMigrateClicked() {
+        if (busy) return;
+        if (selected >= 0 && selected < instances.size()) {
+            showAuthSheet();   // 实例模式：照旧
+        } else {
+            showAuthSheet(null);  // 本地包模式：无实例也放行
+        }
+    }
+
     private void showAuthSheet() {
-        if (busy || selected < 0 || selected >= instances.size()) return;
-        JSONObject inst = instances.get(selected);
+        showAuthSheet(instances.get(selected));
+    }
+
+    private void showAuthSheet(JSONObject inst) {
+        busy = true;
+        boolean localPackMode = (inst == null);
         LinearLayout sheet = new LinearLayout(this);
         sheet.setOrientation(LinearLayout.VERTICAL);
         sheet.setBackgroundColor(CARD);
@@ -282,7 +532,10 @@ public class MigrationActivity extends Activity {
         h.setTextColor(FG); h.setTextSize(16); h.setTypeface(Typeface.DEFAULT_BOLD);
         sheet.addView(h);
 
-        TextView src = mkSub("来源：" + inst.optString("home", "?"));
+        TextView src = mkSub(localPackMode
+                ? "来源：实例扫描不可用（adb 扫描后台进行中/未出结果），将从本地迁移包导入"
+                + "（aiyayi-mig-pack-最新包对）"
+                : ("来源：" + inst.optString("home", "?")));
         sheet.addView(src);
 
         TextView cap = mkSub("将读取以下内容（只读源侧，打包后落入本机自带环境）：");
@@ -295,15 +548,21 @@ public class MigrationActivity extends Activity {
         TextView notIn = mkSub(NOT_MIGRATED);
         sheet.addView(notIn);
 
-        TextView note = mkSub("凭证值全程不经 API 展示/落日志（只见指纹）；打包在管理面板（3093）侧完成，"
-                + "传输只在本机内存通道（APP external dir / 127.0.0.1）。");
+        TextView note = mkSub(localPackMode
+                ? "本地包模式：直接用 APP external dir 里最新的 aiyayi-mig-pack-*.tar.gz"
+                + " + .manifest.json（MigImporter 校验+staging+幂等 apply）。"
+                : ("凭证值全程不经 API 展示/落日志（只见指纹）；打包在管理面板（3093）侧完成，"
+                + "传输只在本机内存通道（APP external dir / 127.0.0.1）。"));
         sheet.addView(note);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         Button cancel = btn("取消", SUB);
         cancel.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { ((android.view.ViewGroup) sheet.getParent()).removeView(sheet); }
+            @Override public void onClick(View v) {
+                ((android.view.ViewGroup) sheet.getParent()).removeView(sheet);
+                busy = false;  // fix7：取消解锁
+            }
         });
         row.addView(cancel, row(1f));
         Button go = btn("授权并开始迁移", GREEN);
@@ -329,8 +588,78 @@ public class MigrationActivity extends Activity {
         migrateBtn.setEnabled(false);
         migrateBtn.setText("迁移"); // vc36：重跑入口统一文案（完成态改过「重新迁移」）
         phaseRows.setVisibility(View.VISIBLE);
-        phase("pack", "run", "触发管理面板打包（mig_pack pack）");
         final MigrationActivity self = this;
+
+        // fix7：无实例选中=本地包模式——跳过 3081 打包链，直接 locateNewestPack 本地导入。
+        if (selected < 0 || selected >= instances.size()) {
+            phase("pack", "run", "实例扫描不可用：本地包模式（aiyayi-mig-pack-最新对）");
+            new Thread(new Runnable() { @Override public void run() {
+                try {
+                    File[] pair = MigImporter.locateNewestPack(self);
+                    if (pair == null) {
+                        ui.post(new Runnable() { @Override public void run() {
+                            failAt("pack", "本地无迁移包（external dir 无 aiyayi-mig-pack-*.tar.gz"
+                                    + " + .manifest.json 对）");
+                        }});
+                        return;
+                    }
+                    final File tar = pair[0];
+                    JSONObject manifest;
+                    try {
+                        manifest = new JSONObject(readSmall(pair[1]));
+                    } catch (Exception me) {
+                        final String why = me.getClass().getSimpleName() + " " + safe(me.getMessage());
+                        ui.post(new Runnable() { @Override public void run() {
+                            failAt("pack", "manifest 解析失败：" + why);
+                        }});
+                        return;
+                    }
+                    final long pkBytes = tar.length();
+                    final String pkgName = tar.getName();
+                    ui.post(new Runnable() { @Override public void run() {
+                        phase("pack", "ok", "本地包就绪 " + pkgName + " (" + fmtBytes(pkBytes) + ")");
+                        phase("transfer", "ok", "传输就绪（包已在 APP external dir=零拷）");
+                    } });
+                    MigImporter.Progress cb = new MigImporter.Progress() {
+                        @Override public void on(String ph2, String detail, int pct) {
+                            ui.post(new Runnable() { @Override public void run() {
+                                phase("place", "run", detail + "  " + pct + "%");
+                            } });
+                        }
+                    };
+                    MigImporter.Result r = MigImporter.importPack(self, tar, manifest, cb);
+                    lastResult = r;
+                    if (!r.ok) {
+                        failAt("place", "落位失败：" + r.error);
+                        return;
+                    }
+                    final MigImporter.Result fr = r;
+                    ui.post(new Runnable() { @Override public void run() {
+                        phase("place", "ok", "落位完成：" + (fr.firstMigration ? "首迁模式 · " : "再迁模式 · ")
+                                + "新写 " + fr.membersApplied
+                                + " · 一致跳过 " + fr.membersSkippedSame
+                                + (fr.firstMigration
+                                    ? " · 首迁覆盖 " + fr.membersFirstOverwrite
+                                    : " · 目标更新拒 " + fr.membersSkippedNewer));
+                        if (fr.firstMigration && fr.membersFirstOverwrite > 0)
+                            log("首迁覆盖（原件已备份 *.pre-mig-bak-<ts>）：" + fr.firstOverwriteDetail, WARN);
+                        if (!fr.firstMigration && fr.membersSkippedNewer > 0)
+                            log("幂等保护命中（目标比包内新，未覆盖）：" + fr.conflictsDetail, WARN);
+                        if (!fr.errorFiles.isEmpty()) log("坏件（未落位）：" + fr.errorFiles, RED);
+                        refreshDepsLine();
+                        finishOk();
+                    } });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() { @Override public void run() {
+                        failAt("pack", "本地包导入异常：" + e.getClass().getSimpleName()
+                                + " " + safe(e.getMessage()));
+                    }});
+                }
+            } }, "mig-localpack").start();
+            return;
+        }
+
+        phase("pack", "run", "触发管理面板打包（mig_pack pack）");
 
         new Thread(new Runnable() { @Override public void run() {
             try {
@@ -730,10 +1059,10 @@ public class MigrationActivity extends Activity {
                 String s = new String(java.nio.file.Files.readAllBytes(
                         new File(path).toPath()), "UTF-8");
                 int port = new JSONObject(s).optInt("port", 0);
-                if (port > 1024 && port != 3093) return String.valueOf(port);
+                if (port > 1024 && port != PortRegistry.SELF_PANEL_FALLBACK) return String.valueOf(port);
             } catch (Exception ignore) { }
         }
-        return "3093";
+        return String.valueOf(PortRegistry.SELF_PANEL_FALLBACK);
     }
 
     private static String fmtBytes(long b) {

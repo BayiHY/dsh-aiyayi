@@ -27,6 +27,18 @@ TOOL_DX="$(command -v dx || true)"
 [ -x "$TOOL_DX" ] || { echo "[FATAL] 找不到 dx" >&2; exit 1; }
 [ -f "$AJ" ] || { echo "[FATAL] 找不到 $AJ（android-all-14 编译表）" >&2; exit 1; }
 
+# p4 修 NoSuchMethodError:metafactory：libadb 的 AbsAdbConnectionManager/AdbConnection 含
+# Java8 lambda（invokedynamic），dx 不做 desugar → 运行时找不到 LambdaMetafactory 崩溃。
+# D8 默认把 lambda desugar 成匿名类。有 r8 jar 就走 D8，否则回退 dx（旧版能编但 libadb 崩）。
+R8JAR="$MAT/r8-8.5.35.jar"
+USE_D8=0
+if [ -f "$R8JAR" ]; then
+  USE_D8=1
+  echo "[i] D8 desugaring ON ($R8JAR) —— lambda→匿名类，修 metafactory 崩溃"
+else
+  echo "[WARN] 无 $R8JAR，回退 dx（libadb lambda 不 desugar，调 libadb 会 NoSuchMethodError）"
+fi
+
 KS="$PROJ/tools/selftest-debug.keystore"
 [ -f "$KS" ] || {
   echo "[i] 生成自测版专用 keystore（与面板 aiyayi 密钥无关）"
@@ -144,10 +156,20 @@ echo "[ok] 10 个 manifest 组件类在 $MANIFEST_PKG 包下全部存在（+acti
 # ---- 3. dx（多输入合流：自家 classes + 全部依赖 jar，防 NoClassDefFoundError）
 #   --multi-dex 只收目录/归档输出 → 先出到 build/dexout/ 再搬回 BUILD 根
 rm -rf "$BUILD/dexout"; mkdir -p "$BUILD/dexout"
-"$TOOL_DX" --dex --min-sdk-version 26 --multi-dex --output="$BUILD/dexout" \
-  "$BUILD/classes" $DX_LIBS > "$BUILD/dx.log" 2>&1 || { tail -20 "$BUILD/dx.log"; exit 1; }
+if [ "$USE_D8" = "1" ]; then
+  # D8：Java8 lambda 默认 desugar成匿名类；--min-api 26。--lib 给 android.jar 作 bootclasspath。
+  # D8 不收目录输入（Unsupported source file type）——自家 classes 先打 jar。
+  (cd "$BUILD/classes" && jar cf "$BUILD/classes.jar" .)
+  java -cp "$R8JAR" com.android.tools.r8.D8 --min-api 26 --lib "$AJ" \
+    --output "$BUILD/dexout" "$BUILD/classes.jar" $DX_LIBS \
+    > "$BUILD/d8.log" 2>&1 || { tail -30 "$BUILD/d8.log"; exit 1; }
+  echo "[ok] d8 desugared"
+else
+  "$TOOL_DX" --dex --min-sdk-version 26 --multi-dex --output="$BUILD/dexout" \
+    "$BUILD/classes" $DX_LIBS > "$BUILD/dx.log" 2>&1 || { tail -20 "$BUILD/dx.log"; exit 1; }
+fi
 mv "$BUILD/dexout"/classes*.dex "$BUILD/"
-echo "[ok] dx ($(ls "$BUILD"/classes*.dex | wc -l) dex, $(du -ck "$BUILD"/classes*.dex | tail -1 | cut -f1)KB)"
+echo "[ok] dex ($(ls "$BUILD"/classes*.dex | wc -l) dex, $(du -ck "$BUILD"/classes*.dex | tail -1 | cut -f1)KB)"
 
 # ---- 3.5 dex 三族类定义自检（r5 写死防复发：缺族=FATAL，第三方类没进 dex 运行即崩）----
 for fam in "org/tukaani/xz" "org/apache/commons" "org/bouncycastle" "io/github/muntashirakon" "org/conscrypt"; do

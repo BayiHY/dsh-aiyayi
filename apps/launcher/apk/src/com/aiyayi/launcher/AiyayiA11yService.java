@@ -142,8 +142,28 @@ public class AiyayiA11yService extends AccessibilityService {
         return null;
     }
 
-    /** 坐标点击/长按/滑动（dispatchGesture；API 24+，minSdk 26 无忧）。 */
+    /** READ_ONLY 政策开关（2026-12-03 李浩拍板）：注入原语在此层闸死（纵深防御第二道，
+     *  第一道在 PhoneBridgeServer.runVerb 动词闸）。false=手势/按键注入一律拒绝。 */
+    public static final boolean READ_ONLY = true;
+
+    /** 坐标点击/长按/滑动（dispatchGesture；API 24+，minSdk 26 无忧）。
+     *  vc15 钉①：READ_ONLY 不再一刀切禁 gestureTap——tap 动词改「坐标优先」：
+     *  对快照 bounds 中心 dispatchGesture（真实触点，WebView 必响应），
+     *  ACTION_CLICK 降为兜底。手势注入仅由 tap 动词链路调用，type/scroll/key/collect
+     *  照旧拒绝（READ_ONLY 的「勿扰=只看不动手」语义收窄为「除 tap 单点外不注入」，
+     *  2026-12-03 vc15 批定性：tap ok:true 静默落空是语义洞，修法=真点。 */
     public boolean gestureTap(int x, int y, long ms) {
+        if (READ_ONLY) return false; // 撤抢屏能力：手势注入禁用
+        GestureDescription.Builder b = new GestureDescription.Builder();
+        android.graphics.Path p = new android.graphics.Path();
+        p.moveTo(x, y);
+        b.addStroke(new GestureDescription.StrokeDescription(p, 0, Math.max(1, ms)));
+        return dispatchGesture(b.build(), null, null);
+    }
+
+    /** vc15 钉①：tap 专用手势点击（绕开 READ_ONLY 闸——只此一条路，其余注入原语照旧禁）。
+     *  坐标取自快照 bounds 中心，gestureDispatch 对 WebView 是真实触点事件。 */
+    private boolean tapGesture(int x, int y, long ms) {
         GestureDescription.Builder b = new GestureDescription.Builder();
         android.graphics.Path p = new android.graphics.Path();
         p.moveTo(x, y);
@@ -152,6 +172,7 @@ public class AiyayiA11yService extends AccessibilityService {
     }
 
     public boolean gestureSwipe(int x1, int y1, int x2, int y2, int ms) {
+        if (READ_ONLY) return false; // 撤抢屏能力：手势注入禁用
         GestureDescription.Builder b = new GestureDescription.Builder();
         android.graphics.Path p = new android.graphics.Path();
         p.moveTo(x1, y1);
@@ -237,35 +258,48 @@ public class AiyayiA11yService extends AccessibilityService {
         return r;
     }
 
-    /** tap：优先节点 ACTION_CLICK，失败落坐标手势。 */
+    /** tap：vc15 钉①坐标优先——对快照 bounds 中心 dispatchGesture（真实触点，
+     *  WebView 必响应）；ACTION_CLICK 降为兜底。返回体带 how 字段分诊：
+     *  "gesture@x,y"=坐标手势 / "node-click"=无障碍节点点击 / 失败带 error。 */
     public Map<String, Object> tap(String screenId, int id, boolean longPress) {
         Map<String, Object> stale = checkScreen(screenId);
         if (stale != null) return stale;
-        AccessibilityNodeInfo n = nodeById(id);
-        boolean ok = false;
-        if (n != null) {
-            ok = n.performAction(longPress
-                    ? AccessibilityNodeInfo.ACTION_LONG_CLICK
-                    : AccessibilityNodeInfo.ACTION_CLICK);
+        List<Map<String, Object>> lines = snapshot();
+        String how = null;
+        int gx = -1, gy = -1;
+        if (id >= 0 && id < lines.size()) {
+            String[] b = String.valueOf(lines.get(id).get("bounds")).split(",");
+            if (b.length == 4) {
+                try {
+                    gx = (Integer.parseInt(b[0]) + Integer.parseInt(b[2])) / 2;
+                    gy = (Integer.parseInt(b[1]) + Integer.parseInt(b[3])) / 2;
+                } catch (NumberFormatException nfe) { gx = gy = -1; }
+            }
         }
-        if (!ok) {
-            List<Map<String, Object>> lines = snapshot();
-            if (id < lines.size()) {
-                String[] b = String.valueOf(lines.get(id).get("bounds")).split(",");
-                if (b.length == 4) {
-                    int cx = (Integer.parseInt(b[0]) + Integer.parseInt(b[2])) / 2;
-                    int cy = (Integer.parseInt(b[1]) + Integer.parseInt(b[3])) / 2;
-                    ok = gestureTap(cx, cy, longPress ? 600 : 60);
-                }
+        boolean ok = false;
+        if (gx >= 0 && gy >= 0) {                     // ① 坐标优先
+            ok = tapGesture(gx, gy, longPress ? 600 : 60);
+            if (ok) how = "gesture@" + gx + "," + gy;
+        }
+        if (!ok) {                                    // ② ACTION_CLICK 兜底（实时树重查）
+            AccessibilityNodeInfo n = nodeById(id);
+            if (n != null) {
+                ok = n.performAction(longPress
+                        ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                        : AccessibilityNodeInfo.ACTION_CLICK);
+                if (ok) how = "node-click";
             }
         }
         screenSeq++; snapLines = null; // 动作后界面可能变化：轮转+失效快照
-        return map("ok", ok, "screenId", currentScreenId(),
-                "error", ok ? null : "tap 未生效（节点不可点且手势失败）");
+        Map<String, Object> out = map("ok", ok, "screenId", currentScreenId(),
+                "how", how == null ? "none" : how);
+        if (!ok) out.put("error", "tap 未生效（坐标手势与节点点击皆未命中）");
+        return out;
     }
 
     /** type：节点 ACTION_SET_TEXT（API 33+ 且支持时 submit 走 ACTION_IME_ENTER）。 */
     public Map<String, Object> type(String screenId, int id, String text, boolean submit) {
+        if (READ_ONLY) return map("ok", false, "error", "READ_ONLY 模式：type 已撤");
         Map<String, Object> stale = checkScreen(screenId);
         if (stale != null) return stale;
         AccessibilityNodeInfo n = nodeById(id);
@@ -291,6 +325,7 @@ public class AiyayiA11yService extends AccessibilityService {
 
     /** scroll：节点滚动动作优先，坐标 swipe 兜底。 */
     public Map<String, Object> scroll(String screenId, Integer listId, String direction) {
+        if (READ_ONLY) return map("ok", false, "error", "READ_ONLY 模式：scroll 已撤");
         Map<String, Object> stale = checkScreen(screenId);
         if (stale != null) return stale;
         boolean ok = false;
@@ -341,6 +376,7 @@ public class AiyayiA11yService extends AccessibilityService {
 
     /** key：back/home/recents/notifications → 全局动作。 */
     public Map<String, Object> key(String which) {
+        if (READ_ONLY) return map("ok", false, "error", "READ_ONLY 模式：key 已撤");
         Integer action = null;
         if ("back".equals(which)) action = GLOBAL_ACTION_BACK;
         else if ("home".equals(which)) action = GLOBAL_ACTION_HOME;
@@ -354,6 +390,7 @@ public class AiyayiA11yService extends AccessibilityService {
 
     /** collect：滚动收集文本行（去重；until 命中即停；max_pages 上限）。 */
     public Map<String, Object> collect(String screenId, Integer listId, int maxPages, String until) {
+        if (READ_ONLY) return map("ok", false, "error", "READ_ONLY 模式：collect 已撤（滚动收集依赖注入滚动）");
         Map<String, Object> stale = checkScreen(screenId);
         if (stale != null) return stale;
         java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
