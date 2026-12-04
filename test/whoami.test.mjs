@@ -22,6 +22,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
 const libUrl = (file) => pathToFileURL(join(HERE, '..', 'lib', file)).href
 
+// 1.27.1 口径更新：buildWhoami 新增 DSH_WEB_URL/DSH_INSTALL_DIR 优先链与
+// /proc/self/cmdline 解析。真机跑测试的 shell 若带这些 env，沙盘断言会被真值
+// 顶掉（engine 断言 3090 实得 3092 等）——统一清掉受控变量再导入，与
+// whoami-local.test.mjs 的子进程口径同源。
+const CONTROLLED = ['DSH_WEB_URL', 'DSH_INSTALL_DIR']
+for (const key of CONTROLLED) delete process.env[key]
+
 const whoami = await import(libUrl('whoami.js'))
 const { apply: applyMemory, name: memoryName } = await import(libUrl('index.js'))
 const ownTools = await import(libUrl('own-tools.js'))

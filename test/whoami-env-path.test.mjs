@@ -37,13 +37,18 @@ try {
 
     process.env.AIYAYI_RUNTIME_URL_PATH = runtimeFile
     process.env.AIYAYI_ARCHIVE_PATH = `  ${archiveFile}  ` // 带空白：应 trim
+    // 1.27.1 口径：buildWhoami 新增 DSH_WEB_URL/DSH_INSTALL_DIR 优先链与 cmdline
+    // 解析——真机 shell 若带 DSH_WEB_URL，engine 会吃真值 3092 顶掉本用例的 4321。
+    // 本用例专测"名牌路径注入"，显式传空 webUrl + 空 cmdline 走名牌链。
+    delete process.env.DSH_WEB_URL
+    delete process.env.DSH_INSTALL_DIR
     const m = await import(whoamiUrl('env'))
     check('env 注入：RUNTIME_URL_PATH 生效', m.RUNTIME_URL_PATH === runtimeFile, m.RUNTIME_URL_PATH)
     check('env 注入：DEVICE_ARCHIVE_PATH 生效且 trim', m.DEVICE_ARCHIVE_PATH === archiveFile, m.DEVICE_ARCHIVE_PATH)
     // 默认值常量不随 env 变（兜底口径保留）
     check('env 注入：默认路径常量仍在', m.RUNTIME_URL_DEFAULT_PATH === DEFAULT_RUNTIME && m.DEVICE_ARCHIVE_DEFAULT_PATH === DEFAULT_ARCHIVE, '')
-    // 默认值流进 buildWhoami：engine 读的是注入路径的 port
-    const b = await m.buildWhoami()
+    // 默认值流进 buildWhoami：engine 读的是注入路径的 port（webUrl/cmdline 显式空）
+    const b = await m.buildWhoami({ webUrl: '', cmdlineRaw: '' })
     check('env 注入：buildWhoami 默认路径吃到注入值（engine=4321）', b.engine === '4321', JSON.stringify({ engine: b.engine }))
     const a = m.readAlias(m.DEVICE_ARCHIVE_PATH, { port: 4321 })
     check('env 注入：readAlias 走注入档案', a.alias === '手机', JSON.stringify(a))
