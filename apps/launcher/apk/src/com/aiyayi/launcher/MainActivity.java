@@ -406,7 +406,7 @@ public class MainActivity extends Activity {
                             try {
                                 startActivity(new android.content.Intent(
                                         android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                        android.net.Uri.parse("package:com.aiyayi.yayiselftest")));
+                                        android.net.Uri.parse("package:com.aiyayi.launcher")));
                             } catch (Exception e) {
                                 // 个别 ROM 不认带 data 的跳法：退到总列表让用户自己找
                                 try {

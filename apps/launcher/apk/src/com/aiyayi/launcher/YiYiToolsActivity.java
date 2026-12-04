@@ -233,7 +233,7 @@ public class YiYiToolsActivity extends Activity {
         tvShellOut = textMono("（还没有执行过命令）", 12, SUB);
         cardD.addView(tvShellOut, vp(0, dp(4), 0, dp(4)));
 
-        root.addView(text("自测版附加工具页 · com.aiyayi.yayiselftest · 只读诊断+可逆扳机",
+        root.addView(text("诊断工具页 · 只读诊断+可逆扳机",
                 10, SUB, Typeface.NORMAL), vp(0, dp(12), 0, 0));
 
         runChecks();

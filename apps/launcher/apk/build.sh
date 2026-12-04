@@ -18,6 +18,7 @@ set -o pipefail
 PROJ="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 BUILD="$PROJ/build"
 MAT="$(dirname "$PROJ")/build-mat"
+[ -f "$MAT/android-all-14.jar" ] || MAT="/sdcard/1/dsh/src/yiyi-selftest/build-mat"
 AJ="$MAT/android-all-14.jar"
 FR="$MAT/framework-res.apk"   # 备用：android-all 判坏时的资源表（现用 android-all 当 -I）
 VARIANT="${APK_VARIANT:-selftest}"
@@ -39,15 +40,17 @@ else
   echo "[WARN] 无 $R8JAR，回退 dx（libadb lambda 不 desugar，调 libadb 会 NoSuchMethodError）"
 fi
 
-KS="$PROJ/tools/selftest-debug.keystore"
-[ -f "$KS" ] || {
+KS="${PANEL_KS:-$PROJ/tools/selftest-debug.keystore}"
+KS_ALIAS="${PANEL_KS_ALIAS:-yiyiselftest}"
+KS_PASS="${PANEL_KS_PASS:-yiyiselftest2026}"
+if [ ! -f "$KS" ]; then
   echo "[i] 生成自测版专用 keystore（与面板 aiyayi 密钥无关）"
   mkdir -p "$PROJ/tools"
-  keytool -genkeypair -keystore "$KS" -alias yiyiselftest \
+  keytool -genkeypair -keystore "$KS" -alias "$KS_ALIAS" \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass yiyiselftest2026 -keypass yiyiselftest2026 \
+    -storepass "$KS_PASS" -keypass "$KS_PASS" \
     -dname "CN=yiyi-selftest-panel, OU=aiyayi, O=aiyayi, C=CN"
-}
+fi
 
 # ---- 变体校验（manifest 已参数化为 selftest 值；panel 出口=发布时手工改回，此处只校验）----
 PKG=$(grep -o 'android:package="[^"]*"\|package="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
@@ -83,6 +86,32 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as out:
         out.writestr(n, src.read(n))
 PYXZ
 DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
+
+# ---- 2.4 launcher.py 快照守卫（vc40 教训件回归：修复没进包=FATAL）----
+#   对照锚三选一（首个非空生效）：
+#   GUARD_EXPECT_MD5   环境变量显式锚（生产多落位施工：运行位/仓 pwa/APK assets 三方对齐后再编）
+#   AY_SELF_MODE=1     自测形态：workspace 运行位即 selftest 版，直接比对
+#   默认（生产）：运行位应已带上本批增量（探针修复 217203b3+），比对运行位 vs assets
+WS_PY="${GUARD_WS_PY:-/root/workspace/aiyayi-launcher/launcher.py}"
+AS_PY="$PROJ/assets/rootfs/launcher.py"
+if [ -n "$GUARD_EXPECT_MD5" ]; then
+  AS_MD=$(md5sum "$AS_PY" | cut -d" " -f1)
+  if [ "$GUARD_EXPECT_MD5" != "$AS_MD" ]; then
+    echo "[FATAL] launcher.py assets 与预期锚不符：expect=$GUARD_EXPECT_MD5 assets=$AS_MD——停（vc39 教训）" >&2
+    exit 1
+  fi
+  echo "[ok] launcher.py 快照守卫（预期锚）: $AS_MD"
+elif [ -f "$WS_PY" ]; then
+  WS_MD=$(md5sum "$WS_PY" | cut -d" " -f1)
+  AS_MD=$(md5sum "$AS_PY" | cut -d" " -f1)
+  if [ "$WS_MD" != "$AS_MD" ]; then
+    echo "[FATAL] launcher.py 快照漂移：workspace=$WS_MD assets=$AS_MD——先同步再打包（vc39 教训）" >&2
+    exit 1
+  fi
+  echo "[ok] launcher.py 快照一致 ($WS_MD)"
+else
+  echo "[WARN] 快照守卫无锚可用（无 GUARD_EXPECT_MD5 且 $WS_PY 不在）——放行但记入日志"
+fi
 
 # ---- 0.5 变体一致性校验（防包名改写复发：manifest package vs 源码 package 声明）----
 # v0.2.0-alpha 首装秒崩根因=manifest package 改了但 33 个 .java 的 package 声明还是
@@ -190,14 +219,19 @@ aapt package -f -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" -A "$PROJ/assets" 
   -I "$AJ" -F "$BUILD/unsigned.apk" 2>&1 | grep -v '^$' || true
 echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f | wc -l) files)"
 
-# ---- 4.5 native 库入包（vc12 ADB 真件：conscrypt/spake2 jni；aapt 按 argv 路径存条目，需同名 staging）----
-STAGE="$BUILD/apkstage/lib/arm64-v8a"
-mkdir -p "$STAGE"
-cp "$PROJ"/jniLibs/arm64-v8a/*.so "$STAGE/"
-for so in "$STAGE"/*.so; do
-  (cd "$BUILD/apkstage" && aapt add "$BUILD/unsigned.apk" "lib/arm64-v8a/$(basename "$so")") >/dev/null
+# ---- 4.5 native 库入包（vc12 ADB 真件：conscrypt/spake2 jni；vc59 生产形态：proot 四件族+双 abi。
+#      aapt 按 argv 路径存条目，需同名 staging；多 abi 按 jniLibs/<abi>/ 全量收）----
+rm -rf "$BUILD/apkstage"
+for ABIDIR in "$PROJ"/jniLibs/*/; do
+  ABI=$(basename "$ABIDIR")
+  STAGE="$BUILD/apkstage/lib/$ABI"
+  mkdir -p "$STAGE"
+  cp "$ABIDIR"*.so "$STAGE/"
+  for so in "$STAGE"/*.so; do
+    (cd "$BUILD/apkstage" && aapt add "$BUILD/unsigned.apk" "lib/$ABI/$(basename "$so")") >/dev/null
+  done
+  echo "[ok] jniLibs 入包 ($ABI: $(ls "$STAGE"/*.so | wc -l) so)"
 done
-echo "[ok] jniLibs 入包 ($(ls "$STAGE"/*.so | wc -l) so, $(du -ck "$STAGE"/*.so | tail -1 | cut -f1)KB)"
 
 # ---- 5. dex 入包（多 dex 全塞）----
 for dexfile in "$BUILD"/classes*.dex; do
@@ -212,8 +246,8 @@ echo "[ok] zipalign"
 # ---- 7. 签名 ----
 VERSION=$(grep -o 'android:versionName="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
 OUT="$BUILD/${VARIANT}-$VERSION.apk"
-apksigner sign --ks "$KS" --ks-key-alias yiyiselftest \
-  --ks-pass pass:yiyiselftest2026 --key-pass pass:yiyiselftest2026 \
+apksigner sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out "$OUT" "$BUILD/aligned.apk" 2>&1
 echo "[ok] sign -> $OUT"
 

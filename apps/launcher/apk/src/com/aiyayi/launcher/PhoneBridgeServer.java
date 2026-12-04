@@ -107,7 +107,7 @@ public class PhoneBridgeServer {
         cfg.put("socket", "@" + name);
         cfg.put("tcpPort", tcpPort > 0 ? Integer.valueOf(tcpPort) : null); // TCP 回退口（跨 uid proot 读路）
         cfg.put("token", token);
-        cfg.put("app", "com.aiyayi.yayiselftest"); // selftest 变体
+        cfg.put("app", "com.aiyayi.launcher");
         List<String> written = BridgeConfig.writeAll(context, "bridge.json", Json.write(cfg) + "\n");
         AuditLog.write("_bridge", "bridge.json -> " + written, "", "published", null, 0);
     }

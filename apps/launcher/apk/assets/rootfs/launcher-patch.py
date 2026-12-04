@@ -21,7 +21,7 @@ def _apk_second_instance_now(cmd_now, expected_port=None):
     与原版差异：不排除 boot-cache（shim 特征必然出现）。"""
     import re as _re
     c = cmd_now or ""
-    port_pat = expected_port or 3092   # selftest 变体
+    port_pat = expected_port or 3090
     return bool(
         _re.search(rf"--port[ =]{port_pat}\b", c)
         and "@deepseek-ai/dsh/lib/bin.js" in c

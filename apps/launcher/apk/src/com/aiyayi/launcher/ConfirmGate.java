@@ -27,9 +27,9 @@ public final class ConfirmGate {
         }
         NotificationManager nm =
                 (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-        Intent allow = new Intent("com.aiyayi.yayiselftest.CONFIRM")
+        Intent allow = new Intent("com.aiyayi.launcher.CONFIRM")
                 .putExtra("answer", true).putExtra("seq", System.currentTimeMillis());
-        Intent deny = new Intent("com.aiyayi.yayiselftest.CONFIRM")
+        Intent deny = new Intent("com.aiyayi.launcher.CONFIRM")
                 .putExtra("answer", false).putExtra("seq", System.currentTimeMillis());
         int rc = (int) (System.currentTimeMillis() & 0x7fffffff);
         PendingIntent pa = PendingIntent.getBroadcast(ctx, rc, allow,
