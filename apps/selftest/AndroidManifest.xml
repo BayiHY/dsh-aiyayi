@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.aiyayi.yayiselftest"
+    android:versionCode="16"
+    android:versionName="0.2.4-alpha">
+
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
+
+    <!-- v0.5.0 环境自举（A 批）：
+         ① targetSdk 28（legacy 外存）：proot 要从自家私有目录 exec guest ELF（node/bash），
+            API 29+ 的 W^X 限制会拒 —— DSH-Go 同款先例（dumpsys 实测 targetSdk=28）；
+         ② <queries> 声明 DSH-Go 包名：Android 11+ 包可见性，PackageManager 才查得到对方；
+         ③ 存储权限（targetSdk 28 legacy 语义）：bridge.json/黑匣子尽力落公共目录用。 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+    <!-- fix8（2026-12-03）：「所有文件访问」——迁移/proot 读 /sdcard 工作区刚需；
+         启动自检引导见 MainActivity.checkStoragePermGuide() -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+    <queries>
+        <package android:name="io.github.ccch1mneyyy.dsh_app"/>
+    </queries>
+
+    <!-- aapt -I 同时给 android-33 + android-34：让 aapt 认识 API 34 的
+         foregroundServiceType 符号 specialUse / dataSync 与
+         PROPERTY_SPECIAL_USE_FGS_SUBTYPE 属性（android-33 表里没有）。 -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
+
+    <application
+        android:label="娅伊自测"
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true"
+        android:theme="@style/AppTheme"
+        android:allowBackup="false">
+
+        <activity android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!-- vc54 ①：aiyayi:// 深链兜底——面板 PWA/浏览器场景（APP 不在前台）点
+                 「启动实例/更新待部署」时 location.href=aiyayi://engine-start|env-upgrade
+                 由系统分发进 APP（MainActivity onNewIntent/onCreate 处理，autoVerify
+                 不需要——自定义 scheme 无域校验）。v0.3.3 aiyayi://account 同款姿势。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="aiyayi"/>
+            </intent-filter>
+        </activity>
+
+        <!-- 唯一常驻前台服务：ADB 连接宿主 + 本地桥宿主 (设计稿 4.1)
+             v0.2 闪退根因（装机实测 2026-11-28）：manifest 未声明 type，
+             运行时三参 startForeground(id,n,1073741824) 触发
+             "not a subset of foregroundServiceType attribute 0 in service element"
+             IllegalArgumentException → Service 崩 → 启动即闪退（API 29+ 子集校验）。
+             v0.2.1 修复：manifest 显式声明 specialUse|dataSync（aapt 用 android-34
+             框架表编译，运行时两类型都是合法声明），代码按 SDK 分流传 type。 -->
+        <service android:name=".AdbKeepService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|dataSync">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="用户授权的无线调试通道：维持本机 ADB 连接并提供工具接口"/>
+        </service>
+
+        <!-- 开机恢复（一次性，非周期）：BOOT_COMPLETED + MY_PACKAGE_REPLACED -->
+        <receiver android:name=".BootJob$Receiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+
+        <activity android:name=".OAuthWebActivity"
+            android:exported="false"
+            android:label="授权"/>
+        <activity android:name=".AccountActivity"
+            android:exported="false"
+            android:label="账号设备"/>
+        <activity android:name=".AdbActivity"
+            android:exported="false"
+            android:label="手机调试"/>
+
+        <!-- vc35 B批迁移：独立原生页（UI 戒律：不许悬浮控件，控制台 aiyayi://migrate 进） -->
+        <activity android:name=".MigrationActivity"
+            android:exported="false"
+            android:label="迁移"/>
+
+        <!-- selftest v0.2：四区工具页（体检/练靶/端口扳机/shell 沙盒，v0.1 并入） -->
+        <activity android:name=".YiYiToolsActivity"
+            android:exported="false"
+            android:label="自测工具"/>
+
+        <!-- v0.5.2 读屏之眼：配置按需订阅（typeWindowStateChanged 单事件），
+             界面指向 res/xml/aiyayi_a11y_config.xml。 -->
+        <service android:name=".AiyayiA11yService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/aiyayi_a11y_config"/>
+        </service>
+
+        <!-- 轻确认（SMS/拨号）通知 action 回执 -->
+        <receiver android:name=".ConfirmReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="com.aiyayi.yayiselftest.CONFIRM"/>
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
