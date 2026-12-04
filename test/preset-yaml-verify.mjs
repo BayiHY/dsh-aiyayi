@@ -26,8 +26,23 @@ let yaml;
 try {
   yaml = requireFrom('js-yaml');
 } catch {
+  // 兜底链：AIYAYI_YAML_FROM 指定包根 → DSH_HOME 环境注入的引擎目录 → Windows 桌面版布局。
+  // （源码仓本地跑没有自己的 node_modules，宿主 js-yaml 在引擎 node_modules 里。）
+  const candidates = [];
+  if (process.env.AIYAYI_YAML_FROM) candidates.push(process.env.AIYAYI_YAML_FROM);
+  if (process.env.DSH_HOME) candidates.push(join(process.env.DSH_HOME, 'package.json'));
   const os = await import('node:os');
-  yaml = createRequire(join(os.homedir(), String.raw`.dsh\debug-asar\app\package.json`))('js-yaml');
+  candidates.push(join(os.homedir(), String.raw`.dsh\debug-asar\app\package.json`));
+  let lastErr;
+  for (const pkg of candidates) {
+    try {
+      yaml = createRequire(pkg)('js-yaml');
+      break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!yaml) throw lastErr;
 }
 
 // 宿主自定义 !!js 标签（布尔禁用表达式）：构造占位串，只为过语法与结构校验
