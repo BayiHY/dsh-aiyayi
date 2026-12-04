@@ -25,8 +25,8 @@ import java.io.OutputStream;
  */
 public final class GuestSetup {
 
-    public static final String ENGINE_PORT = "3090";
-    public static final String PANEL_PORT = "3091";
+    public static final String ENGINE_PORT = "3092";   // selftest 变体
+    public static final String PANEL_PORT = "3093";   // selftest 变体
     static final String DSH_HOME = "/root/.dsh-launch";
     /** launcher.py 红线闸门的第二实例白名单标记串（_is_second_instance_cmd 判据②）。 */
     static final String MARK = "aiyayi-launcher/second-instance";
@@ -42,7 +42,125 @@ public final class GuestSetup {
         writeAiPatch(rootfs);
         ensureCredentials(rootfs, launcherToken);
         writeBridgeConfig(ctx, rootfs);
+        healPatchArray(rootfs);      // r6 裁决②：cordis.patch.yml 自愈兜底（拉起前，r5 环境更新后重试即自愈）
+        writePluginDevPatch(rootfs); // selftest 裁决③：插件热挂载开发模式（幂等，每次拉起前重写）
         verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
+    }
+
+    /**
+     * selftest 裁决③（李浩 12-01 拍板）：插件热挂载开发模式——自测版引擎装载插件不走
+     * npm 正装路径，直接挂 /sdcard/1/dsh/src/plugin-dev/ 里的包目录（绝对路径挂载，
+     * 先例=/opt/dsh-app/phone/skills.mjs 直接挂文件）。/sdcard 已 bind（EngineManager
+     * selftest 变体），客体直读。幂等：cordis.patch.yml 里标记块整段删除后重插。
+     * 生产面板无此段、装载路径零影响（此方法只在自测版 build 出的 APK 里存在）。
+     */
+
+    /** r6 裁决①辅助：文本级数组格式校验（strip 注释/空行后首字符 '[' 或 '-'）。 */
+    static String validatePatchArrayText(String text) {
+        for (String line : text.split("\n")) {
+            String t = line.trim();
+            if (t.isEmpty() || t.startsWith("#")) continue;
+            if (t.startsWith("[") || t.startsWith("-")) return null;
+            return "首个非注释行以 '" + t.substring(0, Math.min(1, t.length())) + "' 开头";
+        }
+        return "空内容";
+    }
+
+    /**
+     * r6 裁决②：自愈兜底——cordis.patch.yml 格式非法（如迁移灌入非数组形态）时，
+     * 拉起链 bootstrap 前把它重置为合法空数组模板 []，丢弃非法内容但记录 boot-log。
+     * 这样装了旧版（r5）的环境更新 APK 后直接重试拉取即自愈，无需清数据。
+     */
+    static void healPatchArray(File rootfs) {
+        File patchFile = new File(rootfs, "root/.dsh-launch/profiles/web/cordis.patch.yml");
+        if (!patchFile.isFile()) return; // 无文件=首轮解包模板还没落，无病可治
+        String bad = validatePatchArrayText(readFileQuiet(patchFile));
+        if (bad == null) return; // 合法，不动
+        String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
+        String tpl = "# Your patch layer for this dsh profile, applied after every bundle layer:\n"
+                + "# a top-level YAML array of loader patch entries (id-targeted config\n"
+                + "# overrides, disables, and insert lists; `!!js` expressions allowed).\n"
+                + "[]\n";
+        try {
+            // 坏件备份进 rootfs 留诊断（.bad-<ts> 后缀）
+            java.io.File bak = new java.io.File(patchFile.getParentFile(),
+                    "cordis.patch.yml.bad-" + String.valueOf(System.currentTimeMillis()));
+            java.nio.file.Files.copy(patchFile.toPath(), bak.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(patchFile);
+            fo.write(tpl.getBytes("UTF-8"));
+            fo.close();
+            BootLogFeed.fail("[selfheal] cordis.patch.yml 非 top-level array（" + bad
+                    + "）已重置为空数组模板；坏件备份 " + bak.getName()
+                    + "；插件热挂载/迁移内容需重新落位后重试拉取");
+        } catch (Throwable t) {
+            BootLogFeed.fail("[selfheal] cordis.patch.yml 重置失败 " + t.getClass().getSimpleName());
+        }
+    }
+
+    static String readFileQuiet(File f) {
+        try {
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line).append('\n');
+            r.close();
+            return sb.toString();
+        } catch (Exception e) { return ""; }
+    }
+    static void writePluginDevPatch(File rootfs) {
+        try {
+            File patchFile = new File(rootfs, "root/.dsh-launch/profiles/web/cordis.patch.yml");
+            final String MARK_BEGIN = "# == selftest-plugin-dev BEGIN ==\n";
+            final String MARK_END = "# == selftest-plugin-dev END ==\n";
+            StringBuilder sb = new StringBuilder();
+            if (patchFile.isFile()) {
+                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(patchFile));
+                String line; boolean skipping = false;
+                while ((line = r.readLine()) != null) {
+                    if (MARK_BEGIN.trim().equals(line.trim())) { skipping = true; continue; }
+                    if (MARK_END.trim().equals(line.trim())) { skipping = false; continue; }
+                    if (!skipping) sb.append(line).append('\n');
+                }
+                r.close();
+            }
+            File devDir = new File("/sdcard/1/dsh/src/plugin-dev");
+            StringBuilder blk = new StringBuilder();
+            blk.append(MARK_BEGIN);
+            blk.append("# selftest 插件热挂载开发模式（裁决③）：改 /sdcard/1/dsh/src/plugin-dev/<pkg>/\n");
+            blk.append("# 里代码 → 重启自测版引擎生效；验证后同步回 /root/workspace/dsh-aiyayi 发版。\n");
+            if (devDir.isDirectory()) {
+                File[] pkgs = devDir.listFiles();
+                int n = 0;
+                if (pkgs != null) for (File pk : pkgs) {
+                    if (!pk.isDirectory() || !new File(pk, "package.json").isFile()) continue;
+                    n++;
+                    blk.append("- insert:\n");
+                    blk.append("  - id: selftest-dev-").append(pk.getName()).append("\n");
+                    blk.append("    name: '").append(pk.getAbsolutePath()).append("'\n");
+                }
+                if (n == 0) blk.append("# （plugin-dev 目录暂无含 package.json 的包目录）\n");
+            } else {
+                blk.append("# （/sdcard/1/dsh/src/plugin-dev 不存在——建目录放包后重启生效）\n");
+            }
+            blk.append(MARK_END);
+            sb.append(blk);
+            // r6 裁决①：写前校验拼装结果仍是 top-level array（strip 注释后首字符 '[' 或 '-'）
+            String check = validatePatchArrayText(sb.toString());
+            if (check != null) {
+                android.util.Log.i("GuestSetup", "plugin-dev patch ABORT：拼装结果非数组格式 - " + check);
+                return; // 拒绝写入（保留原文件），绝不带病落盘
+            }
+            File parent = patchFile.getParentFile();
+            if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(patchFile);
+                fo.write(sb.toString().getBytes("UTF-8"));
+                fo.close();
+            }
+            android.util.Log.i("GuestSetup", "plugin-dev patch written: " + (devDir.isDirectory() ? "dir ok" : "dir missing"));
+        } catch (Throwable t) {
+            android.util.Log.i("GuestSetup", "plugin-dev patch FAIL " + t.getClass().getSimpleName());
+        }
     }
 
     /**
@@ -59,7 +177,7 @@ public final class GuestSetup {
         if (optReal.isFile()) return "/opt/python/bin/python3.12";   // 实体直用
         if (usrLocal.isFile()) return "/usr/local/bin/python3";      // 备选链
         throw new Exception("rootfs 内找不到 python3（查过 /opt/python/bin/python3、"
-                + "python3.12、/usr/local/bin/python3）——3091 管理页拉起会静默失败，停止拉起链请核对 rootfs 模板");
+                + "python3.12、/usr/local/bin/python3）——3093 管理页拉起会静默失败，停止拉起链请核对 rootfs 模板");
     }
 
     // ---- ① 目录（对齐 rtbuild.py:1082-1097 清单）----
@@ -134,7 +252,10 @@ public final class GuestSetup {
         b.append("# === aiyayi 自启动钩子（APK v0.5.0 每次 start 重写）：幂等判活，AY_LAST 防自唤醒风暴 ===\n");
         b.append("if [ ! -f /tmp/.ay-last ] || [ -n \"$(find /tmp/.ay-last -mmin +2 2>/dev/null)\" ]; then\n");
         b.append("  touch /tmp/.ay-last\n");
-        b.append("  [ -f /root/workspace/aiyayi-launcher/launcher.py ] && ! (exec 3<>/dev/tcp/127.0.0.1/3091) 2>/dev/null && ( cd /root/workspace/aiyayi-launcher && nohup /opt/python/bin/python3 launcher.py >> launcher.out 2>&1 & )\n");
+        // vc53②【legacy 兜底链清理】：原"3091 空闲时拉 launcher.py"钩子整段删除——
+        // 面板归 EngineManager.startPanel 独立 proot 管（vc52 分层定案），引擎内/登录 shell
+        // 再拉面板=拓扑合并（vc52 ptrace 死锁扳机的伴生路径，且该链 python 路径写死、
+        // nohup 吞 stderr）。TTS 桥钩子与面板无关，保留原判据。
         b.append("  [ -f /root/workspace/edge_tts_server_stream.py ] && ! pgrep -f '[e]dge_tts_server_stream' >/dev/null && ( cd /root/workspace && nohup /usr/local/bin/python3 /root/workspace/edge_tts_server_stream.py >> edge_tts_server_stream.out 2>&1 & )\n");
         b.append("fi\n");
         writeFile(new File(rootfs, "etc/profile.d/dsh-app.sh"), b.toString(), false);
@@ -264,6 +385,12 @@ public final class GuestSetup {
 
     /** assets → guest 路径拷贝；目标已存在且同长则跳过（幂等省 IO）。 */
     private static void copyAssetIfChanged(File rootfs, String assetName, File dst) throws Exception {
+        copyAssetTo(assetName, dst);
+    }
+
+    /** vc52 ①：assets → 宿主任意路径逐字对拷（同长跳过幂等；独立面板部署件用——
+     *  面板本体文件住 APP filesDir（rootfs 外），装机更新不再受 rootfs 快照漂移影响）。 */
+    static void copyAssetTo(String assetName, File dst) throws Exception {
         Context ctx = AppCtx.get();
         InputStream in = ctx.getAssets().open(assetName);
         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();

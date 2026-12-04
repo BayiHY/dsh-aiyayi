@@ -64,7 +64,9 @@ public class AdbManager {
                     @Override protected String getDeviceName() { return "aiyayi-panel"; }
                 };
                 manager.setApi(Build.VERSION.SDK_INT);
-                manager.setTimeout(8, TimeUnit.SECONDS);
+                // fix5（李浩深夜拍板）：去掉 8s 握手超时——AUTH 握手慢（adbd 忙）时 8 秒不够
+                // 会被掐成半死连接（开流必 Stream closed）。握手没完成就等它慢慢完成；
+                // 扫描链上唯一保留的整体超时 = MigrationActivity.detect() 的 90s 守护。
             }
             return manager;
         }
@@ -219,6 +221,38 @@ public class AdbManager {
 
     public boolean connectOnce() { return connectOnce(null, 0); }
 
+    /**
+     * selftest-adb：直连经典 TCP 5555（手机原生 adbd），不走 wantConnection/paired 闸门。
+     * 用途=迁移页 shell 读原生 /proc/*\/cmdline 发现 3080/3082 等引擎实例。
+     * setThrowOnUnauthorised(false)：未授权时 libadb 发公钥请求授权而非直接抛异常。
+     * 注意：ro.adb.secure=1 时仍需本 APK 的 adb key 被 adbd 授权；未授权会停在等待授权。
+     * 返回是否 m.isConnected()；调用方可用 status().lastError 取原因。
+     */
+    public boolean connectDirect(String host, int port) {
+        AbsAdbConnectionManager m = manager();
+        try { m.disconnect(); } catch (Exception ignore) {}
+        try {
+            m.setThrowOnUnauthorised(false);
+            boolean ok = m.connect(host, port);
+            transportAlive = ok && m.isConnected();
+            if (transportAlive) {
+                connectedAddr = host + ":" + port;
+                lastAliveTs = System.currentTimeMillis();
+                lastStatus.lastError = "";
+            } else {
+                connectedAddr = "";
+                lastStatus.lastError = "connect-false";
+            }
+            return transportAlive;
+        } catch (Exception e) {
+            transportAlive = false;
+            connectedAddr = "";
+            String msg = e.getClass().getSimpleName();
+            lastStatus.lastError = msg + (e.getMessage() == null ? "" : ": " + e.getMessage());
+            return false;
+        }
+    }
+
     /** "host" / "host:port" / (host,port) 归一：显式 port 缺省时用 defPort。 */
     private static String[] splitHostPort(String addr, int port, String fallbackHost, int fallbackPort) {
         String host = addr == null ? "" : addr.trim();
@@ -243,32 +277,26 @@ public class AdbManager {
     /**
      * Runs one shell command over a fresh "shell:" stream (design doc 4.2: shell streams
      * directly, no privileged engine). Returns output; throws on failure.
+     * fix5（李浩深夜拍板）：timeoutMs 参数保留但**不再设 killer 超时**——超时 killer 主动关流
+     * 正是 "IOException: Stream closed" 的直接制造者（AUTH 握手慢时 5s/15s 不够被掐死）。
+     * 去掉超时让握手慢慢完成、读循环阻塞到 EOF；整体挂死防护由 MigrationActivity.detect()
+     * 的 90s 宽兜底负责（唯一保留的超时）。readLine 天然不丢末尾行（p7 修复保留）。
      */
     public String shell(String command, long timeoutMs) throws Exception {
         AbsAdbConnectionManager m = manager();
         if (!m.isConnected() && !connectOnce()) throw new IllegalStateException("adb not connected: " + lastStatus.lastError);
         io.github.muntashirakon.adb.AdbStream stream = m.openStream("shell:" + command);
-        StringBuilder out = new StringBuilder();
         java.io.InputStream in = stream.openInputStream();
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        byte[] buf = new byte[4096];
+        StringBuilder out = new StringBuilder();
+        java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(in, "UTF-8"));
         try {
-            while (System.currentTimeMillis() < deadline) {
-                int avail;
-                try {
-                    avail = in.available();
-                } catch (Exception e) { break; }
-                if (avail > 0) {
-                    int r = in.read(buf, 0, Math.min(avail, buf.length));
-                    if (r < 0) break;
-                    out.append(new String(buf, 0, r, "UTF-8"));
-                    if (out.length() > 512 * 1024) break; // exec cap 512KB
-                } else {
-                    if (stream.isClosed()) break;
-                    Thread.sleep(50);
-                }
+            String line;
+            while ((line = br.readLine()) != null) {
+                out.append(line).append('\n');
+                if (out.length() > 512 * 1024) break; // exec cap 512KB
             }
         } finally {
+            try { br.close(); } catch (Exception ignore) {}
             try { stream.close(); } catch (Exception ignore) {}
         }
         lastAliveTs = System.currentTimeMillis();

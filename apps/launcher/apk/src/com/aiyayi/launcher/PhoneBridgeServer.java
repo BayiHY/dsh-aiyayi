@@ -44,6 +44,8 @@ public class PhoneBridgeServer {
     private final Context context;
     private final AdbManager adb;
     private volatile LocalServerSocket server;
+    private volatile java.net.ServerSocket tcpServer;   // TCP 回退监听（跨 uid proot 读路）
+    private volatile int tcpPort = 0;                   // 0=无 TCP 口
     private volatile String token;
     private volatile boolean running = false;
     private final Object openLock = new Object();
@@ -68,12 +70,30 @@ public class PhoneBridgeServer {
                 break;
             } catch (Exception e) { last = e; }
         }
+        // TCP 回退监听（2026-12-03）：跨 APP abstract socket 会被 SELinux 拦（生产引擎
+        // proot uid=10387 连自测桥 uid=10396 的 abstract 端点实测 EACCES，对照生产壳桥
+        // 同 uid 可连）。仿 DSH-Go PhoneBridge.withTcp：加 127.0.0.1 随机口监听，
+        // bridge.json 带上 tcpPort，跨 uid 的 proot 侧走 TCP 读屏。token 握手照旧。
+        try {
+            // Android ART 对 v4 地址默认建 dual-stack v6 socket（netstat 显示 ::ffff:127.0.0.1），
+            // 实测该形态的 loopback 口 v4 connect 全超时（对照：python AF_INET 的 3081/3093 全通）。
+            // 强制 IPv4-only 栈后再 bind（必须在第一个 socket 创建前设）。
+            System.setProperty("java.net.preferIPv4Stack", "true");
+            tcpServer = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
+            tcpPort = tcpServer.getLocalPort();
+            Thread tt = new Thread(new Runnable() { @Override public void run() { acceptTcpLoop(); } }, "aiyayi-bridge-accept-tcp");
+            tt.setDaemon(true);
+            tt.start();
+        } catch (Exception e) {
+            tcpServer = null; tcpPort = 0;
+            AuditLog.write("_bridge", e.getClass().getSimpleName(), "", "tcp-bind-failed", null, 0);
+        }
         if (!running) {
             AuditLog.write("_bridge", last == null ? "" : last.getMessage(), "", "bind-failed", null, 0);
             return;
         }
         writeEndpoint(name);
-        AuditLog.write("_bridge", "listen @" + name, "", "listening", null, 0);
+        AuditLog.write("_bridge", "listen @" + name + (tcpPort > 0 ? " tcp:" + tcpPort : ""), "", "listening", null, 0);
         Thread t = new Thread(new Runnable() { @Override public void run() { acceptLoop(); } }, "aiyayi-bridge-accept");
         t.setDaemon(true);
         t.start();
@@ -85,9 +105,9 @@ public class PhoneBridgeServer {
         cfg.put("dshPhone", 1);
         cfg.put("v", 1);
         cfg.put("socket", "@" + name);
-        cfg.put("tcpPort", null);
+        cfg.put("tcpPort", tcpPort > 0 ? Integer.valueOf(tcpPort) : null); // TCP 回退口（跨 uid proot 读路）
         cfg.put("token", token);
-        cfg.put("app", "com.aiyayi.launcher");
+        cfg.put("app", "com.aiyayi.yayiselftest"); // selftest 变体
         List<String> written = BridgeConfig.writeAll(context, "bridge.json", Json.write(cfg) + "\n");
         AuditLog.write("_bridge", "bridge.json -> " + written, "", "published", null, 0);
     }
@@ -115,9 +135,65 @@ public class PhoneBridgeServer {
             try { Os.shutdown(s.getFileDescriptor(), OsConstants.SHUT_RDWR); } catch (Exception ignore) {}
             try { s.close(); } catch (Exception ignore) {}
         }
+        java.net.ServerSocket ts = tcpServer;
+        tcpServer = null; tcpPort = 0;
+        if (ts != null) { try { ts.close(); } catch (Exception ignore) {} }
         synchronized (openLock) {
             for (Closeable c : open) { try { c.close(); } catch (Exception ignore) {} }
             open.clear();
+        }
+    }
+
+    /** TCP 回退 accept 循环：与 abstract 同一握手（token hello）+ 同一 serve 逻辑。
+     *  不做 uid 闸（TCP 无 PEERCRED；token 即全部信任边界，照 PhoneBridge.kt acceptTcp 口径）。 */
+    private void acceptTcpLoop() {
+        while (running) {
+            java.net.Socket sock;
+            try {
+                sock = tcpServer.accept();
+            } catch (Exception e) {
+                if (running) sleepQuiet(200);
+                return;
+            }
+            if (!running) { try { sock.close(); } catch (Exception ignore) {} return; }
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() { serveTcp(sock, token); }
+            }, "aiyayi-bridge-tcp-conn");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private void serveTcp(java.net.Socket sock, String tok) {
+        synchronized (openLock) { open.add(sock); }
+        try {
+            sock.setSoTimeout(HELLO_TIMEOUT_MS);
+            InputStream in = sock.getInputStream();
+            OutputStream out = sock.getOutputStream();
+            String hello = readLine(in, MAX_LINE);
+            if (!helloOk(hello, tok)) {
+                AuditLog.write("_bridge", "bad hello(tcp)", "", "denied-token", null, 0);
+                try { sock.close(); } catch (Exception ignore) {}
+                return;
+            }
+            authed.incrementAndGet();
+            sock.setSoTimeout(0);
+            out.write((Json.write(map("ok", true, "server", "aiyayi-panel", "rev", 1)) + "\n").getBytes("UTF-8"));
+            out.flush();
+            while (running) {
+                String line = readLine(in, MAX_LINE);
+                if (line == null) break;
+                String reply = dispatch(line);
+                if (reply != null) {
+                    out.write((reply + "\n").getBytes("UTF-8"));
+                    out.flush();
+                }
+            }
+        } catch (Exception e) {
+            AuditLog.write("_bridge", e.getClass().getSimpleName(), "", "conn-error-tcp", null, 0);
+        } finally {
+            synchronized (openLock) { open.remove(sock); }
+            try { sock.close(); } catch (Exception ignore) {}
         }
     }
 
@@ -208,7 +284,14 @@ public class PhoneBridgeServer {
             info.put("name", "aiyayi-panel");
             info.put("version", "0.2");
             r.put("serverInfo", info);
-            r.put("capabilities", new LinkedHashMap());
+            // vc58/59 bridge fix ①（port from vc58/59, evidence: 12-01 02:33 台账 + dsh-mcp-client
+            // lib/index.js L1344 `getServerCapabilities()?.tools !== void 0` 才发 tools/list）：
+            // 空 capabilities → mcp-client 静默注册 0 工具。必须声明 tools 能力位。
+            Map<String, Object> toolsCap = new LinkedHashMap<>();
+            toolsCap.put("listChanged", false);
+            Map<String, Object> caps = new LinkedHashMap<>();
+            caps.put("tools", toolsCap);
+            r.put("capabilities", caps);
             return result(id, r);
         }
         if ("ping".equals(method)) return result(id, new LinkedHashMap());
@@ -233,6 +316,24 @@ public class PhoneBridgeServer {
         Integer exitCode = null;
         Map<String, Object> payload = new LinkedHashMap<>();
         try {
+            // ============ READ_ONLY 政策闸（2026-12-03 李浩拍板：撤抢屏操作能力） ============
+            // 撤的：type/scroll/key/tap_xy/collect（手势/按键注入=会操纵实体屏前台，
+            //   与「勿扰=只看不动手」冲突；操作一律走纯后端：面板 HTTP API/深链/勿扰屏）。
+            // 留的：screen（读屏快照，含可选截图）——我们与 lead 一起看。
+            // vc15 钉①：tap 从拒绝名单移出——修「ok:true 静默落空」语义洞：A11yService.tap
+            //   改坐标优先（快照 bounds 中心 gestureTap=真实触点）+ACTION_CLICK 兜底，
+            //   注入面收敛到「单点 bounds 中心」一处（type/scroll/key/tap_xy 仍在拒绝名单）。
+            // dial/sms.send 本就有 ConfirmGate 用户确认在前，维持原语义（等于仍需真人点头）。
+            if ("type".equals(name) || "scroll".equals(name)
+                    || "key".equals(name) || "tap_xy".equals(name) || "collect".equals(name)) {
+                decision = "denied-readonly-policy";
+                payload.put("ok", false);
+                payload.put("error", "READ_ONLY 模式：注入类动词已撤（2026-12-03 拍板）。"
+                        + "读屏用 screen；操作走纯后端（HTTP API/aiyayi:// 深链/勿扰屏）");
+                AuditLog.write(name, argsString(args), caller, decision, exitCode,
+                        System.currentTimeMillis() - verbStart);
+                return result(id, payload);
+            }
             switch (name) {
                 case "probe":
                     payload.put("ok", true);
@@ -379,7 +480,8 @@ public class PhoneBridgeServer {
                             Boolean.parseBoolean(String.valueOf(args.get("image")))));
                     break;
                 }
-                case "tap": {
+                // vc15 钉①：tap 语义洞修复——坐标优先+how 字段（实现全在 AiyayiA11yService.tap）
+            case "tap": {
                     AiyayiA11yService a = AiyayiA11yService.get();
                     if (a == null) { decision = "denied-a11y-off";
                         payload.put("error", "无障碍服务未启用"); break; }
@@ -485,6 +587,102 @@ public class PhoneBridgeServer {
                 case "calendar_list": {
                     payload.put("ok", false);
                     payload.put("error", "calendar_list 待后续批（B 批计划：日历只读）");
+                    break;
+                }
+                case "shadow_display": {
+                    // 影子屏开关（vc14，SHADOWBTN 侦察报告 §四 路线 A）：系统级 overlay_display_devices
+                    // 模拟辅助显示（MIUI 半透明悬浮小窗），与 VirtualScreenManager 勿扰屏两套机制，勿混。
+                    // 常规动词路径：settings put/get 走 AdbManager.shell，无 ConfirmGate（非支付/发送/删除类）。
+                    // 注意与 exec 通道（trust 直通）无关——exec 通道本轮不动、只留档。
+                    String mode = Json.str((Map<?, ?>) args, "mode");
+                    if (mode == null || mode.isEmpty()) mode = "query"; // 无参=查询态
+                    final String KEY = "overlay_display_devices";
+                    if (!"on".equals(mode) && !"off".equals(mode) && !"query".equals(mode)) {
+                        decision = "denied-args";
+                        payload.put("ok", false);
+                        payload.put("error", "mode 仅支持 on/off/query（缺省= query）");
+                        break;
+                    }
+                    if (!adb.status().connected) {
+                        // APP 自带 adb 栈未连（侦察 19:59 实测态）：同步连一把（wantConnection 闸
+                        // 内，不绕包名白名单）；连不上如实返回，不静默。
+                        decision = "denied-not-connected";
+                        boolean c = adb.connectOnce();
+                        if (!c) {
+                            payload.put("ok", false);
+                            payload.put("error", "APP 自带 adb 未连接（请到面板 ADB 页连上）: "
+                                    + adb.status().lastError);
+                            break;
+                        }
+                        decision = "allowed";
+                    }
+                    String before = adb.shell("settings get global " + KEY, 15_000).trim();
+                    String after = before;
+                    boolean changed = false;
+                    String did;
+                    if ("query".equals(mode)) {
+                        did = "查询影子屏（settings get global " + KEY + "），未改动";
+                    } else if ("on".equals(mode)) {
+                        if (!before.isEmpty() && !"null".equals(before)) {
+                            // 幂等（简报口径）：get 已非空则不重复写，也避免覆写别人的 overlay 值
+                            did = "影子屏已在（" + before + "），未重复写入";
+                        } else {
+                            String raw = adb.shell(
+                                    "settings put global " + KEY + " 1280x720/160", 15_000);
+                            after = adb.shell("settings get global " + KEY, 15_000).trim();
+                            changed = true;
+                            did = "已执行 settings put global " + KEY
+                                    + "=1280x720/160（开影子屏：1280x720/160 模拟辅助显示）";
+                            payload.put("raw", raw);
+                        }
+                    } else { // off
+                        if (before.isEmpty() || "null".equals(before)) {
+                            // 幂等：已无影子屏，不重复清
+                            did = "已无影子屏（" + KEY + " 为空），无需清空";
+                        } else {
+                            String raw = adb.shell(
+                                    "settings put global " + KEY + " \"\"", 15_000);
+                            after = adb.shell("settings get global " + KEY, 15_000).trim();
+                            changed = true;
+                            did = "已执行 settings put global " + KEY
+                                    + "=\"\"（关影子屏：清空 overlay_display_devices）";
+                            payload.put("raw", raw);
+                        }
+                    }
+                    payload.put("ok", true);
+                    payload.put("mode", mode);
+                    payload.put("before", before);
+                    payload.put("after", after);
+                    payload.put("changed", changed);
+                    payload.put("did", did);
+                    break;
+                }
+                case "android_shell": {
+                    // vc14 补接线（SHADOWBTN 侦察 §二：tools/list 广播了 16 全功能动词但路由漏
+                    // case，→ denied-unknown-verb）。转发 AdbManager.shell，与既有动词同确认策略：
+                    // 照 exec 分支走 Blacklist 硬线，无 ConfirmGate（trust mode 口径，非支付/发送类）。
+                    String cmd = Json.str((Map<?, ?>) args, "command");
+                    if (cmd == null || cmd.isEmpty()) { decision = "denied-args"; break; }
+                    String hit = Blacklist.firstHitInText(context, cmd);
+                    if (hit != null) { decision = "denied-blacklist:" + hit; break; }
+                    if (!adb.status().connected) { decision = "denied-not-connected"; break; }
+                    boolean got = false;
+                    try { execSlots.acquire(); got = true; } catch (InterruptedException e) { /* fall */ }
+                    if (!got) { decision = "denied-busy"; break; }
+                    try {
+                        Integer to = Json.intOf((Map<?, ?>) args, "timeout_ms");
+                        long timeout = to == null ? EXEC_TIMEOUT_MS
+                                : Math.max(1000, Math.min(300_000, to));
+                        String out = adb.shell(cmd, timeout);
+                        if (out.length() > EXEC_MAX_OUT) out = out.substring(0, EXEC_MAX_OUT);
+                        payload.put("output", out);
+                        exitCode = 0;
+                    } catch (Exception e) {
+                        decision = "error";
+                        payload.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                    } finally {
+                        execSlots.release();
+                    }
                     break;
                 }
                 case "diagnostics": {
@@ -707,7 +905,7 @@ public class PhoneBridgeServer {
             {"collect", "自动滚动收集列表条目（按文字去重）",
              "{\"screen\":{\"type\":\"string\"},\"list\":{\"type\":\"integer\"},\"max_pages\":{\"type\":\"integer\"},\"until\":{\"type\":\"string\"}}",
              "[\"screen\",\"list\"]"},
-            {"tap", "点元素（编号只在本屏有效）",
+            {"tap", "点元素（坐标优先：对快照 bounds 中心真实触点，ACTION_CLICK 兜底；返回 how 字段分诊）",
              "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"long\":{\"type\":\"boolean\"}}", "[\"screen\",\"id\"]"},
             {"type", "输入框输入文字（替换原内容）",
              "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}}",
@@ -723,27 +921,51 @@ public class PhoneBridgeServer {
              "{\"reason\":{\"type\":\"string\"}}", "[\"reason\"]"},
             {"diagnostics", "白名单诊断段读取", "{\"section\":{\"type\":\"string\",\"enum\":[\"summary\",\"evidence\",\"appErrors\",\"engine\",\"failure\",\"voice\"]},\"refresh\":{\"type\":\"boolean\"}}", "[]"},
             {"calendar_list", "读 Android 日历日程（最多31天/50条）", "{\"start_date\":{\"type\":\"string\"},\"end_date\":{\"type\":\"string\"}}", "[\"start_date\",\"end_date\"]"},
+            {"shadow_display", "开关/查询影子屏（overlay_display_devices 模拟辅助显示，MIUI 半透明悬浮小窗）",
+             "{\"mode\":{\"type\":\"string\",\"enum\":[\"on\",\"off\",\"query\"]}}", "[\"mode\"]"},
         };
         java.util.ArrayList<Map<String, Object>> out = new java.util.ArrayList<>();
         for (String[] d : defs) {
             Map<String, Object> t = new LinkedHashMap<>();
             t.put("name", d[0]);
             t.put("description", d[1]);
+            // vc58/59 bridge fix ②（port from vc58/59, evidence: 12-01 02:33 台账 + dsh-tools
+            // json-schema.js assertSupportedJsonSchema 子集：仅 type/oneOf/properties/required/
+            // additionalProperties/items/enum/const + 注解，且根必须 object）：
+            // 扁平 properties map → 包成 {"type":"object","properties":…,"required":[…]}。
             try {
-                t.put("inputSchema", Json.parse(d[2]));
-            } catch (Exception ignore) {}
-            try {
-                Object req = Json.parse(d[3]);
-                if (req instanceof List && !((List<?>) req).isEmpty()) t.put("required", req);
+                Map<String, Object> schema = new LinkedHashMap<>();
+                schema.put("type", "object");
+                schema.put("properties", Json.parse(d[2]));
+                try {
+                    Object req = Json.parse(d[3]);
+                    if (req instanceof java.util.List && !((java.util.List<?>) req).isEmpty()) {
+                        schema.put("required", req);
+                    }
+                } catch (Exception ignore) {}
+                t.put("inputSchema", schema);
             } catch (Exception ignore) {}
             out.add(t);
         }
-        // 自有动词补充列出（老客户端对表用）
+        // 自有动词补充列出（老客户端对表用）。
+        // vc58/59 bridge fix ②延伸：自有动词也必须有合规 inputSchema（object-root），
+        // 否则 mcp-client 注册会整批被 assertSupportedJsonSchema 拒（12-01 02:33 病根②）。
+        // 无参动词 schema = {"type":"object","properties":{}}（exec 带 callerSession 可选参）。
+        Map<String, Object> emptyProps = new LinkedHashMap<>();
+        Map<String, Object> emptyObj = new LinkedHashMap<>();
+        emptyObj.put("type", "object");
+        emptyObj.put("properties", emptyProps);
+        Map<String, Object> execProps = new LinkedHashMap<>();
+        execProps.put("callerSession", java.util.Collections.singletonMap("type", "string"));
+        Map<String, Object> execObj = new LinkedHashMap<>();
+        execObj.put("type", "object");
+        execObj.put("properties", execProps);
         String[] own = {"probe", "status", "exec", "audit.tail", "audit.query", "audit.stats"};
         for (String v : own) {
             Map<String, Object> t = new LinkedHashMap<>();
             t.put("name", v);
             t.put("description", "aiyayi panel own verb (v1, trust mode)");
+            t.put("inputSchema", "exec".equals(v) ? execObj : emptyObj);
             out.add(t);
         }
         return out;

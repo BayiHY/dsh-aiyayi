@@ -1,18 +1,3 @@
 node_modules/
-*.tmp
-_tmp*
 *.log
-.DS_Store
-work/
-*.bak-*
-*.tgz
-
-# 内部开发台账（不进公开仓）
-DEPLOY.md
-dev-ledger/
-
-# launcher（2026-11-28）：真实配置不入仓（用 config.template.json）；APK/密钥库二进制不进源码仓
-apps/launcher/pwa/config.json
-*.apk
-*.keystore
-*.jks
+/tmp/

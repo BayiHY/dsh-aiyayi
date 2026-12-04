@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="a11y_desc">娅伊面板读屏服务：让面板 APP 替你完成屏幕阅读与操作（读屏、点击、输入、截屏）。仅响应你本机面板的指令，不外发屏幕内容。</string>
+    <string name="a11y_desc">娅伊自测读屏服务：让面板 APP 替你完成屏幕阅读与操作（读屏、点击、输入、截屏）。仅响应你本机面板的指令，不外发屏幕内容。</string>
 </resources>

@@ -1,111 +1,223 @@
 #!/bin/bash
 # =============================================================================
-# 娅伊面板 APK 编译一条龙（v0.1 WebView 壳 / v0.2 壳+ADB 模块通用）
-# =============================================================================
-# 签名密钥：tools/aiyayi-debug.keystore，storepass/keypass = aiyayi2026，alias = aiyayi
-# （自签 debug 密钥，仅本工程使用；绝不与 DSH-Go 任何密钥混淆）
+# 娅伊自测 v0.2 双出口构建（完整副本线）
+#   APK_VARIANT=selftest  → com.aiyayi.yayiselftest（娅伊自测，预发，默认出口）
+#   APK_VARIANT=panel     → com.aiyayi.launcher（娅伊面板，生产发版专用，本轮不跑）
 #
-# 工具链（2026-11-28 走通的路径）：
-#   java17/javac/keytool = 环境预装（Ubuntu 24.04 proot）
-#   aapt/aapt2 = 预装；apksigner/zipalign/dx = apt 安装
-#   （apksigner 31.0.2-1ubuntu1 / zipalign 10.0.0+r36 / dalvik-exchange 10.0.0+r36-4，
-#     dx 在 /usr/lib/android-sdk/build-tools/debian/dx）
-#   android.jar(api-33) = tools/android.jar，
-#     来源 Sable/android-platforms，ghfast.top 镜像（ghproxy.net 慢，aliyun maven 无此包）
-#
-# v0.2 扩展口：lib/*.jar（AAR 解包出的 classes.jar 与依赖 jar）自动进 classpath；
-#   jniLibs/<abi>/*.so 自动打进 APK 的 lib/ 路径。
+# 工具链（apt 补装 + 本地料）：
+#   javac21/aapt/apksigner/zipalign/dx = apt
+#   android-all-14.jar = robolectric API34 编译表（build-mat/，NotificationChannel 等 API26+ 符号原生可编）
+#   framework-res.apk = 装机拉取（res 编译参照）
+#   lib/*.jar：xz-1.9 / commons-compress（apt）+ bcprov/bcpkix/bcutil-181（apk-surgery 本地件）
+#              + libadb-android/spake2-android/conscrypt-android/androidx-annotation（vc12 ADB 真件，jitpack/maven/aliyun，仓库 lib/）
+#   ADB 功能=vc12 真件（v0.2 桩 f8f94ef 已回滚 git de339f1 真版 AdbManager）
 # =============================================================================
 set -e
-set -o pipefail   # 管道里 dx/javac 失败必须立刻炸，不许被 grep 吞掉带病出货
+set -o pipefail
 
-PROJ=/root/workspace/aiyayi-launcher-apk
-TOOL_DX=/usr/lib/android-sdk/build-tools/debian/dx
-BUILD=$PROJ/build
-# 版本自动取 manifest 的 versionName（可被环境变量 VERSION 覆盖）
-VERSION=${VERSION:-$(grep -o 'android:versionName="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')}
+PROJ="$(CDPATH= cd "$(dirname "$0")" && pwd)"
+BUILD="$PROJ/build"
+MAT="$(dirname "$PROJ")/build-mat"
+AJ="$MAT/android-all-14.jar"
+FR="$MAT/framework-res.apk"   # 备用：android-all 判坏时的资源表（现用 android-all 当 -I）
+VARIANT="${APK_VARIANT:-selftest}"
+
+TOOL_DX="$(command -v dx || true)"
+[ -z "$TOOL_DX" ] && TOOL_DX="/usr/lib/android-sdk/build-tools/debian/dx"
+[ -x "$TOOL_DX" ] || { echo "[FATAL] 找不到 dx" >&2; exit 1; }
+[ -f "$AJ" ] || { echo "[FATAL] 找不到 $AJ（android-all-14 编译表）" >&2; exit 1; }
+
+# p4 修 NoSuchMethodError:metafactory：libadb 的 AbsAdbConnectionManager/AdbConnection 含
+# Java8 lambda（invokedynamic），dx 不做 desugar → 运行时找不到 LambdaMetafactory 崩溃。
+# D8 默认把 lambda desugar 成匿名类。有 r8 jar 就走 D8，否则回退 dx（旧版能编但 libadb 崩）。
+R8JAR="$MAT/r8-8.5.35.jar"
+USE_D8=0
+if [ -f "$R8JAR" ]; then
+  USE_D8=1
+  echo "[i] D8 desugaring ON ($R8JAR) —— lambda→匿名类，修 metafactory 崩溃"
+else
+  echo "[WARN] 无 $R8JAR，回退 dx（libadb lambda 不 desugar，调 libadb 会 NoSuchMethodError）"
+fi
+
+KS="$PROJ/tools/selftest-debug.keystore"
+[ -f "$KS" ] || {
+  echo "[i] 生成自测版专用 keystore（与面板 aiyayi 密钥无关）"
+  mkdir -p "$PROJ/tools"
+  keytool -genkeypair -keystore "$KS" -alias yiyiselftest \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass yiyiselftest2026 -keypass yiyiselftest2026 \
+    -dname "CN=yiyi-selftest-panel, OU=aiyayi, O=aiyayi, C=CN"
+}
+
+# ---- 变体校验（manifest 已参数化为 selftest 值；panel 出口=发布时手工改回，此处只校验）----
+PKG=$(grep -o 'android:package="[^"]*"\|package="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
+if [ "$VARIANT" = "selftest" ] && [ "$PKG" != "com.aiyayi.yayiselftest" ]; then
+  echo "[FATAL] VARIANT=selftest 但 manifest package=$PKG——变体不一致，停" >&2; exit 1
+fi
 
 rm -rf "$BUILD"
-mkdir -p "$BUILD/classes" "$BUILD/gen"
+mkdir -p "$BUILD/classes" "$BUILD/gen" "$BUILD/lib-staging"
 
-# ---- 0. multi-dex 判定：lib 存在即开（v0.2 带 bcprov 全量，方法数必超 64K）----
-MULTIDEX_ARGS=""
-if ls "$PROJ"/lib/*.jar >/dev/null 2>&1; then
-  MULTIDEX_ARGS="--multi-dex"
-fi
-
-# ---- 1. 编译 java（classpath = android.jar + lib/*.jar 冒号拼接，多段 -classpath 会互相覆盖）----
-LIBCP=""
-for j in "$PROJ"/lib/*.jar; do
-  [ -e "$j" ] || continue
+# ---- lib 依赖集齐（apt 三件 + bc 三件）----
+for j in /usr/share/java/xz-1.9.jar /usr/share/java/commons-compress-1.25.0.jar \
+         /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar \
+         /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar \
+         "$PROJ/lib/libadb-android-3.1.1.jar" "$PROJ/lib/spake2-android-2.2.1.jar" \
+         "$PROJ/lib/conscrypt-android-2.5.2.jar" "$PROJ/lib/androidx-annotation-1.9.1.jar"; do
+  [ -f "$j" ] || { echo "[FATAL] 缺依赖 jar：$j" >&2; exit 1; }
   LIBCP="$LIBCP:$j"
 done
-javac -source 1.8 -target 1.8 -nowarn \
-  -bootclasspath "$PROJ/tools/android.jar" \
-  ${LIBCP:+-classpath "${LIBCP#:}"} \
-  -d "$BUILD/classes" \
-  $(find "$PROJ/src" -name '*.java') 2>&1
-echo "[ok] javac"
+LIBCP="${LIBCP#:}"
 
-# ---- 2. dex（输入=自研 classes + 全部 lib/*.jar——漏掉 lib 会 NoClassDefFoundError）----
-DX_INPUTS="$BUILD/classes"
-for j in "$PROJ"/lib/*.jar; do
-  [ -e "$j" ] || continue
-  DX_INPUTS="$DX_INPUTS $j"
-done
-"$TOOL_DX" --dex --min-sdk-version 26 $MULTIDEX_ARGS --output="$BUILD" $DX_INPUTS 2>&1 | grep -vE '^$|warning' || true
-ls "$BUILD"/classes*.dex >/dev/null 2>&1 && echo "[ok] dx ($(ls "$BUILD"/classes*.dex | wc -l) dex, $(du -ck "$BUILD"/classes*.dex | tail -1 | cut -f1)KB)"
+# r5 fix（root cause=NoClassDefFoundError third-party jars missing from dex）：
+# dx 多输入合流（jar 空格分隔）；xz-1.9 带 META-INF/versions/9/module-info.class dx 不认，
+# 重打包剔除后进 dex。bc 三件用 apk-surgery jdk15to18 变体本就无 module-info。
+XZ_DEX_JAR="$BUILD/lib-staging/xz-1.9-nomodule.jar"
+python3 - "$XZ_DEX_JAR" <<'PYXZ'
+import zipfile, sys
+src = zipfile.ZipFile("/usr/share/java/xz-1.9.jar")
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as out:
+    for n in src.namelist():
+        if n.startswith("META-INF/versions/"):
+            continue
+        out.writestr(n, src.read(n))
+PYXZ
+DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
 
-# ---- 2.5 vc40：workspace vs assets launcher.py 快照一致性比对（防"修复没进包"再犯——
-#      vc39 的 urllib 修复就因 APK 内 assets 是旧快照而漏装）----
-WS_PY=/root/workspace/aiyayi-launcher/launcher.py
-AS_PY=$PROJ/assets/rootfs/launcher.py
-if [ -f "$WS_PY" ] && [ -f "$AS_PY" ]; then
-  WS_MD=$(md5sum "$WS_PY" | cut -d" " -f1)
-  AS_MD=$(md5sum "$AS_PY" | cut -d" " -f1)
-  if [ "$WS_MD" != "$AS_MD" ]; then
-    echo "[FATAL] launcher.py 快照漂移：workspace=$WS_MD assets=$AS_MD——先 cp -p 同步再打包（vc39 教训）" >&2
-    exit 1
-  fi
-  echo "[ok] launcher.py 快照一致 ($WS_MD)"
+# ---- 0.5 变体一致性校验（防包名改写复发：manifest package vs 源码 package 声明）----
+# v0.2.0-alpha 首装秒崩根因=manifest package 改了但 33 个 .java 的 package 声明还是
+# com.aiyayi.launcher → dex 类在旧包名下、manifest 相对名解析到新包名 → ClassNotFoundException。
+# 对策=编译前把 src 改写进 build 临时目录（package 声明+目录结构同步搬），不改仓库源文件。
+MANIFEST_PKG=$(grep -o 'package="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
+SRC_PKG=$(head -1 "$PROJ/src/com/aiyayi/launcher/MainActivity.java" 2>/dev/null | grep -o 'package [a-z.]*;' | sed 's/package //;s/;//')
+echo "[i] manifest package=$MANIFEST_PKG / 源码 package=$SRC_PKG"
+SRC_PREFIX="com/aiyayi/launcher"
+NEW_PKG_DIR=$(echo "$MANIFEST_PKG" | tr '.' '/')
+rm -rf "$BUILD/src-rewritten"
+mkdir -p "$BUILD/src-rewritten"
+cp -a "$PROJ/src/." "$BUILD/src-rewritten/"
+if [ "$MANIFEST_PKG" != "$SRC_PKG" ]; then
+  echo "[i] 包名改写：$SRC_PKG → $MANIFEST_PKG（build 临时目录，仓库源不动）"
+  find "$BUILD/src-rewritten" -name '*.java' | while read -r f; do
+    sed -i "s/^package ${SRC_PKG};/package ${MANIFEST_PKG};/" "$f"
+  done
+  # 资源引用 R.java 由 aapt 按 manifest 包名生成，源码里显式 import R 的行若有旧包名也要改写
+  find "$BUILD/src-rewritten" -name '*.java' | while read -r f; do
+    sed -i "s/import ${SRC_PKG}\.R;/import ${MANIFEST_PKG}.R;/" "$f"
+  done
+  # 显式 import 旧包自家类（同包免 import 之外残留的，如 EngineManager→PanelWatchdog）一并改写
+  find "$BUILD/src-rewritten" -name '*.java' | while read -r f; do
+    sed -i "s/^import ${SRC_PKG}\./import ${MANIFEST_PKG}./" "$f"
+  done
+  # 目录结构同步搬（package 声明必须与目录一致）
+  mkdir -p "$BUILD/src-final/$(dirname "$NEW_PKG_DIR")"
+  mv "$BUILD/src-rewritten/$SRC_PREFIX" "$BUILD/src-final/$NEW_PKG_DIR"
+else
+  mkdir -p "$BUILD/src-final"
+  mv "$BUILD/src-rewritten" "$BUILD/src-final/src"
 fi
+# 一致性断言：改写后 package 声明必须全部等于 manifest 包名（set -e 安全写法）
+BAD=""
+set +e
+BAD=$(grep -rh "^package " "$BUILD/src-final" 2>/dev/null | sort -u | grep -v "package ${MANIFEST_PKG};" | grep -v '^$' | head -3)
+GREP_RC=$?
+set -e
+if [ -n "$BAD" ]; then echo "[FATAL] 仍有 package 声明与 manifest 不一致：" >&2; echo "$BAD" >&2; exit 1; fi
+echo "[ok] 包名一致性校验通过"
 
-# ---- 3. 资源+manifest+assets 打包（v0.5.0：-A assets 带上 rootfs/launcher.py 等自举物料）----
+# ---- 1. R.java（aapt 生成，包名从 manifest 读）----
 aapt package -f -m -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" \
-  -A "$PROJ/assets" \
-  -I "$PROJ/tools/android-34.jar" -I "$PROJ/tools/android.jar" -F "$BUILD/unsigned.apk" -J "$BUILD/gen" 2>&1
+  -I "$AJ" -J "$BUILD/gen" 2>&1 | grep -v '^$' || true
+RJAVA=$(find "$BUILD/gen" -name 'R.java')
+[ -n "$RJAVA" ] && echo "[ok] R.java generated"
+
+# ---- 2. javac（bootclasspath=android-all-14；classpath=lib + gen R）----
+find "$BUILD/src-final" -name '*.java' > "$BUILD/sources.txt"
+[ -n "$RJAVA" ] && echo "$RJAVA" >> "$BUILD/sources.txt"
+javac -source 1.8 -target 1.8 -nowarn -encoding UTF-8 \
+  -classpath "$LIBCP:$AJ" \
+  -d "$BUILD/classes" \
+  @"$BUILD/sources.txt" > "$BUILD/javac.log" 2>&1 || { grep -E 'error|错误' "$BUILD/javac.log" | head -40; exit 1; }
+echo "[ok] javac ($(find "$BUILD/classes" -name '*.class' | wc -l) classes)"
+
+# ---- 2.5 manifest 相对名组件解析自检（11 组件+1 action 必须在新包 dex 里）----
+CLS_DIR="$BUILD/classes/$(echo "$MANIFEST_PKG" | tr '.' '/')"
+for comp in MainActivity AdbKeepService 'BootJob$Receiver' OAuthWebActivity AccountActivity \
+            AdbActivity MigrationActivity YiYiToolsActivity AiyayiA11yService ConfirmReceiver; do
+  # 内部类（$Receiver）按外部类文件检查
+  OUTER=$(echo "$comp" | sed 's/\$.*//')
+  if [ ! -f "$CLS_DIR/${OUTER}.class" ]; then
+    echo "[FATAL] manifest 组件 $comp 在新包类目录不存在：$CLS_DIR/${OUTER}.class" >&2; exit 1
+  fi
+done
+ls "$CLS_DIR" | grep -q 'BootJob' && echo "[ok] BootJob 内部类已编译（$(ls "$CLS_DIR" | grep -c BootJob) 个 BootJob*）"
+echo "[ok] 10 个 manifest 组件类在 $MANIFEST_PKG 包下全部存在（+action CONFIRM 已随 manifest 编译）"
+
+# ---- 3. dx（多输入合流：自家 classes + 全部依赖 jar，防 NoClassDefFoundError）
+#   --multi-dex 只收目录/归档输出 → 先出到 build/dexout/ 再搬回 BUILD 根
+rm -rf "$BUILD/dexout"; mkdir -p "$BUILD/dexout"
+if [ "$USE_D8" = "1" ]; then
+  # D8：Java8 lambda 默认 desugar成匿名类；--min-api 26。--lib 给 android.jar 作 bootclasspath。
+  # D8 不收目录输入（Unsupported source file type）——自家 classes 先打 jar。
+  (cd "$BUILD/classes" && jar cf "$BUILD/classes.jar" .)
+  java -cp "$R8JAR" com.android.tools.r8.D8 --min-api 26 --lib "$AJ" \
+    --output "$BUILD/dexout" "$BUILD/classes.jar" $DX_LIBS \
+    > "$BUILD/d8.log" 2>&1 || { tail -30 "$BUILD/d8.log"; exit 1; }
+  echo "[ok] d8 desugared"
+else
+  "$TOOL_DX" --dex --min-sdk-version 26 --multi-dex --output="$BUILD/dexout" \
+    "$BUILD/classes" $DX_LIBS > "$BUILD/dx.log" 2>&1 || { tail -20 "$BUILD/dx.log"; exit 1; }
+fi
+mv "$BUILD/dexout"/classes*.dex "$BUILD/"
+echo "[ok] dex ($(ls "$BUILD"/classes*.dex | wc -l) dex, $(du -ck "$BUILD"/classes*.dex | tail -1 | cut -f1)KB)"
+
+# ---- 3.5 dex 三族类定义自检（r5 写死防复发：缺族=FATAL，第三方类没进 dex 运行即崩）----
+for fam in "org/tukaani/xz" "org/apache/commons" "org/bouncycastle" "io/github/muntashirakon" "org/conscrypt"; do
+  HEX=$(python3 -c "print('$fam'.encode().hex())")
+  FOUND=""
+  for d in "$BUILD"/classes*.dex; do
+    if python3 -c "
+import sys
+data = open(sys.argv[1],'rb').read()
+sys.exit(0 if bytes.fromhex('$HEX') in data else 1)" "$d" 2>/dev/null; then FOUND="$d"; break; fi
+  done
+  [ -n "$FOUND" ] || { echo "[FATAL] dex 里找不到 $fam 类定义（第三方 jar 没进 dex，运行必崩 NoClassDefFoundError）" >&2; exit 1; }
+  echo "[ok] dex 含 $fam 类定义（$FOUND）"
+done
+
+# ---- 4. 资源+manifest 打包（assets 带 rootfs 引导件）----
+aapt package -f -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" -A "$PROJ/assets" \
+  -I "$AJ" -F "$BUILD/unsigned.apk" 2>&1 | grep -v '^$' || true
 echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f | wc -l) files)"
 
-# ---- 4. 放入 classes.dex（多 dex 全部塞入）----
-for dexfile in "$BUILD"/classes*.dex; do
-  (cd "$BUILD" && aapt add unsigned.apk "$(basename "$dexfile")")
+# ---- 4.5 native 库入包（vc12 ADB 真件：conscrypt/spake2 jni；aapt 按 argv 路径存条目，需同名 staging）----
+STAGE="$BUILD/apkstage/lib/arm64-v8a"
+mkdir -p "$STAGE"
+cp "$PROJ"/jniLibs/arm64-v8a/*.so "$STAGE/"
+for so in "$STAGE"/*.so; do
+  (cd "$BUILD/apkstage" && aapt add "$BUILD/unsigned.apk" "lib/arm64-v8a/$(basename "$so")") >/dev/null
 done
-echo "[ok] dex in apk"
+echo "[ok] jniLibs 入包 ($(ls "$STAGE"/*.so | wc -l) so, $(du -ck "$STAGE"/*.so | tail -1 | cut -f1)KB)"
 
-# ---- 5. jniLibs（v0.2 用）：staging 成 lib/<abi>/ 布局再打入 ----
-if ls "$PROJ"/jniLibs/*/*.so >/dev/null 2>&1; then
-  mkdir -p "$BUILD/jni/lib"
-  (cd "$PROJ/jniLibs" && find . -name '*.so' | while read -r so; do
-     mkdir -p "$BUILD/jni/lib/$(dirname "$so")"
-     cp "$so" "$BUILD/jni/lib/$so"
-   done)
-  (cd "$BUILD/jni" && find lib -name '*.so' | while read -r so; do
-     aapt add "$BUILD/unsigned.apk" "$so"
-   done)
-  echo "[ok] jniLibs in apk ($(find "$BUILD/jni/lib" -name '*.so' | wc -l) files)"
-fi
+# ---- 5. dex 入包（多 dex 全塞）----
+for dexfile in "$BUILD"/classes*.dex; do
+  (cd "$BUILD" && aapt add unsigned.apk "$(basename "$dexfile")") >/dev/null
+done
+echo "[ok] dex in apk ($(ls "$BUILD"/classes*.dex | wc -l))"
 
 # ---- 6. zipalign ----
 zipalign -f 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
 echo "[ok] zipalign"
 
 # ---- 7. 签名 ----
-apksigner sign --ks "$PROJ/tools/aiyayi-debug.keystore" \
-  --ks-key-alias aiyayi --ks-pass pass:aiyayi2026 --key-pass pass:aiyayi2026 \
-  --out "$BUILD/$VERSION.apk" "$BUILD/aligned.apk" 2>&1
-echo "[ok] sign -> $BUILD/$VERSION.apk"
+VERSION=$(grep -o 'android:versionName="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
+OUT="$BUILD/${VARIANT}-$VERSION.apk"
+apksigner sign --ks "$KS" --ks-key-alias yiyiselftest \
+  --ks-pass pass:yiyiselftest2026 --key-pass pass:yiyiselftest2026 \
+  --out "$OUT" "$BUILD/aligned.apk" 2>&1
+echo "[ok] sign -> $OUT"
 
 # ---- 8. 自验 ----
-apksigner verify "$BUILD/$VERSION.apk" && echo "[ok] apksigner verify"
-aapt dump badging "$BUILD/$VERSION.apk" | grep -E "^package|application-label|application-icon" | head -5
-echo "[done] $BUILD/$VERSION.apk ($(stat -c%s "$BUILD/$VERSION.apk") bytes)"
+apksigner verify "$OUT" && echo "[ok] apksigner verify"
+aapt dump badging "$OUT" | grep -E "^package|application-label" | head -3
+echo "[done] $OUT ($(stat -c%s "$OUT") bytes)"

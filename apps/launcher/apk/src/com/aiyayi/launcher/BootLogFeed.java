@@ -283,13 +283,21 @@ public final class BootLogFeed {
         } catch (Exception ignore) {}
     }
 
-    /** 开新一段拉起日志（清空上一段，保持"本次拉起"的阅读焦点）。 */
+    /** 开新一段拉起日志。
+     *  r7 取证纪律（lead 裁决 12-01 深夜）：**日志重置一律追加式**——内存视图可清（保
+     *  "本次拉起"阅读焦点），磁盘 sink 不再 delete/截断，改写 "=== session <ts> ==="
+     *  分隔行。证据链是预发线的命根：22:51 换代链证据全毁于旧版这一刀，永不重犯。 */
     public static void resetSession() {
         synchronized (LOCK) { LINES.clear(); }
         lastEventAt = 0;
         try {
-            if (sinkFile != null) sinkFile.delete();
-            init(null); // 重建空文件（ctx 可空：只用 sinkFile 路径）
+            if (sinkFile != null) {
+                String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(sinkFile, true); // append=true
+                fo.write(("\n=== session " + ts + " ===\n").getBytes("UTF-8"));
+                fo.close();
+            }
+            init(null);
         } catch (Exception ignore) {}
     }
 

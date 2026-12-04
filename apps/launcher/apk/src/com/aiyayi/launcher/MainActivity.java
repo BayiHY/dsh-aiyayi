@@ -25,15 +25,15 @@ import android.widget.TextView;
 public class MainActivity extends Activity {
     // vc42 ④（李浩拍板：APP 全面切断 308x 兜底）：面板地址=自家 3091（旧世界 3081 只在
     // Chrome；APP 壳可达页面零 308x 引用）。
-    private static final String PANEL_PREFERRED_PORT = "3091";
+    private static final String PANEL_PREFERRED_PORT = String.valueOf(PortRegistry.SELF_PANEL_FALLBACK);   // selftest 变体（统一口径）
     // 面板端口动态化适配：先试首选 3091，失败读 panel-port.json 拿实际端口（launcher 随机回退时写入）。
     private static String panelUrl() {
         // v0.5.1 修（诊断 §3①）：launcher 重启竞态窗口读不到 panel-port.json——原实现
         // 读不到直接回落 3081（可能也是错的）。加重试 3 次×1s；仍读不到才回落 3081。
         for (int attempt = 0; attempt < 3; attempt++) {
             for (String path : new String[]{
-                    "/sdcard/1/dsh/panel-port.json",
-                    "/storage/emulated/0/1/dsh/panel-port.json"}) {
+                    "/sdcard/1/dsh/panel-port-selftest.json",
+                    "/storage/emulated/0/1/dsh/panel-port-selftest.json"}) {
                 try {
                     java.io.BufferedReader r = new java.io.BufferedReader(
                             new java.io.FileReader(path));
@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
                     r.close();
                     org.json.JSONObject o = new org.json.JSONObject(sb.toString());
                     int port = o.optInt("port", 0);
-                    if (port > 1024 && port != 3091) return "http://127.0.0.1:" + port + "/";
+                    if (port > 1024 && port != PortRegistry.SELF_PANEL_FALLBACK) return "http://127.0.0.1:" + port + "/";
                 } catch (Exception ignore) { }
             }
             if (attempt < 2) {
@@ -56,6 +56,75 @@ public class MainActivity extends Activity {
     private static String fallbackPanel() {
         return "http://127.0.0.1:" + PANEL_PREFERRED_PORT + "/";
     }
+
+    // ---- selftest-adb 改造：迁移入口门禁（5555 不通不让进）----
+    /** 后台打 /api/adb5555/status（只探不改），回调主线程决定跳转或弹引导框。
+     *  判据与 launcher.py 端点一致：reachable==true 才算通；请求失败=不通。 */
+    /** 本地 TCP 探测 127.0.0.1:5555（只建连即关，不发 adb 命令、不改连接状态）。 */
+    private static boolean probe5555Local() {
+        java.net.Socket s = new java.net.Socket();
+        try {
+            s.connect(new java.net.InetSocketAddress(PortRegistry.ADB_HOST, PortRegistry.ADB_PORT), 2000);
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Exception ignore) { }
+        }
+    }
+
+    private void gateMigrateByAdb5555() {
+        // 本地 socket 主判据：APP 与手机共享网络栈，5555 TCP 可达性与端点/面板版本无关，
+        // 绕开 3091 旧 launcher 的 404 和 3093 端点无 adb 二进制的 probe-failed。
+        toast("检测 5555 adb 中…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean reachable = probe5555Local();
+                String err = reachable ? null : "not-device";
+                final boolean ok = reachable;
+                final String why = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (ok) {
+                            startActivity(new Intent(MainActivity.this, MigrationActivity.class));
+                        } else {
+                            showAdb5555GateDialog(why);
+                        }
+                    }
+                });
+            }
+        }, "adb5555-gate").start();
+    }
+
+    /** 5555 不通引导框：说明原因 + 按钮跳手机调试页（aiyayi://adb），照 YiYiTools adbReady 门禁模式。 */
+    private void showAdb5555GateDialog(String why) {
+        String msg = "迁移需要先在手机调试中检测 127.0.0.1:5555 adb 可达。\n"
+                + "当前检测：" + (why == null || why.isEmpty() ? "未通过" : why)
+                + "\n请到「手机调试（ADB）」页确认设备状态后重试。";
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("5555 adb 未就绪")
+                .setMessage(msg)
+                .setPositiveButton("去手机调试", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        try {
+                            startActivity(new Intent(MainActivity.this, AdbActivity.class));
+                        } catch (Exception e) { toast("打开手机调试页失败：" + e.getMessage()); }
+                    }
+                })
+                .setNegativeButton("返回", null)
+                .show();
+    }
+
+    private static String readHttpBody(java.io.InputStream in) throws Exception {
+        if (in == null) return "";
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) b.write(buf, 0, n);
+        in.close();
+        return b.toString("UTF-8");
+    }
+
     private WebView mWebView;
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
@@ -122,9 +191,31 @@ public class MainActivity extends Activity {
                         return true;
                     }
                     if ("migrate".equals(host)) { // vc35 B批迁移：独立原生页（控制台磁贴进）
-                        startActivity(new Intent(MainActivity.this, MigrationActivity.class));
+                        // selftest-adb 改造：迁移入口门禁——先经 launcher.py /api/adb5555/status
+                        // 检测 5555 可达（后台线程，绝不堵 UI），通了才进页；不通弹引导框跳手机调试页。
+                        gateMigrateByAdb5555();
                         return true;
                     }
+                    if ("selftest-tools".equals(host)) { // selftest v0.2：四区工具页（体检/练靶/扳机/沙盒）
+                        startActivity(new Intent(MainActivity.this, YiYiToolsActivity.class));
+                        return true;
+                    }
+                    // vc54 ①：engine-start/env-upgrade 深链——路由核 deeplinkRoute 单测覆盖；
+                    // 最小拦截不碰正常导航（先例教训）。
+                    String act = deeplinkRoute(u.getScheme(), host);
+                    if (act != null) {
+                        if ("engine-start".equals(act)) {
+                            handleEngineStartLink();
+                        } else if ("env-upgrade".equals(act)) {
+                            handleEnvUpgradeLink(u);
+                        } else if ("engine-npm-upgrade".equals(act)) { // vc56 ①：引擎线上源轻量升级
+                            handleEngineNpmUpgradeLink(u);
+                        } else if ("engine-rollback".equals(act)) { // vc58 ④：快修还原（vc57 挂死现场）
+                            handleEngineRollbackLink();
+                        }
+                        return true; // 未知 aiyayi:// 一律吃掉：绝不交给外部浏览器/不触发加载
+                    }
+                    return true; // 未知 aiyayi://（deeplinkRoute null 不会到这）双保险吃掉
                 }
                 return false; // 面板所有跳转都在壳内打开
             }
@@ -186,8 +277,12 @@ public class MainActivity extends Activity {
                             if (panelProbe()) { p91 = true; break; }
                             try { Thread.sleep(1500); } catch (InterruptedException ie) { return; }
                         }
-                        final String u = p91 ? "http://127.0.0.1:3091/"
-                                : "http://127.0.0.1:3090/?token=" + t;
+                        // vc53 c)：接管路径挂看门狗——APP 重启+引擎接管后，面板 proot 可能是
+                        // vc52 冻结案残留的孤儿（startPanel 不会跑=看门狗没挂靠点）。挂上后
+                        // 冻结面板（TCP 通但 HTTP 零应答的 lost-wakeup 形态）90s 内被判定重启。
+                        PanelWatchdog.notePanelUp(MainActivity.this);
+                        final String u = p91 ? "http://127.0.0.1:3093/"
+                                : "http://127.0.0.1:3092/?token=" + t;
                         runOnUiThread(new Runnable() {
                             @Override public void run() { mWebView.loadUrl(u); }
                         });
@@ -230,13 +325,634 @@ public class MainActivity extends Activity {
 
         if (savedInstanceState != null) mWebView.restoreState(savedInstanceState);
         else mWebView.loadUrl(panelUrl());
+        handleDeepLinkIntent(getIntent()); // vc54 ①：冷启动带 aiyayi:// 深链（浏览器兜底跳转）
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // vc54 ①：singleTask 热路由——APP 已在前台时浏览器/PWA 兜底深链从 onNewIntent 进
+        setIntent(intent);
+        handleDeepLinkIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // vc58 ③：envUpgrading 异常自愈——升级线程中途死（进程被杀/线程意外崩）会把
+        // envUpgrading 卡 true，之后所有升级/换代入口被「进行中」挡死且永不自愈。
+        // 自愈口径（FINDINGS 卡点归纳③）：启动/回前台时核对成功账本
+        // /sdcard/1/dsh/engine-npm-upgrade.json 的 ts——升级线程若真在跑，账本 ts 必然
+        // 晚于卡死时刻（账本只在成功收尾写）；ts 早于卡死时刻=线程早死了，静默复位。
+        if (envUpgrading) {
+            long stuckAt = envUpgradingSince;   // 0=老版本卡死（无时间戳），直接复位
+            String ts = readNpmLedgerTs();
+            boolean ledgerNewer = false;
+            if (stuckAt > 0 && ts != null) {
+                try {
+                    java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(
+                            "yyyy-MM-dd HH:mm:ss", java.util.Locale.US);
+                    f.setTimeZone(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+                    ledgerNewer = f.parse(ts).getTime() > stuckAt;
+                } catch (Exception ignore) {}
+            }
+            if (!ledgerNewer) {
+                envUpgrading = false;
+                EngineLog.append(this, "[vc58] envUpgrading 自愈复位（账本 ts="
+                        + (ts == null ? "缺失" : ts) + " 未晚于卡死时刻 "
+                        + (stuckAt > 0 ? new java.text.SimpleDateFormat("HH:mm:ss",
+                                java.util.Locale.US).format(new java.util.Date(stuckAt)) : "无")
+                        + "）——vc57 卡死标志清理");
+            }
+        }
+        checkStoragePermGuide(); // fix8：启动/回前台权限自检（首次启动引导+授权回来复检）
+    }
+
+    // ==================== fix8：存储权限自检引导 ====================
+
+    private boolean permNaggedThisSession = false; // "暂不"后本次会话不再骚扰
+
+    /**
+     * fix8（李浩 02:08"apk安装的时候加上自动申请权限的提示"）：
+     * 安装器不触发运行时权限，等价实现=启动自检+引导。实测坐实：selftest 无存储权限时
+     * proot 内读 /sdcard/1/dsh 报 permission denied，迁移功能依赖 /sdcard 工作区=刚需。
+     * ① MANAGE_EXTERNAL_STORAGE（Android 11+ 主战场）：Environment.isExternalStorageManager()
+     *    为 false 时弹 AlertDialog，"去授权"直接跳本 APP 的所有文件访问设置页；
+     * ② READ/WRITE_EXTERNAL_STORAGE（<Android 11 设备用）：requestPermissions 一并请求；
+     * ③ 授权回来 onResume 再查——已授权不弹；点过"暂不"本次会话不再弹。
+     */
+    private void checkStoragePermGuide() {
+        boolean allFilesOk = android.os.Environment.isExternalStorageManager();
+        if (allFilesOk) return; // 已授权：什么都不做
+        // READ/WRITE（targetSdk 28，<Android 11 才实际弹系统框；11+ 系统静默拒）。
+        // 注意：工程无 androidx.core（lib 里只有 androidx-annotation），用框架原生 API
+        // （Activity.requestPermissions 自 API 23，minSdk 26 覆盖）。
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 30
+                    && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8001);
+            }
+        } catch (Throwable ignore) { /* 个别 ROM 异常不挡主流程（主战场是 MANAGE） */ }
+        // MANAGE_EXTERNAL_STORAGE 引导（Android 11+ 才有这个概念）
+        if (android.os.Build.VERSION.SDK_INT >= 30 && !permNaggedThisSession) {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("需要「所有文件访问」权限")
+                    .setMessage("娅伊自测需要「所有文件访问」权限：工作区迁移、读原生 /proc、"
+                            + "访问 /sdcard 记忆目录都依赖它。点下方按钮去系统设置授权。")
+                    .setPositiveButton("去授权", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            try {
+                                startActivity(new android.content.Intent(
+                                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                        android.net.Uri.parse("package:com.aiyayi.yayiselftest")));
+                            } catch (Exception e) {
+                                // 个别 ROM 不认带 data 的跳法：退到总列表让用户自己找
+                                try {
+                                    startActivity(new android.content.Intent(
+                                            android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                                } catch (Exception ignore2) {}
+                            }
+                        }
+                    })
+                    .setNegativeButton("暂不", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            permNaggedThisSession = true; // 本次会话不再骚扰，下次启动再提示
+                        }
+                    })
+                    .setCancelable(false)
+                    .show();
+        }
+    }
+
+    /** 读 npm 成功账本的 ts 字段（三落点之一 /sdcard 巡检位；读不到 null）。 */
+    private String readNpmLedgerTs() {
+        try {
+            org.json.JSONObject j = new org.json.JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(
+                            new java.io.File("/sdcard/1/dsh/engine-npm-upgrade-selftest.json").toPath()),
+                    "UTF-8"));
+            String ts = j.optString("ts", null);
+            return (ts == null || ts.isEmpty()) ? null : ts;
+        } catch (Exception e) { return null; }
+    }
+
+    /** vc54 ①/②：aiyayi:// 深链统一入口（WebView 拦截与浏览器兜底共用同一处理链）。
+     *  只认自家 scheme（manifest intent-filter 已限 scheme=aiyayi，此处双保险再筛）。 */
+    private void handleDeepLinkIntent(Intent intent) {
+        try {
+            if (intent == null || intent.getData() == null) return;
+            android.net.Uri u = intent.getData();
+            String act = deeplinkRoute(u.getScheme(), u.getHost());
+            if ("engine-start".equals(act)) handleEngineStartLink();
+            else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
+            else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
+            else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
+            // 其余 host（account/read/adb/migrate）走既有 Activity 入口，不在此重复分发
+        } catch (Throwable t) {
+            EngineLog.append(this, "[deep-link] 处理异常: " + t.getClass().getSimpleName());
+        }
+    }
+
+    // ==================== vc54 自测口径：深链路由核（纯函数，零 Android 依赖） ====================
+    /** @return "engine-start" | "env-upgrade" | "engine-npm-upgrade" | null
+     *  （非 aiyayi scheme/未知 host）。
+     *  语义与 WebView 拦截和深链 intent 两入口共用：scheme 必须精确 "aiyayi"
+     *  （http/https/content 等一律 null）；host 白名单外=null（调用方吃掉不外放）。 */
+    static String deeplinkRoute(String scheme, String host) {
+        if (!"aiyayi".equals(scheme)) return null;
+        if ("engine-start".equals(host)) return "engine-start";
+        if ("env-upgrade".equals(host)) return "env-upgrade";
+        if ("engine-npm-upgrade".equals(host)) return "engine-npm-upgrade"; // vc56 ①
+        if ("engine-rollback".equals(host)) return "engine-rollback"; // vc58 ④：快修还原通道
+        return null;
+    }
+
+    // ==================== vc56 ① 自测口径：版本对比核（纯函数，零 Android/IO 依赖） ====================
+    /** npm 引擎版本对比核：任一侧解析不了=0（未知不猜）；local < remote → 2（可升级）；
+     *  相等/local 更新 → 1（无需升级）。prerelease 语义：无 prerelease > 有（0.2.3 > 0.2.3-rc.1）。 */
+    static int compareNpmVersions(String local, String remote) {
+        long[] a = parseVer(local), b = parseVer(remote);
+        if (a == null || b == null) return 0;
+        for (int i = 0; i < 3; i++) {
+            if (a[i] != b[i]) return a[i] < b[i] ? 2 : 1;
+        }
+        long pa = a[3], pb = b[3];
+        if (pa == pb) return 1;
+        if (pa == 0) return 1;               // local 无 prerelease、remote 有 → local 更新
+        if (pb == 0) return 2;               // local 有 prerelease、remote 无 → 可升级
+        return pa >= pb ? 1 : 2;             // 数字大者新（rc.5 > rc.1）
+    }
+
+    /** "0.2.2-rc.5" → [0,2,2,5]； prerelease 纯数字段取首个数字，非数字段=1；解析不了 → null。 */
+    private static long[] parseVer(String v) {
+        if (v == null) return null;
+        try {
+            String s = v.trim().toLowerCase();
+            if (s.startsWith("v")) s = s.substring(1);
+            String core = s, pre = "";
+            int dash = s.indexOf('-');
+            if (dash >= 0) { core = s.substring(0, dash); pre = s.substring(dash + 1); }
+            String[] parts = core.split("\\.");
+            if (parts.length < 1 || parts.length > 3) return null;
+            long[] out = new long[4];
+            for (int i = 0; i < 3; i++) {
+                out[i] = i < parts.length ? Long.parseLong(parts[i].trim()) : 0;
+                if (out[i] < 0) return null;
+            }
+            if (!pre.isEmpty()) {
+                java.util.regex.Matcher pm = java.util.regex.Pattern
+                        .compile("(\\d+)").matcher(pre);
+                out[3] = pm.find() ? Long.parseLong(pm.group(1)) : 1;
+            }
+            return out;
+        } catch (Exception e) { return null; }
+    }
+
+    // ==================== vc54 自测口径：换代资产对比核（纯函数，零 Android/IO 依赖） ====================
+    /** 引擎换代对比核：双版本齐全且不等 → 待部署；任一侧缺=未知不猜（显式三态）。
+     *  与 EngineManager.engineAssetInfo 的组装口径一致（那边只做 IO 探测，判定在这）。 */
+    static int compareAssetVersions(String local, String upstream) {
+        if (local == null || local.isEmpty() || upstream == null || upstream.isEmpty()) return 0; // 未知
+        return local.equals(upstream) ? 1 : 2; // 1=一致 2=待部署
+    }
+
+    // ==================== vc54 ①：面板启动引导→直达 APP 拉起链 ====================
+    // 真空档①来历（李浩手测 vc53 坐实）：控制页停止引擎后，「启动实例」只回引导文案，
+    // 唯一拉起方式=重启 APP 走首拉链（太重）。本批给引导语义装深链出口：面板回执带
+    // deep_link=aiyayi://engine-start，WebView 在前台时被 shouldOverrideUrlLoading 拦截
+    // 直走 EngineManager.start()（复用既有拉起链，不新造轮子）；APP 不在前台时用户在
+    // 浏览器/PWA 里，location.href 由系统分发回 APP（manifest 深链 intent-filter 兜底）。
+
+    /** aiyayi://engine-start 处理：引擎活=回面板即完；死了=走既有拉起链（EngineManager.start）。
+     *  红线：拉起动作全在 APP 进程（独立 proot），面板 proot 零参与。 */
+    private void handleEngineStartLink() {
+        toast("已交给 APP 拉起引擎");
+        new Thread(new Runnable() { @Override public void run() {
+            if (engineUp()) { // 已活（幂等）：刷新回面板即可
+                EngineLog.append(MainActivity.this, "[engine-start] 深链触发但引擎已活（幂等直回面板）");
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    mWebView.loadUrl(panelUrl());
+                } });
+                return;
+            }
+            if (EngineManager.isRunning()) return; // 拉起中：不重复点火
+            EngineLog.append(MainActivity.this, "[engine-start] 深链触发拉起链（面板控制页引导出口）");
+            BootLogFeed.resetSession();
+            BootLogFeed.stage("拉起流程开始（面板控制页「启动实例」深链）");
+            BootLogFeed.feedFromEngineLog(MainActivity.this);
+            try {
+                EngineManager.start(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                EngineLog.append(MainActivity.this, "[engine-start] 拉起完成");
+                relaunchTickerOn = false;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    switchToPanelAfterBoot(null);
+                } });
+            } catch (final Exception e) {
+                relaunchTickerOn = false;
+                EngineLog.append(MainActivity.this, "[engine-start] 拉起失败: "
+                        + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                BootLogFeed.fail("深链拉起失败：" + e.getMessage());
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    showEngineBanner("拉起失败（面板 boot_log 有细节）——可回 APP 插页重试");
+                } });
+            }
+        } }, "aiyayi-engine-start-link").start();
+    }
+
+    // ==================== vc58 ④：快修通道 aiyayi://engine-rollback ====================
+    // vc57 挂死现场：升级把 node_modules 挪进备份后卡死，引擎 3090 死于
+    // ERR_MODULE_NOT_FOUND。本深链=一键把 node_modules.vc56-backup 原子 rename 回
+    // node_modules（引擎回 rc.1 起活），成功自动走既有拉起链（reapOrphanProots 收尸
+    // 半截 npm proot → EngineManager.start）→ 自动回面板。幂等：备份不在+nm 在=直接拉起。
+    private void handleEngineRollbackLink() {
+        if (envUpgrading) { toast("换代/升级进行中，稍后再试（boot_log 围观）"); return; }
+        toast("已交给 APP：快修还原进行中");
+        envUpgrading = true;             // 与升级链同锁：还原窗口内挡升级/换代并发
+        envUpgradingSince = System.currentTimeMillis();
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("快修还原（vc57 挂死现场 node_modules 备份还原）");
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                boolean ok = EngineManager.rollbackNodeModules(MainActivity.this);
+                if (!ok) throw new Exception("备份与 node_modules 皆缺——资产残缺，改走整包重解包（aiyayi://env-upgrade）");
+                BootLogFeed.stage("重拉引擎（token 预算 180s）");
+                EngineManager.start(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                EngineLog.append(MainActivity.this, "[vc58] 快修还原+重拉完成");
+                BootLogFeed.ok("[vc58] 快修还原完成，引擎已重拉（3092 回活）");
+                envUpgrading = false;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    switchToPanelAfterBoot(null);
+                } });
+            } catch (final Exception e) {
+                envUpgrading = false;
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                EngineLog.append(MainActivity.this, "[vc58] 快修还原失败: " + msg);
+                BootLogFeed.fail("快修还原失败：" + msg);
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    showEngineBanner("快修还原失败：" + msg);
+                } });
+            }
+        } }, "aiyayi-engine-rollback").start();
+    }
+
+    // ==================== vc56 ①：引擎 npm 线上源轻量升级（真升级通道第一批） ====================
+    // 来历（李浩拍板 vc56 方向）：引擎/rootfs 资产可从线上源升级——引擎走 npmmirror 现场装，
+    // APK 只当壳和流程编排，解开"引擎版本被 APK 资产捆死"的结构限制。执行件=APP 侧
+    // （vc53 定案面板 proot 零引擎动作）：停引擎 → EngineManager.upgradeEngineNpm
+    // （node_modules 原子备份→一次性 proot npm install→版本校验→失败自动回滚）→ 重拉
+    // → NpmLedger 账本落盘。engines 预检在面板侧 _npm_latest_compare（node 门槛不满足
+    // 不出深链）；APP 侧二次确认框兜底（双闸）。
+
+    /** aiyayi://engine-npm-upgrade 处理（先弹确认框——升级是大动作，用户可反悔）。 */
+    private void handleEngineNpmUpgradeLink(android.net.Uri u) {
+        String target = u == null ? null : u.getQueryParameter("version");
+        if (target == null || target.isEmpty()) {
+            // 深链缺 version：如实拒绝（不猜版本——版本权威源在面板对比端点）
+            toast("升级深链缺 version 参数（先在面板「检查更新」取目标版本）");
+            EngineLog.append(this, "[vc56] npm 升级深链缺 version 参数，拒绝");
+            return;
+        }
+        final String t = target;
+        if (envUpgrading) { toast("换代/升级进行中（boot_log 围观）"); return; }
+        try {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("引擎轻量升级")
+                    .setMessage("目标版本 " + t + "（npmmirror 线上源，不动 rootfs）：\n"
+                            + "① 停引擎 → node_modules 原子备份\n"
+                            + "② 一次性 proot 跑 npm install（手机网络直连镜像）\n"
+                            + "③ 版本校验 → 失败自动回滚 → 成功自动重拉\n"
+                            + "boot_log 实时围观")
+                    .setPositiveButton("开始升级", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            runEngineNpmUpgradeFlow(t);
+                        }
+                    })
+                    .setNegativeButton("先不了", null)
+                    .show();
+        } catch (Throwable tt) { // 弹窗失败（非常规窗口态）不挡流程，直接执行
+            runEngineNpmUpgradeFlow(t);
+        }
+    }
+
+    /** 升级执行链（确认框 positive 回调进；进度全走 BootLogFeed→boot_log 围观）。 */
+    private void runEngineNpmUpgradeFlow(String target) {
+        toast("已交给 APP：引擎升级进行中");
+        envUpgrading = true;
+        envUpgradingSince = System.currentTimeMillis(); // vc58 ③：自愈判据锚点
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("引擎 npm 升级开始（vc56 线上源通道）");
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                // ① 二次预检：目标版本必须比盘上新（compareNpmVersions 纯函数核）
+                String local = engineLocalVersionFromRootfs();
+                int cmp = compareNpmVersions(local, target);
+                if (cmp == 0) throw new Exception("版本对比失败（local=" + local + " target=" + target + "）——版本不合法，拒绝");
+                if (cmp == 1) {
+                    BootLogFeed.log("INFO", "[vc56] 盘上已是 " + local + "（≥ 目标 " + target + "）：按幂等重装继续（校验版号后照常落账）");
+                } else {
+                    BootLogFeed.log("INFO", "[vc56] 盘上 " + local + " → 目标 " + target);
+                }
+                // ② 执行（EngineManager 全链：停→备份→npm→校验→回滚兜底；失败抛异常）
+                EngineManager.upgradeEngineNpm(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), target);
+                // ③ 重拉引擎（升级链停了引擎；成功后自动回面板）
+                BootLogFeed.stage("重拉引擎（token 预算 180s）");
+                EngineManager.start(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                EngineLog.append(MainActivity.this, "[vc56] 引擎升级完成 " + target + " · 重拉成功");
+                BootLogFeed.ok("[vc56] 引擎升级完成 " + target + "（备份清理+账本已落）");
+                envUpgrading = false;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    switchToPanelAfterBoot(null);
+                } });
+            } catch (final Exception e) {
+                envUpgrading = false;
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                EngineLog.append(MainActivity.this, "[vc56] 引擎升级失败: " + msg);
+                BootLogFeed.fail("引擎升级失败：" + msg + "（node_modules 已自动回滚，可重试）");
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    showEngineBanner("引擎升级失败：" + msg + "（已回滚，可重试）");
+                } });
+            }
+        } }, "aiyayi-engine-npm-upgrade").start();
+    }
+
+    /** 盘上引擎版本（rootfs 内 /opt/dsh 实包 package.json；读不到 null）。
+     *  vc57 热修：路径 opt/dsh2-engine→opt/dsh——launcher rootfs 引擎实包在 /opt/dsh
+     *  （/usr/local/bin/dsh shim + launcher.py SELF_MODE ENGINE_DIR 同口径），
+     *  "dsh2-engine" 目录名只属 DSH-Go 资产口径，launcher rootfs 没有它。 */
+    private String engineLocalVersionFromRootfs() {
+        try {
+            File pkg = new File(EngineManager.rootfsDir(this),
+                    "opt/dsh/node_modules/@deepseek-ai/dsh/package.json");
+            org.json.JSONObject j = new org.json.JSONObject(
+                    new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+            String v = j.optString("version", null);
+            return (v == null || v.isEmpty()) ? null : v;
+        } catch (Exception e) { return null; }
+    }
+
+    // ==================== vc54 ②：引擎换代重解包（真"检查更新引擎"的 APP 侧执行链） ====================
+    // 真空档②来历：vc53 只做了引导文案，真换代流程没实现。李浩拍板=环境包换代非 npm
+    // in-place；资产住 DSH-Go APK（RuntimeExtractor 从对方 base.apk 读 rootfs tar.xz）。
+    // 本方法=「检测+提示」后的执行件：重解包（RuntimeExtractor.bootstrap 原链：sha256
+    // 流式校验→staging→rename 原子）→ 迁移重放（MigImporter/APPLIED_FLAG 幂等重放）→
+    // 重拉（EngineManager.start）→ 落 env-upgrade.json 账本（面板 /api/env/version 读它
+    // 显示「已部署」）。面板进度围观：boot-log.jsonl 经 /api/boot_log。
+    private volatile boolean envUpgrading = false;
+    // vc58 ③：升级开始时刻（自愈判据——账本 ts 晚于它=真在跑；早于/缺失=卡死可复位）
+    private volatile long envUpgradingSince = 0;
+
+    /** aiyayi://env-upgrade 处理（先弹确认框——换代是大动作，用户可反悔）。
+     *  vc56 ②：u 可空（既有调用兼容）——带 ?source=gitee 时走线上整包通道。 */
+    private void handleEnvUpgradeLink(android.net.Uri u) {
+        final boolean giteeSrc = u != null && "gitee".equals(u.getQueryParameter("source"));
+        if (envUpgrading) { toast("换代重解包进行中（boot_log 围观）"); return; }
+        try {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle(giteeSrc ? "整包升级（gitee 线上源）" : "环境换代")
+                    .setMessage(giteeSrc
+                            ? "从 gitee Release 下载新 rootfs 资产并部署：\n"
+                              + "① 下载（断点续传，约 100+ MB）→ sha256 校验\n"
+                              + "② 重解包（旧环境保留在 rootfs.old 可回滚）\n"
+                              + "③ 迁移重放 → 完成自动拉起，boot_log 实时围观"
+                            : "交给 APP 执行：\n"
+                              + "① 重解包新 rootfs（约 3-6 分钟，旧环境保留在 rootfs.old 可回滚）\n"
+                              + "② 迁移重放（有 mig_pack 包时配置自动搬回；无包时旧配置留 rootfs.old）\n"
+                              + "③ 完成自动拉起，boot_log 实时围观")
+                    .setPositiveButton("开始换代", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            runEnvUpgradeFlow(u);
+                        }
+                    })
+                    .setNegativeButton("先不了", null)
+                    .show();
+        } catch (Throwable t) { // 弹窗失败（非常规窗口态）不挡流程，直接执行
+            runEnvUpgradeFlow(u);
+        }
+    }
+
+    /** 换代执行链（确认框 positive 回调进；进度全走 BootLogFeed→boot_log 围观）。
+     *  vc56 ②：source=gitee 时走 gitee 线上源整包通道（查询→下载断点续传→sha256→
+     *  bootstrapFromFile 解包），否则沿 vc54 口径（DSH-Go APK 内资产重解包）。
+     *  两通道共用迁移重放/账本/重拉尾链。 */
+    private void runEnvUpgradeFlow(android.net.Uri u) {
+        final boolean giteeSrc = u != null && "gitee".equals(u.getQueryParameter("source"));
+        toast("已交给 APP：重解包进行中");
+        envUpgrading = true;
+        envUpgradingSince = System.currentTimeMillis(); // vc58 ③：自愈判据锚点
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("环境换代开始（aiyayi://env-upgrade 深链"
+                + (giteeSrc ? " · gitee 整包源）" : "）"));
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                // ① 上游资产探测（vc56 ②双源：gitee 线上 / DSH-Go APK 内）
+                final DshGoLocator.Info dsh;
+                final String upVersion, upApkVer;
+                if (giteeSrc) {
+                    GiteeSource.QueryResult q = GiteeSource.query();
+                    if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
+                    if (q.asset == null) throw new Exception(
+                            "整包升级源未开通（gitee Release 无 aiyayi-rootfs-*.tar.xz 资产）——当前支持引擎轻量升级");
+                    if (q.asset.sha256Url == null) throw new Exception(
+                            "资产缺 .sha256 校验件——拒绝下载（校验锚点必须）");
+                    dsh = null;
+                    upVersion = q.asset.version;
+                    upApkVer = "gitee:" + q.asset.name;
+                    BootLogFeed.log("INFO", "[env-upgrade] gitee 资产 v" + q.asset.version
+                            + "（" + (q.asset.size >> 20) + " MB，sha256 校验件在）");
+                } else {
+                    dsh = DshGoLocator.probe(MainActivity.this);
+                    if (!dsh.installed || dsh.rootfsSha256 == null) {
+                        throw new Exception(dsh.error == null ? "DSH-Go 未就绪（上游资产不可得）" : dsh.error);
+                    }
+                    upVersion = dsh.runtimeVersion;
+                    upApkVer = dsh.versionName;
+                }
+                String local = RuntimeExtractor.installedVersion(getFilesDir());
+                int cmp = compareAssetVersions(local, upVersion); // 自测口径：对比核同源
+                BootLogFeed.log("INFO", "上游 rootfs " + upVersion + "（" + upApkVer
+                        + "）· 盘上 " + (local == null ? "未知" : local)
+                        + (cmp == 2 ? " · 待部署" : cmp == 1 ? " · 版本一致（按用户指令强制重解包）" : " · 本地版本未知"));
+                if (cmp == 0) {
+                    BootLogFeed.log("INFO", "本地版本标记缺失：按换新重解包继续（rootfs.old 保留旧环境可回滚）");
+                }
+                // ② 停引擎（换代前停机——重启后走 .dsh-launch 备份复用+迁移重放，配置不丢）
+                boolean wasRunning = EngineManager.isRunning();
+                if (wasRunning) {
+                    BootLogFeed.stage("停引擎（换代前停机）");
+                    EngineManager.stop(MainActivity.this);
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) { throw new Exception("换代中断"); }
+                }
+                // ③ 重解包（RuntimeExtractor 原链：sha256 流式校验 → staging → rename 原子换入）
+                RuntimeExtractor.Progress cb = new RuntimeExtractor.Progress() {
+                    @Override public void on(String phase, String detail, long done, long total, int pct) {
+                        final String line;
+                        if ("verify".equals(phase)) line = "①/④ 校验中 " + pct + "%（sha256 流式）";
+                        else if ("extract".equals(phase)) line = "②/④ 重解包中 " + pct + "% · " + detail;
+                        else if ("proot".equals(phase)) line = "③/④ proot 四件套…" + detail;
+                        else line = detail;
+                        BootLogFeed.log("INFO", "[env-upgrade] " + line);
+                    }
+                };
+                RuntimeExtractor.Result r;
+                if (giteeSrc) {
+                    // ③a vc56 ② gitee 通道：下载（断点续传）→ sha256 → bootstrapFromFile
+                    GiteeSource.QueryResult q = GiteeSource.query(); // 下载前重查（拿最新 url/size）
+                    if (!q.ok || q.asset == null || q.asset.sha256Url == null) {
+                        throw new Exception("gitee 资产重查失败/缺校验件：" + (q.ok ? "资产消失" : q.error));
+                    }
+                    BootLogFeed.log("INFO", "[env-upgrade] 下载 " + q.asset.name
+                            + "（" + (q.asset.size >> 20) + " MB，断点续传）");
+                    String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
+                    File dlDir = new File(getFilesDir(), "upgrade-dl");
+                    File tar = new File(dlDir, q.asset.name);
+                    GiteeSource.download(q.asset, wantSha, tar, cb);
+                    r = RuntimeExtractor.bootstrapFromFile(tar, wantSha, q.asset.version,
+                            getFilesDir(), cb);
+                } else {
+                    // ③b vc54 口径：DSH-Go APK 内资产重解包
+                    r = RuntimeExtractor.bootstrap(getFilesDir(), dsh, cb);
+                }
+                if (!r.ok) throw new Exception("重解包失败：" + r.error);
+                BootLogFeed.ok("④/④ 重解包完成 entries=" + r.entries + " version=" + r.version);
+                // ④ 迁移重放（MigImporter 幂等：APPLIED_FLAG 在=按再迁保护模式重放；无包=跳过）
+                File[] pack = MigImporter.locateNewestPack(MainActivity.this);
+                if (pack != null) {
+                    BootLogFeed.stage("迁移重放（mig_pack 包复用）");
+                    try {
+                        MigImporter.Result m = MigImporter.importPack(MainActivity.this, pack[0],
+                                new org.json.JSONObject(GuestSetup.readSmall(pack[1])),
+                                new MigImporter.Progress() {
+                                    @Override public void on(String phase, String detail, int pct) {
+                                        BootLogFeed.log("INFO", "[env-upgrade] 迁移 " + pct + "% · " + detail);
+                                    }
+                                });
+                        BootLogFeed.ok("迁移重放完成 applied=" + m.membersApplied
+                                + " skipped=" + (m.membersSkippedSame + m.membersSkippedNewer)
+                                + (m.ok ? "" : "（有拒件，详见迁移日志）"));
+                    } catch (Exception me) {
+                        // 迁移失败不挡换代（rootfs 已新，拉起链照走；旧配置在 rootfs.old）
+                        BootLogFeed.fail("迁移重放异常（不挡换代，拉起继续）: " + me.getMessage());
+                    }
+                } else {
+                    BootLogFeed.log("INFO", "无 mig_pack 包：跳过迁移重放"
+                            + "（旧环境完整保留在 rootfs.old，需人工取回；引擎侧账本由拉起链重建）");
+                }
+                // ⑤ 账本落盘（面板 /api/env/version 上游口径；主落点=rootfs 内 DSH_HOME，
+                //    面板 proot 经 panel-ledger bind 读——重解包换了 rootfs，必须在新 rootfs
+                //    落位后写；GuestSetup.prepareAll 在拉起链内 ensureDirs 已建目录）
+                MainActivity.EnvLedger.writeUpgrade(MainActivity.this,
+                        String.valueOf(r.version), upApkVer == null ? "" : upApkVer);
+                MainActivity.EnvLedger.write(MainActivity.this,
+                        String.valueOf(r.version), upApkVer == null ? "" : upApkVer);
+                BootLogFeed.ok("换代资产已部署：" + r.version + "（" + upApkVer + "）");
+                // ⑥ 重拉引擎（既有拉起链；成功自动回面板）
+                BootLogFeed.stage("重拉引擎（token 预算 180s）");
+                EngineManager.start(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                EngineLog.append(MainActivity.this, "[env-upgrade] 换代完成 version=" + r.version);
+                // start() 内 resetSession 清流（面板围观窗口切到引擎 boot 段）——换代汇总行
+                // 在清流后补一条，boot_log 持续可见换代结果
+                BootLogFeed.ok("[env-upgrade] 换代完成 " + r.version
+                        + "（" + upApkVer + "）· 重解包+迁移重放+重拉全链走完");
+                envUpgrading = false;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    switchToPanelAfterBoot(null);
+                } });
+            } catch (final Exception e) {
+                envUpgrading = false;
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                EngineLog.append(MainActivity.this, "[env-upgrade] 换代失败: " + msg);
+                BootLogFeed.fail("换代失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    showEngineBanner("换代失败：" + msg);
+                } });
+            }
+        } }, "aiyayi-env-upgrade").start();
+    }
+
+    /** vc54 ②：env-version / env-upgrade 共享账本（面板 /api/env/version 真对比读它）。
+     *  落点（vc54 修正：APK 面板 proot 不 bind /sdcard——launcher.py AY_SKIP_SHARED_PORT_FILE
+     *  守卫为证，共享位面板读不到；主落点=rootfs 内 DSH_HOME，面板 proot 经 panel-ledger
+     *  bind 挂 /root/.dsh-launch 可读；/sdcard 与 app-specific 为人类/adb 可读次落点）：
+     *    ① rootfs 内 /root/.dsh-launch/env-version.json（主；注意重解包会换 rootfs——
+     *       换代链在重解包后重写本文件，persistToken 每次拉起也补写）
+     *    ② /sdcard/1/dsh/env-version.json（次；人类/adb 巡检可读）
+     *    ③ app-specific external（备份；scoped storage 兜底）
+     *  只含版本号与时间戳，无敏感值。 */
+    static final class EnvLedger {
+
+        /** 本地口径账本（env-version.json：version=盘上 rootfs 版本）。 */
+        static void write(android.content.Context ctx, String runtimeVersion, String apkVersion) {
+            org.json.JSONObject o = new org.json.JSONObject();
+            try {
+                o.put("version", runtimeVersion == null ? "" : runtimeVersion);
+                o.put("apk_version", apkVersion == null ? "" : apkVersion);
+                o.put("ts", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date()));
+            } catch (Exception ignore) {}
+            writeLedger(ctx, "env-version-selftest.json", o);
+        }
+
+        /** 上游口径账本（env-upgrade.json：换代执行后写，upstream_* 字段）。 */
+        static void writeUpgrade(android.content.Context ctx, String runtimeVersion, String apkVersion) {
+            org.json.JSONObject o = new org.json.JSONObject();
+            try {
+                o.put("upstream_runtime_version", runtimeVersion == null ? "" : runtimeVersion);
+                o.put("upstream_apk_version", apkVersion == null ? "" : apkVersion);
+                o.put("ts", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date()));
+            } catch (Exception ignore) {}
+            writeLedger(ctx, "env-upgrade-selftest.json", o);
+        }
+
+        private static void writeLedger(android.content.Context ctx, String name, org.json.JSONObject o) {
+            String data = o.toString() + "\n";
+            byte[] b;
+            try { b = data.getBytes("UTF-8"); } catch (Exception e) { return; }
+            // ① rootfs 内 DSH_HOME（面板 proot 经 panel-ledger bind 挂 /root/.dsh-launch）
+            try {
+                java.io.File dir = new java.io.File(ctx.getFilesDir(),
+                        "runtime/rootfs/root/.dsh-launch");
+                if (dir.isDirectory() || dir.mkdirs()) {
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(dir, name));
+                    fo.write(b);
+                    fo.close();
+                }
+            } catch (Throwable ignore) {}
+            // ② /sdcard/1/dsh/（人类/adb 巡检；面板 proot 读不到也无妨）
+            try {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                        new java.io.File("/sdcard/1/dsh/" + name));
+                fo.write(b);
+                fo.close();
+            } catch (Throwable ignore) {}
+            // ③ app-specific external（备份）
+            try {
+                java.io.File ext = ctx.getExternalFilesDir(null);
+                if (ext != null) {
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(ext, name));
+                    fo.write(b);
+                    fo.close();
+                }
+            } catch (Throwable ignore) {}
+        }
+    }
+
+    private void toast(String msg) {
+        try { android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show(); }
+        catch (Throwable ignore) {}
     }
 
     /** 3090 引擎可达性（401/200 均算活）。 */
-    private static boolean engineUp() {
-        try {
+    private static boolean engineUp() {        try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                    new java.net.URL("http://127.0.0.1:3090/").openConnection();
+                    new java.net.URL("http://127.0.0.1:3092/").openConnection();
             c.setConnectTimeout(1200);
             c.setReadTimeout(1200);
             int code = c.getResponseCode();
@@ -299,7 +1015,7 @@ public class MainActivity extends Activity {
         page.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("引擎（127.0.0.1:3090）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
+        msg.setText("引擎（127.0.0.1:3092）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(13);
         msg.setGravity(android.view.Gravity.CENTER);
@@ -474,7 +1190,7 @@ public class MainActivity extends Activity {
         int code = -1;
         try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                    new java.net.URL("http://127.0.0.1:3090/").openConnection();
+                    new java.net.URL("http://127.0.0.1:3092/").openConnection();
             c.setConnectTimeout(1500);
             c.setReadTimeout(1500);
             code = c.getResponseCode();
@@ -482,7 +1198,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             android.util.Log.e("MainActivity", "forensics curl", t);
         }
-        b.append("## ② curl 探活 127.0.0.1:3090\n\nHTTP ").append(code)
+        b.append("## ② curl 探活 127.0.0.1:3092\n\nHTTP ").append(code)
                 .append(code > 0 ? "（引擎有应答）" : "（引擎无应答/连不上）").append("\n\n");
         // ③ boot-log.jsonl 尾 5 行（双落点同查）
         b.append("## ③ boot-log.jsonl 尾 5 行\n### Download\n```\n");
@@ -503,7 +1219,7 @@ public class MainActivity extends Activity {
         b.append(shOut(new String[]{"/system/bin/logcat", "-v", "time", "-d", "-t", "100"}));
         b.append("\n```\n");
         // ⑥ vc42 ①：launcher.py 存在性+size+launcher.out 尾 30 行（3091 静默死案取证通道）
-        b.append("## ⑥ launcher.py / launcher.out（3091 面板静默死案通道）\n```\n");
+        b.append("## ⑥ launcher.py / launcher.out（3093 面板静默死案通道）\n```\n");
         java.io.File lp = new java.io.File(getFilesDir(),
                 "runtime/rootfs/root/workspace/aiyayi-launcher/launcher.py");
         if (lp.isFile()) {
@@ -841,7 +1557,7 @@ public class MainActivity extends Activity {
     /** 引擎就绪：恢复 WebView 视图（v0.5.1：悬浮控件全撤，纯净 WebView）；先探 3091 自家面板（2s），可达加载面板，否则直载引擎 token URL。 */
     /** vc42 状态机重跑入口（60s 判活失败后「重试」按钮）：重跑 3091 判活链。 */
     private void retryPanelProbe(final Button go) {
-        postBoot("重试管理页判活（3091）…", 100);
+        postBoot("重试管理页判活（3093）…", 100);
         new Thread(new Runnable() { @Override public void run() {
             boolean up = false;
             for (int i = 0; i < 20; i++) {   // 重试轮 ≤30s
@@ -850,8 +1566,8 @@ public class MainActivity extends Activity {
             }
             final boolean fup = up;
             runOnUiThread(new Runnable() { @Override public void run() {
-                if (fup) enterPanel("http://127.0.0.1:3091/", true);
-                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3091 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+                if (fup) enterPanel("http://127.0.0.1:3093/", true);
+                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3093 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
             } });
         } }, "aiyayi-panel-retry").start();
     }
@@ -876,20 +1592,29 @@ public class MainActivity extends Activity {
         if (!isPanel) showEngineBanner("管理页未就绪，已进入引擎界面（管理页修复中）");
     }
 
-    /** vc42 ③：回落页顶部提示条（WebView 层上叠一条，不打断使用）。 */
+    /** vc42 ③：回落页顶部提示条（WebView 层上叠一条，不打断使用）。
+     *  vc15 钉④：带生命周期——单实例（新横幅顶旧的，不叠加）+恢复即收/8s 自收/点一下手动收。 */
     private void showEngineBanner(String msg) {
         try {
             android.view.ViewGroup content = findViewById(android.R.id.content);
+            dismissEngineBanner();   // 单实例：新横幅顶掉旧横幅
             android.widget.TextView banner = new android.widget.TextView(this);
-            banner.setText(msg);
+            banner.setText(msg + "（点此关闭）");
             banner.setTextColor(Color.WHITE);
             banner.setBackgroundColor(Color.parseColor("#B34C8DFF"));
             banner.setTextSize(12);
             banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            banner.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+                dismissEngineBanner();   // 手动关
+            } });
             android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
             content.addView(banner, lp);
+            engineBanner = banner;
+            engineBannerShownAt = System.currentTimeMillis();
+            content.removeCallbacks(engineBannerTick);
+            content.postDelayed(engineBannerTick, 1000);   // 恢复即收/8s 自收
         } catch (Throwable ignore) { }
     }
 
@@ -909,7 +1634,7 @@ public class MainActivity extends Activity {
             });
         }
         // 平行说明行（终端区上方）：引擎就绪不受影响
-        BootLogFeed.ok("引擎已就绪（3090），「进入 DSH」不受影响——管理页问题单独修，不挡用");
+        BootLogFeed.ok("引擎已就绪（3092），「进入 DSH」不受影响——管理页问题单独修，不挡用");
     }
 
     private void switchToPanelAfterBoot(final Button go) {
@@ -926,10 +1651,10 @@ public class MainActivity extends Activity {
                     t = EngineManager.token();
                 }
                 final String engineUrl = (t == null || t.isEmpty())
-                        ? "http://127.0.0.1:3090/" : "http://127.0.0.1:3090/?token=" + t;
+                        ? "http://127.0.0.1:3093/" : "http://127.0.0.1:3092/?token=" + t;
                 boolean p91 = false;
                 long t0 = System.currentTimeMillis();
-                for (int i = 0; i < 40; i++) {   // ≤60s：3091 判活轮询（插页心跳照跳）
+                for (int i = 0; i < 40; i++) {   // ≤60s：3093 判活轮询（插页心跳照跳）
                     if (panelProbe()) { p91 = true; break; }
                     try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
                     final long sec = (System.currentTimeMillis() - t0) / 1000;
@@ -939,11 +1664,11 @@ public class MainActivity extends Activity {
                 }
                 if (p91) {
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        enterPanel("http://127.0.0.1:3091/", true);
+                        enterPanel("http://127.0.0.1:3093/", true);
                     } });
                 } else {
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        showPanelFail(go, "TCP 127.0.0.1:3091 不通（60s 判活超时；python 进程未存活——"
+                        showPanelFail(go, "TCP 127.0.0.1:3093 不通（60s 判活超时；python 进程未存活——"
                                 + "取证看⑥通道 launcher.out 尾部）");
                     } });
                 }
@@ -955,7 +1680,7 @@ public class MainActivity extends Activity {
     private static boolean panelProbe() {
         try {
             java.net.Socket s = new java.net.Socket();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3091), 2000);
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 2000);
             s.close();
             return true;
         } catch (Exception e) { return false; }
@@ -999,6 +1724,36 @@ public class MainActivity extends Activity {
     private android.widget.ProgressBar bootBar;
     private Button bootBtn;
 
+    // ==================== vc15 钉④：历史横幅生命周期 ====================
+    // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，
+    // 升级失败/拉起失败横幅一直挂在已恢复的页面上。本批修：单实例引用 + 三条
+    // 消失时机——①引擎状态恢复即收（1s 轮询 panelProbe/EngineManager.isRunning，
+    // 展示满 3s 后才允许恢复收口，保底可读）；②8s 超时自收；③点横幅手动收 +
+    // 新横幅顶掉旧横幅（不再叠加）。
+    private android.widget.TextView engineBanner;
+    private long engineBannerShownAt = 0;
+    private final Runnable engineBannerTick = new Runnable() { @Override public void run() {
+        android.view.ViewGroup content = findViewById(android.R.id.content);
+        if (engineBanner == null || engineBanner.getParent() != content) return; // 已收：停轮
+        long elapsed = System.currentTimeMillis() - engineBannerShownAt;
+        boolean recovered = false;
+        // 恢复信号=EngineManager 内存旗标（纯内存读，UI 线程零阻塞；不在这做 socket 探测）
+        try { recovered = EngineManager.isRunning(); } catch (Throwable ignore) {}
+        if ((elapsed >= 3000 && recovered) || elapsed >= 8000) { dismissEngineBanner(); return; }
+        content.postDelayed(engineBannerTick, 1000);
+    } };
+
+    private void dismissEngineBanner() {
+        try {
+            android.view.ViewGroup content = findViewById(android.R.id.content);
+            content.removeCallbacks(engineBannerTick);
+            if (engineBanner != null && engineBanner.getParent() == content) {
+                content.removeView(engineBanner);
+            }
+        } catch (Throwable ignore) { }
+        engineBanner = null;
+    }
+
     private static android.graphics.drawable.GradientDrawable square(int color, float radiusPx) {
         android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
         g.setColor(color);
@@ -1040,7 +1795,7 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 全局崩溃兜底：崩溃摘要写 /sdcard/Download/DSH-Go/aiyayi-crash.log（proot/用户可读），
+     * 全局崩溃兜底：崩溃摘要写 /sdcard/Download/DSH-Go/aiyayi-selftest-crash.log（proot/用户可读），
      * 外部存储不可写则退 App filesDir。写完仍走系统默认处理（照常弹窗/崩溃上报）。
      */
     private void installCrashGuard() {
@@ -1062,8 +1817,8 @@ public class MainActivity extends Activity {
                         new java.io.File(android.os.Environment
                                 .getExternalStoragePublicDirectory(
                                     android.os.Environment.DIRECTORY_DOWNLOADS)
-                                + "/DSH-Go/aiyayi-crash.log"),
-                        new java.io.File(getFilesDir(), "aiyayi-crash.log"),
+                                + "/DSH-Go/aiyayi-selftest-crash.log"),
+                        new java.io.File(getFilesDir(), "aiyayi-selftest-crash.log"),
                     };
                     for (java.io.File f : candidates) {
                         try {
@@ -1095,7 +1850,7 @@ public class MainActivity extends Activity {
         title.setLayoutParams(tp);
 
         TextView msg = new TextView(this);
-        msg.setText("面板暂不可达：请回 APP 点「拉起环境」（管理页 3091 随环境拉起）后再打开");
+        msg.setText("面板暂不可达：请回 APP 点「拉起环境」（管理页 3093 随环境拉起）后再打开");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(14);
 

@@ -50,6 +50,7 @@ public class AdbKeepService extends Service {
         handler = new Handler(Looper.getMainLooper());
         startForegroundCompat();
         acquireWakeLock();
+        try { EngineManager.ensureObservers(this); } catch (Throwable ignore) {} // vc49：FGS 挂靠 obs 线程（引擎活着时观察线程随 Service 驻留）
         bridge.start();
         // v0.4.3 修（11-28 19:19 设计缺口）：原来只在已配对时才起循环——未配对手机
         // status.json 永不落盘，proot 读不到健康度。现在无条件起循环（循环内自判

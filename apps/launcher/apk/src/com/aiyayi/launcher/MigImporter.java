@@ -312,6 +312,18 @@ public final class MigImporter {
             writeFlagAndHook(filesDir);
 
             rmrf(staging); // 成功才清 staging；失败路径留存诊断
+
+            // ---- r6 裁决①：cordis.patch.yml 数组格式预校验（迁移写入后把关）----
+            // 破坏 top-level array 格式的迁移落位（如包内该文件是非数组形态）会让
+            // dsh-app-boot overlay 解析器硬拒（parsePatchList 必须数组）→ 引擎 exitCode=1。
+            String patchCheck = validatePatchArray(new File(home, "profiles/web/cordis.patch.yml"));
+            if (patchCheck != null) {
+                // 非法=拒绝接受迁移结果（保留文件供诊断，但置 FAILED 口径让上层如实报）
+                r.errorFiles = join(errsAll) + (errsAll.isEmpty() ? "" : "; ")
+                        + "[patch-yaml] cordis.patch.yml 非 top-level array（引擎将拒载）：" + patchCheck;
+                BootLogFeed.fail("迁移落位的 cordis.patch.yml 格式非法：" + patchCheck
+                        + " —— 引擎拉起将被解析器拒绝；r6 自愈兜底可在拉起前重置");
+            }
             if (cb != null) cb.on("done", "导入完成", 100);
             r.ok = true;
             return r;
@@ -398,6 +410,31 @@ public final class MigImporter {
     }
 
     /** 依赖安装标志位 + 守卫脚本（幂等重写）。vc36：三级 pnpm 获取链+状态文件。 */
+    /**
+     * r6 裁决①：cordis.patch.yml top-level array 预校验。
+     * @return null=合法（strip 注释/空行后首字符必须 '['）；否则返回违规描述。
+     */
+    static String validatePatchArray(File f) {
+        if (!f.isFile()) return null; // 不存在=引擎用默认层，不在此管
+        try {
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String t = line.trim();
+                if (t.isEmpty() || t.startsWith("#")) continue;
+                r.close();
+                if (t.startsWith("[")) return null;
+                if (t.startsWith("-")) return null; // YAML 数组另一形态（- item 顶格）同样合法
+                return "strip 注释后首个非空行以 '" + t.substring(0, Math.min(1, t.length()))
+                        + "' 开头（应为 '[' 或 '-'），实为映射/其他：" + t.substring(0, Math.min(40, t.length()));
+            }
+            r.close();
+            return "文件无有效内容（空/全注释）";
+        } catch (Exception e) {
+            return "读取失败 " + e.getClass().getSimpleName();
+        }
+    }
+
     static void writeFlagAndHook(File filesDir) throws Exception {
         File flag = new File(filesDir, PNPM_FLAG);
         File parent = flag.getParentFile();
@@ -446,13 +483,32 @@ public final class MigImporter {
                 + "  fi\n"
                 + "fi\n"
                 + "if [ -n \"$PNPM\" ]; then\n"
+                + "  # r9（第七场定案）：面板依赖照旧 + 引擎包必须落 /opt/dsh——原脚本只装 profiles/web 却报 ok 是假绿灯（r7 案实证）。\n"
                 + "  if (cd /root/.dsh-launch/profiles/web && $PNPM install >> \"$LOG\" 2>&1); then\n"
+                + "    echo '[mig] panel deps ok' >> \"$LOG\" 2>/dev/null\n"
+                + "  else\n"
+                + "    wr done \"$PNPM\" failed \"panel pnpm install exited nonzero (see LOG)\"\n"
+                + "    echo '[mig] panel pnpm install FAILED (flag kept, retry next launch)'\n"
+                + "  fi\n"
+                + "  # 引擎包正装：/opt/dsh 无清单时引最小壳（引擎根依赖），有清单直接 install。\n"
+                + "  if [ ! -f /opt/dsh/package.json ]; then\n"
+                + "    printf '{\"name\":\"dsh-engine-root\",\"private\":true,\"dependencies\":{\"@deepseek-ai/dsh\":\"latest\"}}\\n' > /opt/dsh/package.json 2>>\"$LOG\"\n"
+                + "  fi\n"
+                + "  if (cd /opt/dsh && $PNPM install >> \"$LOG\" 2>&1); then\n"
+                + "    echo '[mig] engine deps ok' >> \"$LOG\" 2>/dev/null\n"
+                + "  else\n"
+                + "    echo '[mig] engine pnpm install FAILED (see LOG)' >> \"$LOG\" 2>/dev/null\n"
+                + "  fi\n"
+                + "  # r9 裁决①自证：bin.js 真在位才许 ok 清标志；否则 FAIL+路径线索，标志保留重试。\n"
+                + "  if [ -f /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js ]; then\n"
                 + "    rm -f \"$FLAG\"\n"
                 + "    wr done \"$PNPM\" success -\n"
-                + "    echo '[mig] pnpm install ok'\n"
+                + "    echo '[mig] pnpm install ok (bin.js verified)'\n"
                 + "  else\n"
-                + "    wr done \"$PNPM\" failed \"pnpm install exited nonzero (see LOG)\"\n"
-                + "    echo '[mig] pnpm install FAILED (flag kept, retry next launch)'\n"
+                + "    FOUND=$(find /opt/dsh /root -maxdepth 6 -type d -name 'dsh' -path '*node_modules*' 2>/dev/null | head -3 | tr '\\n' ' ')\n"
+                + "    wr done \"$PNPM\" failed \"bin.js still missing; find: ${FOUND:-none}\"\n"
+                + "    echo \"[mig] pnpm install FAILED: bin.js still missing (flag kept, retry next launch)\"\n"
+                + "    echo \"[mig] node_modules/dsh paths found: ${FOUND:-none}\"\n"
                 + "  fi\n"
                 + "else\n"
                 + "  wr done none failed \"$WHY\"\n"

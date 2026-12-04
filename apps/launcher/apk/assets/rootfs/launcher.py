@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import zlib
 from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,8 +65,9 @@ PROTECTED_PORTS_DESC = "3080=DSH官方引擎(活会话，绝不能动), 52123=TT
 # ---- vc38：3091 自家环境模式（面板只描述/管理自家环境，不碰 3081 账本）----
 SELF_HOME = "/root/.dsh-launch"
 SELF_RUNTIME_PID = SELF_HOME + "/runtime.pid"
-SELF_ENGINE_PORT = 3090
-SELF_PANEL_PORT = 3091
+PLUGIN_DEV_DIR = "/sdcard/1/dsh/src/plugin-dev"   # selftest 裁决③：插件热挂载目录
+SELF_ENGINE_PORT = 3092
+SELF_PANEL_PORT = 3093
 
 def _detect_self_mode():
     """vc41 双保险判据（双定义清理合一，本函数为唯一权威）：主判据=EngineManager 判活
@@ -77,7 +79,7 @@ def _detect_self_mode():
         return forced == "1"
     try:
         cfg = load_config()
-        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == 3091:
+        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == 3093:
             return True
     except Exception:
         pass
@@ -87,8 +89,8 @@ def _detect_self_mode():
 SELF_MODE = _detect_self_mode()
 if SELF_MODE:
     # ④自家端口组并入保护名单：面板永不 start/stop 撞 3090/3091 的命令
-    PROTECTED_PORTS = PROTECTED_PORTS | {3090, 3091}
-    PROTECTED_PORTS_DESC = "自家端口组：3090=自家引擎 3091=自家面板（面板不 start/stop 它们）"
+    PROTECTED_PORTS = PROTECTED_PORTS | {3092, 3093}
+    PROTECTED_PORTS_DESC = "自家端口组：3092=自家引擎 3093=自家面板（面板不 start/stop 它们）"
 # ★ 受保护进程标识：/proc cmdline 命中即拒绝 stop/start
 PROC_BANNED_TOKENS = (
     "@deepseek-ai/dsh/lib/bin.js",   # DSH 官方引擎
@@ -532,7 +534,7 @@ def _self_instance_status():
     info = {"running": running, "pid": pid, "port": SELF_ENGINE_PORT,
             "self_mode": True, "pidfile": SELF_RUNTIME_PID, "pidfile_exists": os.path.isfile(SELF_RUNTIME_PID)}
     if running:
-        info["message"] = "自家环境引擎 3090 在线" + ("" if tcp_ok else "（TCP 未应答，仅 pidfile 记账）")
+        info["message"] = "自家环境引擎 3092 在线" + ("" if tcp_ok else "（TCP 未应答，仅 pidfile 记账）")
         if isinstance(pid, int):
             try:
                 import time as _t
@@ -543,7 +545,7 @@ def _self_instance_status():
                 pass
     else:
         info["uptime"] = None
-        info["message"] = "自家环境未拉起（runtime.pid 无活账 + 3090 无监听）——在 APP 迁移页点「拉起环境」"
+        info["message"] = "自家环境未拉起（runtime.pid 无活账 + 3092 无监听）——在 APP 迁移页点「拉起环境」"
     # vc41 ③【挂账·本轮不修】：3090 挂起案——TCP LISTEN 在（宿主 netstat 见 3090/3091 监听+CLOSE_WAIT
     # 积压）但 HTTP 零应答（recv timeout，宿主侧 curl 同 000），形态=node event loop 冻死/
     # accept 积压不消费。本轮不修，复现后取证（jstack 不可用→node 场景用 kill -USR1/
@@ -551,16 +553,28 @@ def _self_instance_status():
     return info
 
 
-PANEL_PORT_FILE = LAUNCHER_DIR + "/panel-port.json"
+PANEL_PORT_FILE = LAUNCHER_DIR + "/panel-port.json"   # rootfs 内账本不变（rootfs 本身隔离）
 
 
 def panel_port_actual():
-    """面板实际端口：panel-port.json 记账优先（随机回退时写入），无则 3081 首选。"""
+    """面板实际端口：panel-port.json 记账优先（随机回退时写入），无则 3081 首选。
+    vc52 分层兜底：host 世界读不到本地记账时再试共享文件 /sdcard/1/dsh/panel-port.json
+    （独立面板 proot 从 launcher-dir 写它；APP 侧端口发现同源）。"""
     try:
         with open(PANEL_PORT_FILE, "r", encoding="utf-8") as f:
             return int(json.load(f).get("port"))
     except Exception:
-        return None
+        pass
+    if not SELF_MODE:
+        try:
+            with open("/sdcard/1/dsh/panel-port-selftest.json", "r", encoding="utf-8") as f:
+                p = int(json.load(f).get("port"))
+            if p == 3081:
+                return None  # 共享文件还在 preferred 默认值=无随机回退事实，等本地记账
+            return p
+        except Exception:
+            pass
+    return None
 
 
 def _port_free(port):
@@ -601,33 +615,35 @@ def _pick_instance_port(preferred):
 
 
 def _self_engine_start():
-    """vc45 ①：自家引擎拉起（3091 面板放开的启停权）——dsh shim 同款命令，写 runtime.pid。
-    注意：rootfs 内跑（本面板就在 rootfs 内），无需 proot 包装。"""
-    cmd = ("echo $$ > /root/.dsh-launch/runtime.pid; "
-           "exec /usr/local/bin/dsh web --patch /opt/dsh-app/ai.patch.yml"
-           " --host 127.0.0.1 --port 3090 --no-open")
-    subprocess.Popen(["/bin/sh", "-c", cmd],
-                     cwd="/root/.dsh-launch",
-                     stdout=open("/tmp/ay-self-engine.out", "ab"),
-                     stderr=subprocess.STDOUT,
-                     start_new_session=True)
-    for _ in range(40):  # ≤20s 端口探测
-        if _tcp_alive(SELF_ENGINE_PORT, 1.0):
-            return {"ok": True, "self_mode": True, "port": SELF_ENGINE_PORT,
-                    "message": "自家引擎 3090 已拉起（端口就绪；token 由 APP 捕获后经 announce 同步）"}
-        time.sleep(0.5)
-    return {"ok": False, "self_mode": True,
-            "error": "自家引擎拉起后 20s 内 3090 未就绪（详情 /tmp/ay-self-engine.out）"}
+    """vc53【死锁根修·b 拓扑拆分】：面板不再 spawn 引擎，改为明确引导。
+    依据（解剖报告 2026-11-30T01:48Z + 考古）：vc52 现场面板 proot ptrace lost-wakeup
+    死锁，直接扳机=旧引擎 proot 自退后本函数在面板 proot 内 spawn 引擎 node（proot→
+    子进程再 fork 的 ptrace 事件路径；tracer 单线程停摆→tracee 舰队跟随冻死）。proot
+    无参数可绕（libproot 5.1.107.102 无 ptrace 开关，官方 DSH-Go 的无 ptrace 方案
+    libtawcroot 本环境不可得），根修=拓扑拆分：引擎只由 APP 侧独立 proot 链拉起
+    （EngineManager.start()），面板只管 3091 HTTP。
+    与 APP 侧 PanelWatchdog 口径对齐：看门狗 90s×3 连续失败且 runtime.pid 活账时
+    重启的是面板 proot 本体（startPanel），重启后 3091 回来但引擎依旧缺失——同一
+    引导文案兜住（面板无权重启引擎是 vc44 ① 既定边界，不因拓扑拆分而变）。
+    vc54 ①【一键深链】：deep_link=aiyayi://engine-start——APP WebView 内点「启动实例」
+    被 shouldOverrideUrlLoading 拦截直走 EngineManager.start()（拉起链唯一权威源头，
+    面板 proot 零参与=vc53 拆分原则不破）；浏览器/PWA 场景 location.href 跳转由系统
+    分发给 APP（MainActivity 深链 intent-filter 兜底）。前端拿到本回执即跳深链。"""
+    return {"ok": False, "self_mode": True, "guidance": True,
+            "deep_link": "aiyayi://engine-start",
+            "error": "面板不负责拉起引擎（vc53 拓扑拆分：面板 proot 内 spawn 引擎会触发 "
+                     "proot ptrace 死锁，见 2026-11-30 解剖报告）。"
+                     "已交给 APP 拉起（aiyayi://engine-start→EngineManager 独立拉起链）。"}
 
 
 def api_start(self=None):
     if SELF_MODE:
-        # vc45 ①（李浩拍板 b 方向）：启停权交还 3091——自家面板就是自家环境的管理中枢，
-        # 有 runtime.pid 账本+TCP 探活，能力具备；停了之后 APP 侧探活自然感知状态。
+        # vc45 ①→vc53：启停权交还 3091 只保留"停"；"起"回归 APP——vc53 拓扑拆分
+        # （面板 proot 内 spawn 引擎=vc52 ptrace 死锁扳机，_self_engine_start 已改引导）。
         # 更新仍禁（rootfs 资产整包，npm in-place=错误手段）。
         if _tcp_alive(SELF_ENGINE_PORT):
             return {"ok": False, "already_running": True, "self_mode": True,
-                    "error": "自家环境引擎 3090 已在运行（无需启动）"}
+                    "error": "自家环境引擎 3092 已在运行（无需启动）"}
         return _self_engine_start()
     cfg = load_config()
     with START_LOCK:
@@ -725,14 +741,14 @@ def api_stop(self=None):
         if not pid or pid <= 1 or pid == os.getpid():
             if _tcp_alive(SELF_ENGINE_PORT):
                 return {"ok": False, "self_mode": True,
-                        "error": "3090 在监听但 runtime.pid 无有效账——请经 APP 侧停止（EngineManager 链）"}
+                        "error": "3092 在监听但 runtime.pid 无有效账——请经 APP 侧停止（EngineManager 链）"}
             return {"ok": True, "self_mode": True, "message": "自家引擎未运行（账与端口一致）"}
         cmd_now = proc_cmdline(pid) or ""
         ok_cmd = ("@deepseek-ai/dsh/lib/bin.js" in cmd_now
-                  and re.search(r"--port[ =]3090\b", cmd_now))
+                  and re.search(r"--port[ =]3092\b", cmd_now))
         if not ok_cmd:
             return {"ok": False, "self_mode": True,
-                    "error": f"runtime.pid 记的 pid {pid} 不是 3090 引擎特征（{cmd_trunc(cmd_now, 80)}），拒绝停止（红线）"}
+                    "error": f"runtime.pid 记的 pid {pid} 不是 3092 引擎特征（{cmd_trunc(cmd_now, 80)}），拒绝停止（红线）"}
         pgid = proc_pgrp(pid)
         try:
             if pgid == pid:
@@ -758,7 +774,7 @@ def api_stop(self=None):
             pass
         return {"ok": True, "self_mode": True, "pid": pid,
                 "message": "自家引擎已停止（runtime.pid 已清；APP 侧探活自然感知）。"
-                           "注意：停止将同时关闭管理页（3091 与引擎同一环境），重新拉起请打开 APP。"}
+                           "注意：停止将同时关闭管理页（3093 与引擎同一环境），重新拉起请打开 APP。"}
     with START_LOCK:
         rec = read_pidfile()
         if not rec:
@@ -846,6 +862,26 @@ class ApiError(Exception):
         self.status = status
 
 
+def plugin_dev_info():
+    """selftest 裁决③：插件热挂载开发模式状态（生产面板无此功能）。
+    扫 /sdcard/1/dsh/src/plugin-dev/ 下含 package.json 的包目录，报路径+版本。"""
+    dev = {"dir": PLUGIN_DEV_DIR, "exists": os.path.isdir(PLUGIN_DEV_DIR), "packages": []}
+    if dev["exists"]:
+        try:
+            for name in sorted(os.listdir(PLUGIN_DEV_DIR)):
+                pj = os.path.join(PLUGIN_DEV_DIR, name, "package.json")
+                if os.path.isfile(pj):
+                    try:
+                        with open(pj, encoding="utf-8") as f:
+                            d = json.load(f)
+                        dev["packages"].append({"name": d.get("name", name), "version": d.get("version", "?"), "dir": os.path.join(PLUGIN_DEV_DIR, name)})
+                    except Exception as e:
+                        dev["packages"].append({"name": name, "version": "读取失败:" + type(e).__name__, "dir": os.path.join(PLUGIN_DEV_DIR, name)})
+        except Exception as e:
+            dev["error"] = str(e)
+    return dev
+
+
 def api_status():
     reap_active()
     cfg = load_config()
@@ -863,6 +899,7 @@ def api_status():
         "instance": instance_status(),
         "engine_watch": engine_watch_info(cfg),
         "node_processes": list_node_processes(),
+        "plugin_dev": plugin_dev_info(),   # selftest 裁决③：插件热挂载目录状态
         "protected_ports": sorted(PROTECTED_PORTS),
         "protected_ports_desc": PROTECTED_PORTS_DESC,
         "note": "启动器只管理自己按配置拉起的实例；受保护端口只读监控、绝不操作。",
@@ -904,11 +941,14 @@ ENGINE_CMD_EXAMPLES = [
 def api_boot_log():
     """v0.5.7：APP 拉起链事件流（BootLogFeed 双写）。v0.5.16 双源读：
     Download/DSH-Go/boot-log.jsonl 优先；scoped storage 拒写时 APK 改道
-    app-specific external（/storage/emulated/0/Android/data/com.aiyayi.launcher/files/
+    app-specific external（/storage/emulated/0/Android/data/com.aiyayi.yayiselftest/files/
     boot-log.jsonl，proot 同样可读）——两处都试，谁有读谁。"""
     candidates = [
-        "/sdcard/Download/DSH-Go/boot-log.jsonl",
-        "/storage/emulated/0/Android/data/com.aiyayi.launcher/files/boot-log.jsonl",
+        "/sdcard/Download/DSH-Go/boot-log-selftest.jsonl",
+        "/storage/emulated/0/Android/data/com.aiyayi.yayiselftest/files/boot-log-selftest.jsonl",
+        # vc54 ②③：APP EngineLog 镜像（rootfs 内 DSH_HOME——APP 拉起/看门狗/换代关键行
+        # 双通道口径的 proot 可读份；前两处 jsonl 在位时优先，此处兜底围观）
+        "/root/.dsh-launch/launcher-wd.log",
     ]
     events = []
     used = None
@@ -950,10 +990,10 @@ def api_runtime_announce(body):
     写 proot 内本地账本 + 内存缓存。零落日志（token 值不进任何日志）。"""
     if not isinstance(body, dict):
         raise ApiError("请求体必须是 JSON 对象")
-    port = int(body.get("port") or 3090)
+    port = int(body.get("port") or 3092)
     token = str(body.get("token") or "")
-    if port != 3090:
-        raise ApiError("port 必须是 3090（自家引擎口）")
+    if port != 3092:
+        raise ApiError("port 必须是 3092（自家引擎口）")
     doc = {"port": port, "token": token, "running": bool(token),
            "url": "http://127.0.0.1:%d/?token=%s" % (port, token) if token
                   else "http://127.0.0.1:%d/" % port,
@@ -980,7 +1020,7 @@ def _mig_runtime_url():
         d = _RUNTIME_MEM.get("data")
     if d is None:
         return None
-    port = int(d.get("port") or 3090)
+    port = int(d.get("port") or 3092)
     d = dict(d)
     d["alive"] = _tcp_alive(port, 1.2)  # vc40：统一走 _tcp_alive（可测/可复用）
     return d
@@ -1011,23 +1051,53 @@ def api_instance_url(target=None):
         if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
-                    "port": rt.get("port", 3090)}
-        if rt is None and _tcp_alive(3090, 1.2):
+                    "port": rt.get("port", 3092)}
+        if rt is None and _tcp_alive(3092, 1.2):
             # vc40 ①：账本空+引擎端口活=3091 重启后账本丢失（等 APP 重报/用户重拉）
-            return {"ok": False, "runtime_alive": "unknown", "port": 3090,
-                    "error": "自家引擎 3090 在运行但面板没有它的地址账本（3091 可能刚重启）"
+            return {"ok": False, "runtime_alive": "unknown", "port": 3092,
+                    "error": "自家引擎 3092 在运行但面板没有它的地址账本（3093 可能刚重启）"
                              "——等 APP 重报，或在 APP 重新拉起一次"}
         if SELF_MODE:
             # vc42 ②（李浩拍板：APP 全面切断 308x 兜底）：自家面板 runtime 不可用=如实报，
             # 绝不静默回落 3081 受管实例（旧世界入口不进 APP 可达面）
-            return {"ok": False, "runtime_alive": False, "port": 3090, "self_mode": True,
-                    "error": "自家环境未拉起（3090 无监听）——在 APP 点「拉起环境」后再进 DSH"}
+            return {"ok": False, "runtime_alive": False, "port": 3092, "self_mode": True,
+                    "error": "自家环境未拉起（3092 无监听）——在 APP 点「拉起环境」后再进 DSH"}
         base_res = _api_instance_url_managed()
         if isinstance(base_res, dict):
             base_res["runtime_alive"] = False
         return base_res
 
     if target == "runtime":
+        # vc55：先读 runtime-url.json 权威账本（APP 自报家门的真 token 源）。旧
+        # instance.log 正则口径永远落空——v0.5.8 脱敏闸门把日志里的 token 行写成
+        # 打码字面量，正则抠不出明文（假阴性根因）。
+        _rt = _mig_runtime_url()
+        if _rt and _rt.get("token"):
+            if _rt.get("alive"):
+                # r10 第六件：token 有效性核验——TCP alive 只证端口有主，不证 token 没换代。
+                # 旧 token URL 直开=引擎 401（李浩朗读实测钉子）。HTTP 探一下，401/403=过期
+                # →如实报"引擎 token 已换代"，APP 侧重拉引擎即刷新 announce。
+                import http.client as _hc
+                _st = None
+                try:
+                    _c = _hc.HTTPConnection("127.0.0.1", _rt.get("port", 3092), timeout=1.5)
+                    _c.request("GET", "/?token=" + str(_rt.get("token", "")))
+                    _st = _c.getresponse().status
+                    _c.close()
+                except Exception:
+                    _st = None
+                if _st in (401, 403):
+                    return {"ok": False, "target": "runtime", "runtime_alive": True,
+                            "token_stale": True, "port": _rt.get("port", 3092),
+                            "error": "引擎 token 已换代（账本过期）——请在 APP 重新「拉起环境」刷新后重试"}
+                return {"ok": True, "target": "runtime",
+                        "url": _rt["url"], "token": _rt["token"],
+                        "source": "runtime-url", "runtime_alive": True,
+                        "port": _rt.get("port", 3092)}
+            return {"ok": False, "target": "runtime", "runtime_alive": False,
+                    "port": _rt.get("port", 3092),
+                    "error": "runtime-url.json 有账本但 3092 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」"}
+        # 账本缺失/无 token→回落旧日志解析口径（保底留档）。
         # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
         # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
         # token。判据=日志里出现 3090 端口的 dsh web 行（新环境专用端口）。
@@ -1042,17 +1112,17 @@ def api_instance_url(target=None):
                     "error": f"新环境未拉起（读不到实例日志：{exc}）"}
         toks = []
         for u in re.findall(r"dsh web:\s*(\S+)", tail):
-            if ":3090/" not in u and ":3090?" not in u:
+            if ":3092/" not in u and ":3092?" not in u:
                 continue
             m = re.search(r"[?&]token=([A-Za-z0-9_.\-]+)", u)
             if m:
                 toks.append(m.group(1))
         if toks:
             return {"ok": True, "target": "runtime",
-                    "url": f"http://127.0.0.1:3090/?token={toks[-1]}", "token": toks[-1],
+                    "url": f"http://127.0.0.1:3092/?token={toks[-1]}", "token": toks[-1],
                     "source": "runtime-log"}
         return {"ok": False, "target": "runtime",
-                "error": "新环境未拉起或日志无 3090 token 行（先在 APP 里点「拉起环境」）"}
+                "error": "新环境未拉起或日志无 3092 token 行（先在 APP 里点「拉起环境」）"}
 
     return _api_instance_url_managed()  # target=managed：旧口径强制路径
 
@@ -1232,7 +1302,8 @@ def _mig_detect_instances():
                 with open("/proc/%s/cmdline" % pid, "rb") as f:
                     argv = f.read().decode("utf-8", "replace").split("\0")
             except OSError:
-                continue
+                continue  # 权限/瞬时消失：跳过（2026-11-30 实测 proot 可遇 PermissionError，
+                          # 不设防会让 /api/migrate/instances 整页 500——vc52 分层批加固）
             if any(a.endswith("/dsh/lib/bin.js") for a in argv):
                 for i, a in enumerate(argv):
                     if a == "--port" and i + 1 < len(argv):
@@ -1243,15 +1314,181 @@ def _mig_detect_instances():
     instances = []
     for h in homes:
         inst = _mig_probe_home(h, "dsh-home", env_map)
+        # r10：空壳目录不算实例（/root/.dsh 由 GuestSetup ensureDirs 预建 0700 空目录，
+        # 0 bytes/0 插件/0 配置=没内容可迁，列出来只会误导；真实例必有家底）
+        if inst["bytes"] == 0 and inst["plugins"] == 0 and inst["config_files"] == 0:
+            continue
         inst["role"] = "primary-guess" if inst["home"].endswith("/.dsh") else "secondary-guess"
+        # 2026-11-30 平移批③：旧世界角色命名（dsh-app 枚举实例非自家环境）——3081 运行位
+        # 一律标 self_mode=false；未标=旧 APP 兼容（识别不到标志的旧实现按旧口径处理）。
+        inst["self_mode"] = False
         instances.append(inst)
     return {"ok": True, "instances": instances, "engine_ports_running": sorted(ports),
             "ports_running": sorted(set(env_map.values())),
-            "note": "engine_ports=按 DSH_HOME environ 精确归属；未运行实例为空列表；默认选中=APP 侧按 bytes 估（内容最多者）"}
+            "source_semantics": ("从生产面板导入（自测版语义：把生产实例的家当搬进自测环境做全量验证；"
+                                 "方向=生产→自测，绝不是把自测自己当迁移源）") if SELF_MODE else
+                                "从宿主环境导入（老世界→新世界单程票）",
+            "note": "engine_ports=按 DSH_HOME environ 精确归属；未运行实例为空列表；默认选中=APP 侧按 bytes 估（内容最多者）；空壳目录（0 bytes）已过滤"}
 
 
 def _mig_state_snapshot():
     return dict(MIG_STATE)
+
+
+
+# ---- adb 5555 门禁 + 实例发现（selftest-adb 改造，仅显示层/门禁）----
+ADB5555_HOST = "127.0.0.1"
+ADB5555_PORT = 5555
+ADB5555_TIMEOUT_S = 5
+# adb 二进制候选路径：宿主机 proot=/usr/bin/adb；APP 自家 proot 可能没有——
+# instances-via-adb 用，找不到时如实返回，不影响 5555 可达性判定（走 socket）。
+ADB5555_BIN_CANDIDATES = ["/usr/bin/adb", "/system/bin/adb",
+                          "/usr/local/bin/adb", "/opt/android-sdk/platform-tools/adb"]
+# 11-29 历史静态快照（只读展示补全字段，非实时）。端口/PID/补丁集走实时 adb（可用时）。
+ADB5555_SNAPSHOT = "/sdcard/1/dsh/tmp/vc43-inst.json"
+
+
+def _adb5555_find_bin():
+    for p in ADB5555_BIN_CANDIDATES:
+        try:
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+        except Exception:
+            pass
+    return None
+
+
+def _adb5555_socket_probe(host=ADB5555_HOST, port=ADB5555_PORT, timeout_s=ADB5555_TIMEOUT_S):
+    """纯 TCP connect 探测 5555——只建连即关（不是 adb 协议握手，不改连接状态）。
+    proot 共享网络栈，任一 proot 层都能用；不依赖 adb 二进制。
+    返回 (reachable: bool, detail: str)。"""
+    try:
+        import socket
+        s = socket.create_connection((host, port), timeout=timeout_s)
+        s.close()
+        return True, ""
+    except Exception as exc:
+        return False, f"{exc.__class__.__name__}: {exc}"
+
+
+def api_adb5555_status():
+    """GET /api/adb5555/status：只探不改（TCP connect 即关，绝不发 adb 命令）。
+    TCP 能连上 5555 即 device（通）；连不上=not-device；异常=probe-failed。
+    另附 adb_bin_available 供上层判断实例发现能力，不参与通/不通判定。"""
+    reachable, detail = _adb5555_socket_probe()
+    return {"ok": True,
+            "reachable": reachable,
+            "state": "device" if reachable else None,
+            "verdict": ("device" if reachable
+                        else ("not-device" if "Timeout" not in detail and "timeout" not in detail
+                              else "probe-failed")),
+            "detail": "" if reachable else detail[:200],
+            "probe": "tcp-connect-127.0.0.1:5555",
+            "adb_bin_available": _adb5555_find_bin() is not None}
+
+
+def _adb5555_run(args, timeout_s=ADB5555_TIMEOUT_S):
+    """spawn 找到的 adb（多路径），返回 (rc, stdout, stderr)；无 adb 返回 rc=-2+明确错误。"""
+    binary = _adb5555_find_bin()
+    if binary is None:
+        return -2, "", "adb binary not found in proot (tried: %s)" % ",".join(ADB5555_BIN_CANDIDATES)
+    cmd = [binary, "-s", f"{ADB5555_HOST}:{ADB5555_PORT}"] + list(args)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        return p.returncode, (p.stdout or ""), (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return -1, "", "adb timeout"
+    except Exception as exc:
+        return -1, "", f"{exc.__class__.__name__}: {exc}"
+
+
+def _adb5555_parse_proc_cmdline(raw):
+    """解析 adb shell 输出的 /proc/<pid>/cmdline（NUL 已转空格），只取 node bin.js 引擎进程。
+    返回 {port: {"pid", "port", "node_modules_root", "patch_tags", "role"}}。"""
+    found = {}
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line.startswith("/proc/"):
+            continue
+        parts = line.split(" ", 1)
+        if len(parts) != 2:
+            continue
+        pid = parts[0].split("/")[2]
+        if not pid.isdigit():
+            continue
+        cl = parts[1]
+        # 只认真正的 dsh web 引擎进程（node ...bin.js web ...），排除 proot/sh/script 包装层
+        if "bin.js" not in cl or " web " not in cl:
+            continue
+        port = None
+        toks = cl.split()
+        for i, t in enumerate(toks):
+            if t == "--port" and i + 1 < len(toks):
+                port = toks[i + 1]
+        if not port or not port.isdigit():
+            continue
+        tags = [t.split("/")[-1].replace(".patch.yml", "") for t in toks if t.endswith(".patch.yml")]
+        root = ""
+        for t in toks:
+            if "/node_modules/" in t:
+                idx = t.index("/node_modules/")
+                root = t[:idx + len("/node_modules")]
+                break
+        # 角色口径：3080=原生官方引擎(PROTECTED，只读监控)，3082=旧受管实例，
+        # 3090=当前 AI 引擎，3092=selftest 变体。其余一律标 unknown，不猜。
+        role = {"3080": "native-official", "3082": "legacy-managed",
+                "3090": "current-engine", "3092": "selftest-variant"}.get(port, "unknown")
+        found[port] = {"pid": int(pid), "port": port,
+                       "node_modules_root": root, "patch_tags": tags, "role": role}
+    return found
+
+
+def api_migrate_instances_via_adb():
+    """GET /api/migrate/instances-via-adb：经 adb 5555 实时读 /proc/*/cmdline 发现
+    3080/3082 等原生实例（端口/PID/node_modules 根/补丁集）；私有目录字段拿不到，
+    用 11-29 静态快照补全并明确标 historical。3090 当前引擎仅元数据、不当迁移源。
+    不碰 mig_pack / run / package，纯只读发现。"""
+    rc, out, err = _adb5555_run(["shell",
+        'for f in $(grep -al -- "--port" /proc/[0-9]*/cmdline 2>/dev/null); do '
+        'printf "%s " "${f%/cmdline}"; tr "\\000" " " < "$f"; echo; done'],
+        timeout_s=12)
+    live = _adb5555_parse_proc_cmdline(out) if rc == 0 else {}
+    snap = {"instances": []}
+    snap_ok = False
+    try:
+        with open(ADB5555_SNAPSHOT, "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+            snap_ok = bool(snap.get("ok"))
+    except Exception:
+        pass
+    # 快照按端口建索引，给实时发现的实例补完整卡片字段（标注历史来源）
+    snap_by_port = {}
+    for inst in snap.get("instances", []):
+        for p in inst.get("engine_ports", []) or []:
+            snap_by_port[str(p)] = inst
+    instances = []
+    for port in sorted(live, key=lambda x: int(x)):
+        meta = live[port]
+        item = dict(meta)
+        hist = snap_by_port.get(port)
+        if hist:
+            for k in ("home", "bytes", "plugins", "plugin_names", "config_files",
+                      "profiles", "credentials_fingerprint"):
+                if k in hist:
+                    item[k] = hist[k]
+            item["historical_fields"] = ["home", "bytes", "plugins", "plugin_names",
+                                         "config_files", "profiles", "credentials_fingerprint"]
+        item["exists"] = True
+        item["data_source"] = "live-adb:/proc/cmdline"
+        instances.append(item)
+    return {"ok": True, "instances": instances,
+            "source_semantics": ("实时=端口/PID/node_modules根/补丁集(adb /proc/cmdline)；"
+                                 "历史快照=home/bytes/plugins/config/profiles/凭证指纹"
+                                 "（11-29 静态快照，非实时，仅供展示）"),
+            "snapshot_available": snap_ok,
+            "snapshot_path": ADB5555_SNAPSHOT,
+            "adb_rc": rc, "adb_error": (err or "")[:200],
+            "note": "只读发现；私有目录字段 adb 无权限，取历史快照补全；3090 为当前引擎不当迁移源"}
 
 
 def api_migrate_instances():
@@ -1479,7 +1716,7 @@ def _plugin_worker(target):
             # vc38 ③自家口径：3090 活时才需要停（信号发不出也无妨——pnpm 改的是盘上文件，
             # 引擎内存态回写风险由「重启生效」链兜：装完引导 APP 重拉）；死实例跳过停。
             if _tcp_alive(SELF_ENGINE_PORT):
-                _plugin_set(step="检测到自家引擎 3090 在跑（盘上装新版本，装完请经 APP 重启生效）")
+                _plugin_set(step="检测到自家引擎 3092 在跑（盘上装新版本，装完请经 APP 重启生效）")
             else:
                 _plugin_set(step="自家引擎未运行（跳过停止，直接装）")
         else:
@@ -1576,7 +1813,299 @@ ENGINE_STATE = {"phase": "idle", "step": "", "error": None,
                 "local": None, "latest": None, "updated_to": None, "compat": None, "ts": None}
 
 
+# ======================================================================
+# vc56 ①【真升级通道·线上源】引擎 npm 对比 + rootfs 整包源探测（只查不动）。
+# 李浩定案：引擎/rootfs 资产可从线上源升级——引擎走 npmmirror 现场装（版本永远最新），
+# rootfs 整包上 gitee Release。面板职责=真对比+深链引导；升级执行件=APP 侧
+# （aiyayi://engine-npm-upgrade / aiyayi://env-upgrade），vc53「面板 proot 零引擎
+# 动作」边界不破。engines 检查内建（李浩 2026-11-30 追加）：最新版 node 要求不满足
+# 盘上 node 时绝不引导升级（升到起不来的版本=事故）。
+# ======================================================================
+
+NPM_REGISTRY = "https://registry.npmmirror.com"
+GITEE_OWNER = "BayiHY"
+GITEE_REPO = "dsh-aiyayi"
+GITEE_ASSET_RE = re.compile(r'^aiyayi-rootfs-(.+)\.tar\.xz$', re.I)
+
+
+def _semver_tuple(v):
+    """semver 宽松解析：'0.2.2-rc.5'/'v1.2.3' → ((1,2,3),(…pre…))；失败 None。"""
+    try:
+        core, _, pre = str(v).strip().lstrip('vV').partition('-')
+        nums = []
+        for x in core.split('.')[:3]:
+            nums.append(int(x))
+        while len(nums) < 3:
+            nums.append(0)
+        pre_t = tuple((int(p) if p.isdigit() else p) for p in pre.split('.')) if pre else ()
+        return (tuple(nums), pre_t)
+    except Exception:
+        return None
+
+
+def _cmp_tuples(ta, tb):
+    (na, pa), (nb, pb) = ta, tb
+    if na != nb:
+        return -1 if na < nb else 1
+    if pa == pb:
+        return 0
+    if not pa:
+        return 1      # 无 prerelease > 有（0.2.3 > 0.2.3-rc.1）
+    if not pb:
+        return -1
+    for x, y in zip(pa, pb):
+        if x == y:
+            continue
+        if isinstance(x, int) and isinstance(y, int):
+            return -1 if x < y else 1
+        return -1 if isinstance(x, int) else 1  # semver 规范：数字 < 字符串
+    return -1 if len(pa) < len(pb) else 1
+
+
+def _semver_cmp(a, b):
+    """返回 -1/0/1；任一侧解析失败返回 None（不猜）。"""
+    ta, tb = _semver_tuple(a), _semver_tuple(b)
+    if ta is None or tb is None:
+        return 0 if str(a) == str(b) else None
+    return _cmp_tuples(ta, tb)
+
+
+def _node_satisfies(node_v, expr):
+    """engines.node 判定（vc56 ①内建）：支持 >=/<=/>/</^/~/||/空格AND；node_v 形如
+    'v24.22.1'。表达式解析不了的子句按满足处理（不误拦），版本解析不了按满足处理。"""
+    if not expr or not str(expr).strip():
+        return True
+    nv = _semver_tuple(node_v)
+    if nv is None:
+        return True
+    any_clause = False
+    for clause in str(expr).split('||'):
+        clause = clause.strip()
+        clause = re.sub(r'(>=|<=|>|<|\^|~|=)\s+', r'\1', clause)  # ">= 24.9" 归一（防空格拆裂算子）
+        if not clause:
+            return True
+        clause_ok = True
+        clause_known = False
+        for rng in clause.split():   # 空格 = AND（保守口径）
+            m = re.match(r'^(>=|<=|>|<|\^|~|=)?\s*v?(\d+(?:\.\d+){0,2})$', rng.strip())
+            if not m:
+                continue  # x-range/未知形态不误拦
+            clause_known = True
+            op, ver = m.group(1) or '=', m.group(2)
+            parts = [int(p) for p in ver.split('.')]
+            while len(parts) < 3:
+                parts.append(0)
+            tgt = (tuple(parts), ())
+            c = _cmp_tuples(nv, tgt)
+            if op == '>=':
+                clause_ok = clause_ok and c >= 0
+            elif op == '<=':
+                clause_ok = clause_ok and c <= 0
+            elif op == '>':
+                clause_ok = clause_ok and c > 0
+            elif op == '<':
+                clause_ok = clause_ok and c < 0
+            elif op == '^':
+                clause_ok = clause_ok and (c >= 0 and nv[0][0] == tgt[0][0])
+            elif op == '~':
+                clause_ok = clause_ok and (c >= 0 and nv[0][:2] == tgt[0][:2])
+            else:  # '='：engines 裸版本=精确匹配
+                clause_ok = clause_ok and c == 0
+        if clause_known and clause_ok:
+            return True  # || 任一子句满足即可
+        if clause_known:
+            any_clause = True
+    return not any_clause  # 全部子句可解析且全不满足 → False；无法解析 → True
+
+
+def _read_gitee_key():
+    """GITEE_KEY：env 优先，其次 /root/.dsh/keys.env（只取值，不回显不落日志）。"""
+    v = os.environ.get("GITEE_KEY", "").strip()
+    if v:
+        return v
+    try:
+        with open("/root/.dsh/keys.env", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r'\s*(?:export\s+)?GITEE_KEY\s*=\s*["\']?([A-Za-z0-9_\-]+)', line)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _npm_latest_compare():
+    """vc56 ①：npm 通道真对比（只查 npmmirror，零动作）。
+    返回 {ok, local, latest, engines, node, node_ok, upgrade_pending, blocked,
+          target, deep_link}。engines 检查：最新版要求不满足盘上 node → blocked
+    （不硬给降级方案——拦截即如实，等整包升级带来新 node）。"""
+    local = _engine_local_version()
+    node_local = None
+    try:
+        r = subprocess.run(["/opt/node/bin/node", "--version"],
+                           capture_output=True, text=True, timeout=10)
+        node_local = (r.stdout or "").strip().lstrip('v') or None
+    except Exception:
+        node_local = None
+    latest, engines_node = None, None
+    try:
+        import urllib.request as _ur
+        req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/latest",
+                          headers={"User-Agent": "aiyayi-launcher-vc56"})
+        with _ur.urlopen(req, timeout=15) as f:
+            d = json.loads(f.read().decode("utf-8"))
+        latest = d.get("version")
+        engines_node = (d.get("engines") or {}).get("node")
+    except Exception as exc:
+        return {"ok": False, "local": local, "node": node_local,
+                "error": "npmmirror 查询失败: " + str(exc)[:120]}
+    node_ok = _node_satisfies(node_local, engines_node) if node_local else None
+    pending, blocked = False, None
+    if latest and local:
+        c = _semver_cmp(local, latest)
+        if c is not None and c < 0:
+            if node_ok is False:
+                blocked = ("最新版 %s 要求 node %s，盘上 node %s 不满足——引擎升级被拦"
+                           "（等整包升级带来新 node 后再升）"
+                           % (latest, engines_node or "?", node_local))
+            else:
+                pending = True
+    return {"ok": True, "local": local, "latest": latest, "engines": engines_node,
+            "node": node_local, "node_ok": node_ok, "upgrade_pending": pending,
+            "blocked": blocked, "target": latest if pending else None,
+            "deep_link": ("aiyayi://engine-npm-upgrade?version=" + latest) if pending else None,
+            "rollback": _rollback_state()}
+
+
+def _engine_http_alive(timeout=2.0):
+    """vc15 钉⑤：引擎 3092 HTTP 探活——任何 HTTP 应答（含 401/4xx）=活，
+    连接拒绝/超时=死。存在性（目录在）≠健康度，半残现场靠这个分辨。"""
+    import urllib.error as _ue
+    try:
+        import urllib.request as _ur
+        req = _ur.Request("http://127.0.0.1:%d/" % SELF_ENGINE_PORT,
+                          headers={"User-Agent": "aiyayi-launcher-vc15"})
+        try:
+            with _ur.urlopen(req, timeout=timeout) as f:
+                f.read(1)
+            return True
+        except _ue.HTTPError:
+            return True   # 401 等也是 HTTP 应答：引擎活着
+    except Exception:
+        return False
+
+
+def _rollback_state():
+    # vc15 钉⑤：rescue 判活升级为「存在性+健康度」——原 TODO（判活被骗）本批修。
+    # 三态扩展：① rescue=nm 缺+备份在（vc57 挂死，原语义不变）；② half-dead=
+    #   nm 在但引擎 3092 HTTP 不可达（401 探测超时）——半残，rescue 按钮亮（APP 侧
+    #   rollbackNodeModules 幂等自判：nm 在就直接重拉引擎）；③ residual=引擎在线但
+    #   残留 .vc56-backup 占坑——残局信号。backup 缺 backup_version 不再让语义模糊，
+    #   只作降级信号进 state 文案。
+    """vc58 ④ + vc15 钉⑤：快修还原状态探测（只读，零动作）。
+    注意：这条在升级「成功收尾」或「失败回滚」时都会变回 in_place/ok。"""
+    st = {"rescue": False, "in_place": False, "backup_version": None,
+          "engine_alive": None, "half_dead": False, "residual": False,
+          "backup_version_ok": False, "state": "absent"}
+    try:
+        bk = "/opt/dsh/node_modules.vc56-backup"
+        nm = "/opt/dsh/node_modules"
+        nm_in = os.path.isdir(nm)
+        bk_in = os.path.isdir(bk)
+        if nm_in:
+            st["in_place"] = True
+            st["engine_alive"] = _engine_http_alive()   # 健康度：nm 在才探（避免无谓等待）
+            if st["engine_alive"] is False:
+                st["half_dead"] = True
+            if bk_in:
+                st["residual"] = True   # 残留备份占坑：还原没收尾的残局信号
+        if bk_in:
+            pj = os.path.join(bk, "@deepseek-ai", "dsh", "package.json")
+            try:
+                with open(pj, "r", encoding="utf-8") as f:
+                    st["backup_version"] = (json.load(f) or {}).get("version")
+            except Exception:
+                pass
+            st["backup_version_ok"] = bool(st["backup_version"])
+            if not st["in_place"] and st["backup_version"]:
+                st["rescue"] = True
+        if st["rescue"]:
+            st["state"] = "rescue"
+        elif st["half_dead"]:
+            st["state"] = "half-dead"
+        elif st["residual"]:
+            st["state"] = "residual"
+        elif st["in_place"]:
+            st["state"] = "ok"
+    except Exception:
+        st["state"] = "unknown"
+    return st
+
+
+def _gitee_release_probe():
+    """vc56 ②：gitee Release 整包源探测（只读）。扫最近 5 个 release 找
+    aiyayi-rootfs-<版本>.tar.xz 资产（+同名 .sha256 校验件）；无 → available=False
+    「整包升级源未开通」（李浩上传资产前这是真话，不猜不装假源）。"""
+    url = "https://gitee.com/api/v5/repos/%s/%s/releases?per_page=5" % (GITEE_OWNER, GITEE_REPO)
+    key = _read_gitee_key()
+    if key:
+        url += "&access_token=" + key
+    try:
+        import urllib.request as _ur
+        req = _ur.Request(url, headers={"User-Agent": "aiyayi-launcher-vc56"})
+        with _ur.urlopen(req, timeout=15) as f:
+            rels = json.loads(f.read().decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "available": False, "error": "gitee 查询失败: " + str(exc)[:120]}
+    for rel in rels or []:
+        assets = rel.get("assets") or []
+        for a in assets:
+            name = a.get("name") or ""
+            m = GITEE_ASSET_RE.match(name)
+            if m:
+                sha = None
+                for x in assets:
+                    if x.get("name") == name + ".sha256":
+                        sha = x.get("browser_download_url")
+                        break
+                return {"ok": True, "available": True, "version": m.group(1),
+                        "asset": name, "size": a.get("size") or 0,
+                        "url": a.get("browser_download_url"),
+                        "sha256_url": sha, "tag": rel.get("tag_name"),
+                        "published": rel.get("created_at")}
+    return {"ok": True, "available": False,
+            "note": "gitee Release 无 aiyayi-rootfs-*.tar.xz 资产（整包升级源未开通）"}
+
+
+def _shim_engine_dir():
+    """解析 /usr/local/bin/dsh shim 实际指向的引擎根目录。
+    支持两种 shim 形态：sh 脚本（exec 行）与 symlink（realpath）。
+    返回引擎根（如 /opt/dsh2-engine）；缺/读不了/解析不出返回 None（调用方兜底）。
+    （2026-12-04 实弹修正：PlanB 切 shim 后 ENGINE_DIR 常量仍是 /opt/dsh（rc.1 残留），
+    启动链已指 dsh2-engine 而版本探针没跟——shim 是启动链真指针，解析它自动跟随。）"""
+    try:
+        real = os.path.realpath("/usr/local/bin/dsh")
+        if real != "/usr/local/bin/dsh" and os.path.isdir(real):
+            return real
+        with open("/usr/local/bin/dsh", "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        m = re.search(r"(/[^'\"\s]+)/node_modules/@deepseek-ai/dsh/", text)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
 def _engine_local_version():
+    """shim 优先版引擎实包版本：shim 解析出的引擎目录 → ENGINE_DIR 兜底。"""
+    shim_dir = _shim_engine_dir()
+    if shim_dir:
+        try:
+            with open(shim_dir + "/node_modules/@deepseek-ai/dsh/package.json", "r", encoding="utf-8") as f:
+                v = json.load(f).get("version")
+                if v:
+                    return v
+        except Exception:
+            pass
     try:
         with open(ENGINE_DIR + "/node_modules/@deepseek-ai/dsh/package.json", "r", encoding="utf-8") as f:
             return json.load(f).get("version")
@@ -1651,19 +2180,36 @@ def api_engine_status():
     s = dict(ENGINE_STATE)
     s["local_now"] = _engine_local_version()
     s["compat"] = _engine_compat_preflight()
-    # 面板重启后内存态清零：从状态文件恢复上次检查结果（最新版/检查时间）
-    try:
-        with open(LAUNCHER_DIR + "/engine-check-state.json", "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        if not s.get("latest") and saved.get("latest"):
-            s["latest"] = saved.get("latest")
-            s["local"] = saved.get("local")
-            s["step"] = "已检查（" + str(saved.get("ts", "")) + "）"
-    except Exception:
-        pass
+    # 面板重启后内存态清零：从状态文件恢复上次检查结果（最新版/检查时间）。
+    # 2026-11-30 平移批①：恢复只属非 self 世界——self（3091）check 直接拒（vc44 ⑥口径），
+    # 自家实例不应写出也不应继承 engine-check-state.json（旧世界检查账不进自家卡）。
+    if not SELF_MODE:
+        try:
+            with open(LAUNCHER_DIR + "/engine-check-state.json", "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if not s.get("latest") and saved.get("latest"):
+                s["latest"] = saved.get("latest")
+                s["local"] = saved.get("local")
+                s["step"] = "已检查（" + str(saved.get("ts", "")) + "）"
+        except Exception:
+            pass
     if SELF_MODE:
-        s["desc_idle"] = "引擎包在自家 rootfs /opt/dsh；装完请在 APP「拉起环境/重启引擎」生效。"
-        s["desc_confirm"] = "把自家引擎包（rootfs /opt/dsh）从 {from} 更新到 {to}？流程：备份→安装→验证；装完请在 APP 重启引擎生效。"
+        # vc54 ②：status 透传环境版本对比（前端按钮态由 deploy_pending 驱动——
+        # 页面刷新/重启面板不丢「更新待部署」态，不必先点 check）。
+        try: s["env_version"] = api_env_version()
+        except Exception: pass
+        # vc56 ①：npm 对比 + gitee 整包源探测透传（前端按钮态三通道驱动）。
+        try: s["npm"] = _npm_latest_compare()
+        except Exception as exc: s["npm"] = {"ok": False, "error": str(exc)[:100]}
+        try: s["gitee"] = _gitee_release_probe()
+        except Exception as exc: s["gitee"] = {"ok": False, "available": False,
+                                               "error": str(exc)[:100]}
+        # vc53 ③→vc54 ②：自家环境=环境包换代口径（真对比+深链）。
+        s["desc_idle"] = ("自家引擎随环境版本走（rootfs /opt/dsh 资产整包，非 npm in-place）。"
+                          "「检查更新」=本地 rootfs 版本 vs APP 内资产版本真对比；有差 → "
+                          "「更新待部署」→ aiyayi://env-upgrade 经 APP 重解包（配置自动迁移）。")
+        s["desc_confirm"] = ("环境换代经 APP 侧执行：aiyayi://env-upgrade → APP 重解包新资产"
+                             " → 迁移重放 → 自动拉起。面板零参与（vc53 拆分：面板 proot 内不动引擎）。")
     else:
         s["desc_idle"] = "升级影响 3082 专用隔离目录，不动官方 3080 的 /opt/dsh 共享包。"
         s["desc_confirm"] = "把 3082 专用引擎从 {from} 更新到 {to}？流程：备份→停实例→安装→重启→验证。"
@@ -1672,11 +2218,37 @@ def api_engine_status():
 
 def api_engine_check():
     if SELF_MODE:
-        # vc44 ⑥（李浩点破"更新引擎更新的是 308x 的？"）：自家引擎随环境版本走（rootfs
-        # 资产整包），面板内 npm in-place 更新=错误动作（且面板无权重启引擎，动作链断头）。
-        # 诚实行为优于错误动作：check 直接拒，UI 显示禁用文案。
-        return {"ok": False, "self_mode": True, "local": _engine_local_version(),
-                "error": "自家引擎随环境版本走，暂不支持面板内更新（rootfs 资产整包，更新=环境换代经 APP）"}
+        # vc44 ⑥→vc53 ③：自家引擎随环境版本走（rootfs 资产整包），面板内 npm in-place
+        # 更新=错误动作（且面板无权重启引擎，动作链断头）——面板永远不做 npm 动作。
+        # vc54 ②c【真对比语义恢复】：check 恢复"本地 vs 上游"真对比——上游=APP APK 内
+        # 资产版本（经 env-upgrade.json 账本，EngineManager.upgradeRootfs 重解包时写），
+        # 本地=盘上 rootfs 版本标记。有差 → deploy_pending=true + deep_link 引导
+        # （点「更新待部署」→ aiyayi://env-upgrade → APP 侧重解包+迁移重放+重拉）。
+        try:
+            ev = api_env_version()
+        except Exception as exc:  # 对比链故障不挡自报（降级回 vc53 只读口径）
+            ev = None
+        # vc56 ①：npm 真对比（只查 npmmirror，零动作——升级执行件=APP 侧深链）。
+        try:
+            npm = _npm_latest_compare()
+        except Exception as exc:
+            npm = {"ok": False, "error": str(exc)[:100], "local": _engine_local_version()}
+        # vc56 ②：gitee 整包源探测（李浩定案的 rootfs 整包线上源；资产未上传时
+        # available=false 如实显示「整包升级源未开通」——不猜不装假源）。
+        try:
+            gitee = _gitee_release_probe()
+        except Exception as exc:
+            gitee = {"ok": False, "error": str(exc)[:100], "available": False}
+        out = {"ok": True, "self_mode": True, "local": _engine_local_version(),
+               "npm": npm, "gitee": gitee, "env_version": ev}
+        # 上游/待部署口径沿用 vc54 语义；npm 通道有新版时 deploy 语义让位
+        # engine-npm-upgrade（前端按 npm.upgrade_pending 选深链）。
+        out["up_to_date"] = ev.get("up_to_date") if ev else None
+        out["deploy_pending"] = ev.get("deploy_pending") if ev else None
+        out["deep_link"] = ev.get("deep_link") if ev else None
+        out["latest"] = (ev.get("upstream") or {}).get("runtime_version") if ev else None
+        out["guidance"] = ev.get("guidance") if ev else None
+        return out
     local = _engine_local_version()
     try:
         r = subprocess.run(["npm", "view", "@deepseek-ai/dsh", "version",
@@ -1702,8 +2274,40 @@ def api_engine_check():
 
 def api_engine_update(body):
     if SELF_MODE:
+        # vc53 ③→vc54 ②b→vc56 ①：面板不做 npm in-place（vc44 ①边界不变）；更新入口=
+        # 深链交 APP 执行，按对比结果分流：npm 新版→aiyayi://engine-npm-upgrade
+        # （引擎轻量升级，APP 侧备份→一次性 proot npm install→校验→重拉→失败回滚）；
+        # rootfs 换代/gitee 资产→aiyayi://env-upgrade（重解包+迁移重放+重拉）。
+        # 面板无动作、只给深链与引导文案。
+        try:
+            npm = _npm_latest_compare()
+        except Exception as exc:
+            npm = {"ok": False, "error": str(exc)[:100]}
+        if npm.get("upgrade_pending") and npm.get("target"):
+            return {"ok": False, "self_mode": True, "channel": "npm",
+                    "deep_link": npm["deep_link"],
+                    "target": npm["target"],
+                    "guidance": ("引擎可升级 %s → %s（npmmirror 线上源，不动 rootfs）。"
+                                 "点「升级引擎 · 线上源」或 %s 深链交给 APP 执行"
+                                 "（备份→停引擎→npm 安装→校验→自动重拉，失败自动回滚）。"
+                                 % (npm.get("local"), npm["target"], npm["deep_link"]))}
+        try:
+            gt = _gitee_release_probe()
+        except Exception as exc:
+            gt = {"available": False}
+        if gt.get("available"):
+            return {"ok": False, "self_mode": True, "channel": "gitee",
+                    "deep_link": "aiyayi://env-upgrade?source=gitee",
+                    "guidance": ("gitee 整包源有新 rootfs 资产 v%s。点「整包升级」交给 APP："
+                                 "下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。"
+                                 % gt.get("version"))}
         return {"ok": False, "self_mode": True,
-                "error": "自家引擎随环境版本走，暂不支持面板内更新（rootfs 资产整包，更新=环境换代经 APP）"}
+                "deep_link": "aiyayi://env-upgrade",
+                "guidance": ("npm 无新版%s；rootfs 换代沿 vc54 口径：点「更新待部署」"
+                             "或 aiyayi://env-upgrade 深链交给 APP 执行（配置自动迁移，"
+                             "完成自动拉起）。面板零参与。"
+                             % ("且 gitee 整包源未开通（等资产上传）"
+                                if not gt.get("available") else ""))}
     target = str((body or {}).get("version", "")).strip()
     if not _ver_ok(target):
         raise ApiError("version 必须是 x.y.z 形式（仅数字与点）")
@@ -1712,6 +2316,108 @@ def api_engine_update(body):
     _engine_set(phase="running", step="启动", error=None, updated_to=None)
     threading.Thread(target=_engine_worker, args=(target,), daemon=True).start()
     return {"ok": True, "message": "引擎更新任务已启动（隔离目录 /opt/dsh2-engine，不影响 3080）", "target": target}
+
+
+# ======================================================================
+# vc54 ②：引擎换代检测（李浩拍板=环境包换代非 npm in-place）。
+# 本地口径 = 盘上 rootfs 版本标记（APP RuntimeExtractor 解包后写 rootfs.version）
+#           + rootfs 内引擎实包版本（/opt/dsh package.json，_engine_local_version 同源）；
+# 上游口径 = APP APK 体外账本 env-upgrade.json（APP 侧 EngineManager.upgradeRootfs()
+#           重解包时写入：{upstream_runtime_version, upstream_apk_version, ts}，
+#           落 panel-port.json 同款共享位 /sdcard/1/dsh/——proot 可读实证区，账本方案
+#           对齐 runtime-url/panel-port 惯例，零端口、零权限雷区）。
+# 有差 → deploy_pending=true → 前端显示「更新待部署」按钮 → 点击跳 aiyayi://env-upgrade
+# （APP WebView 拦截 → RuntimeExtractor 重解包 + 迁移重放 + 重拉）；浏览器场景深链由
+# 系统分发给 APP。APP 未跑新解包流程时账本不存在/滞后 → 检测结果如实「未检测到新资产」。
+# ======================================================================
+
+ENV_UPGRADE_LEDGER = "/sdcard/1/dsh/env-upgrade-selftest.json"
+
+# 共享账本只读候选（vc54 修正口径：面板 proot 不 bind /sdcard——APK startPanel 只挂
+# launcher.py/config.json/panel-ledger→/root/.dsh-launch 三条，共享位读不到；
+# 主读位=rootfs 内 DSH_HOME 账本（APP EnvLedger 写），共享位/app-specific 为人类
+# 巡检与备份位。环境变量 fallback 供纯 proot 自测注入，仅显式设置时生效。）
+def _env_ledger_candidates():
+    cands = ["/root/.dsh-launch/env-upgrade.json",
+             ENV_UPGRADE_LEDGER,
+             "/storage/emulated/0/Android/data/com.aiyayi.yayiselftest/files/env-upgrade-selftest.json"]
+    _env = os.environ.get("AY_ENV_UPGRADE_LEDGER", "")
+    if _env:
+        cands.insert(0, _env)  # 自测注入位（仅显式设置时生效，产码路径不受影响）
+    return cands
+
+
+def _local_rootfs_version():
+    """盘上 rootfs 版本标记（RuntimeExtractor 装机时写；proot 视角宿主 filesDir 不可见
+    ——读 rootfs 内 DSH_HOME 账本 env-version.json（APP persistToken/换代链每次写），
+    共享位镜像为次。"""
+    for path in ("/root/.dsh-launch/env-version.json",
+                 "/sdcard/1/dsh/env-version-selftest.json",
+                 "/storage/emulated/0/Android/data/com.aiyayi.yayiselftest/files/env-version-selftest.json"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                v = (json.load(f) or {}).get("version")
+            if v:
+                return str(v)
+        except Exception:
+            continue
+    return None
+
+
+def _local_engine_version():
+    """rootfs 内引擎实包版本（/opt/dsh package.json——拉起链 exec /usr/local/bin/dsh
+    shim 的实包路径，与 _engine_local_version 同源；self 口径引擎版本随 rootfs 资产走）。"""
+    return _engine_local_version()
+
+
+def api_env_version():
+    """GET /api/env/version（vc54 ②a/c）：本地环境版本 vs APP APK 内资产版本对比。
+    纯只读对比，零动作零信号（动 rootfs 是 APP 侧 RuntimeExtractor 的权）。
+    回执：{ok, self_mode, local:{rootfs,engine}, upstream:{runtime_version,apk_version,ts}|null,
+           up_to_date, deploy_pending, deep_link, guidance}。
+    up_to_date 判据：双方版本齐全且相等；任一侧缺版本=未知（不猜，显式提示）。"""
+    local = {"rootfs": _local_rootfs_version(), "engine": _local_engine_version()}
+    upstream = None
+    for path in _env_ledger_candidates():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                j = json.load(f) or {}
+            if j.get("upstream_runtime_version"):
+                upstream = {"runtime_version": str(j.get("upstream_runtime_version")),
+                            "apk_version": str(j.get("upstream_apk_version") or ""),
+                            "ts": str(j.get("ts") or "")}
+                break
+        except Exception:
+            continue
+    if upstream is None:
+        # 账本缺位=APP 侧从未跑过/没写账（环境装好后首次启动属常态）——回退读本地口径
+        # 账本 env-version.json（APP persistToken 每次拉起写），有=以它为上游口径。
+        for path in _env_ledger_candidates():
+            try:
+                with open(path.replace("env-upgrade.json", "env-version.json"),
+                          "r", encoding="utf-8") as f:
+                    j = json.load(f) or {}
+                if j.get("version"):
+                    upstream = {"runtime_version": str(j.get("version")),
+                                "apk_version": str(j.get("apk_version") or ""),
+                                "ts": str(j.get("ts") or ""), "source": "env-version"}
+                    break
+            except Exception:
+                continue
+    known = bool(local["rootfs"]) and bool(upstream)
+    up_to_date = known and upstream["runtime_version"] == local["rootfs"]
+    deploy_pending = bool(known and not up_to_date)
+    return {"ok": True, "self_mode": True,
+            "local": local, "upstream": upstream,
+            "up_to_date": up_to_date if known else None,
+            "deploy_pending": deploy_pending,
+            "deep_link": "aiyayi://env-upgrade",
+            "guidance": ("检测到新资产 " + str(upstream["runtime_version"]) + "（APK " +
+                          str(upstream.get("apk_version") or "?") + "）待部署：点「更新待部署」"
+                          "经 APP 重解包（配置自动迁移），完成自动拉起。"
+                          if deploy_pending else
+                          "环境随 APP 资产版本走（rootfs 整包换代非 npm in-place）。"
+                          "检测=本地 rootfs 版本 vs APP 内资产版本，有差经 APP 重解包部署。")}
 
 
 def _env_health_impl():
@@ -1746,14 +2452,14 @@ def _env_health_impl():
                           "value": "可用 %d MB" % avail_mb})
         except Exception as exc:
             items.append({"item": "内存水位", "ok": False, "value": str(exc)[:60]})
-        for label, port in (("自家面板 3091", SELF_PANEL_PORT), ("自家引擎 3090", SELF_ENGINE_PORT)):
+        for label, port in (("自家面板 3093", SELF_PANEL_PORT), ("自家引擎 3092", SELF_ENGINE_PORT)):
             ok = _tcp_alive(port, 1.0)
             items.append({"item": "端口 " + label, "ok": ok, "value": "监听中" if ok else "无监听"})
         items.append({"item": "引擎 pidfile", "ok": os.path.isfile(SELF_RUNTIME_PID),
                       "value": SELF_RUNTIME_PID + ("（在）" if os.path.isfile(SELF_RUNTIME_PID) else "（无）")})
         return {"ok": True, "items": items, "all_ok": all(i["ok"] for i in items),
                 "self_mode": True,
-                "note": "自家环境口径（3091/3090/.dsh-launch）；宿主 3081 账本不掺和"}
+                "note": "自家环境口径（3093/3092/.dsh-launch）；宿主 3081 账本不掺和"}
     items = []
     # 1. node 版本（引擎要求 node>=24.9）
     try:
@@ -2005,8 +2711,12 @@ footer .legacy{color:#5b6472;font-size:10px;text-decoration:underline}
 #toast.show{opacity:1}
 .rh-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #3a4a5f;background:#1a2230;color:#e8eaed;font-size:14px;margin-bottom:8px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 body.view-dsh{max-width:none;padding:8px}
-body.view-dsh #viewConsole{display:none}
-body.view-console #viewDsh{display:none}
+body.view-dsh #viewConsole{display:none!important}
+body.view-console #viewDsh{display:none!important}
+/* vc15 钉⑥：hidden 属性失效兜底——#viewDsh 的 display:flex 会压过 [hidden] 的 UA 样式，
+   脚本早死/状态偏移时两视图叠显（2026-12-03 23:05 聊天页下半部叠管理页实况）。 */
+#viewDsh[hidden]{display:none!important}
+#viewConsole[hidden]{display:none!important}
 #viewDsh{display:flex;flex-direction:column;height:calc(100vh - 16px)}
 .dshbar{display:flex;align-items:center;gap:2px;min-height:36px}
 .back{flex:0 0 auto;background:none;border:none;color:#e8eaed;font-size:20px;padding:2px 12px 2px 4px;cursor:pointer;opacity:.85;-webkit-tap-highlight-color:transparent}
@@ -2014,12 +2724,11 @@ body.view-console #viewDsh{display:none}
 .tabbar{flex:1;display:flex;gap:0;overflow-x:auto;align-items:center}
 .tab{flex:0 0 auto;padding:7px 11px;background:#1a2230;border:none;color:#cdd6e4;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;border-radius:0;margin-right:1px}
 .tab.active{background:#e8eaed;color:#101623}
-.tabwrap{flex:1;display:flex;flex-direction:column}
+.tabwrap{flex:1;display:flex;flex-direction:column;overflow:hidden}   /* vc15 钉⑥：剪裁越界子块 */
 .tabwrap iframe{flex:1;width:100%;height:auto;min-height:60vh;border:0;border-radius:10px;background:#0d1117;display:none}
 .tabwrap iframe.on{display:block}
 </style>
 </head>
-<body class="view-tabs">
 <body class="view-console">
 <div id="viewDsh" hidden>
   <div class="dshbar">
@@ -2051,6 +2760,14 @@ body.view-console #viewDsh{display:none}
   <a class="btn ghost quick-tile" id="btnAdb" href="aiyayi://adb" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🛠 手机调试</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
+  </a>
+  <a class="btn ghost quick-tile" id="btnSelftestTools" href="aiyayi://selftest-tools" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">🧪 自测工具</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">体检 / 练靶 / 扳机 / 沙盒</span>
+  </a>
+  <a class="btn ghost quick-tile" id="btnMigrateTile" href="aiyayi://migrate" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">🔄 迁移</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">从生产面板导入数据快照</span>
   </a>
 __MIG_TILE__
 </div>
@@ -2162,7 +2879,7 @@ function toast(msg){
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(toast._tm);
-  toast._tm = setTimeout(() => t.classList.remove('show'), 2200);
+  toast._tm = setTimeout(() => t.classList.remove('show'), 5000);  // vc53 ③：引导文案加长到 5s（原文 2.2s 读不完流程说明）
 }
 async function jfetch(url, opts){
   const r = await fetch(url, opts);
@@ -2214,9 +2931,9 @@ async function refresh(){
       ['运行时长', inst.uptime || '—'],
       ['启动时间', inst.started_at || '—'],
       selfMode
-        ? ['引擎探活 · 自家 3090', engUp ? ('在线' + (inst.pid ? ' pid=' + inst.pid : '')) : '无监听（APP 拉起后显示）']
+        ? ['引擎探活 · 自家 3092', engUp ? ('在线' + (inst.pid ? ' pid=' + inst.pid : '')) : '无监听（APP 拉起后显示）']
         : ['watchdog · 引擎 ' + (w.port ?? ''), w.state === 'watch' ? ('在线 pid=' + w.pid) : (w.state || '—')],  // vc44：3080 字样数据化（w.port 自带）
-    ];
+    ].concat((s.plugin_dev ? [ ['插件目录', (s.plugin_dev.exists ? (s.plugin_dev.packages.length ? s.plugin_dev.packages.map(p=>p.name+'@'+p.version).join('，') : '已挂载（空目录）') : '未找到（' + s.plugin_dev.dir + '）')] ] : []));
     $('kv').innerHTML = rows.map(([k,v]) =>
       '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   }catch(e){
@@ -2239,7 +2956,40 @@ async function act(url){
   try{ await jfetch(url, {method:'POST'}); }catch(e){ alert('操作失败：' + e.message); }
   await refresh();
 }
-$('btnStart').onclick = () => act('/api/start');
+$('btnStart').onclick = async () => {
+  // vc54 ①：self 模式「启动实例」=深链直达 APP 拉起链——api_start 回执带 deep_link
+  // （aiyayi://engine-start）；APP WebView 内被 shouldOverrideUrlLoading 拦截 →
+  // EngineManager.start()（拉起链唯一权威源头，面板 proot 零参与）；浏览器场景
+  // location.href 由系统分发给 APP（深链 intent-filter 兜底）。
+  // r11 第八件（李浩实测：要点两下才生效）：点击立刻进"启动中…"反馈态——按钮置灰+文案
+  // 变化+状态行滚动（过程可见），判活完成/失败才恢复。第一下深链若被 APP 前台切换时序
+  // 吞掉（singleTask onNewIntent 竞态），3s 后自动重发一次深链兜底——一次点击一条完整
+  // 反馈链，不让用户猜要不要再点。
+  const btn = $('btnStart');
+  const btnText = btn.textContent;
+  btn.disabled = true; $('btnStop').disabled = true;
+  btn.textContent = '启动中…（已交 APP 拉起）';
+  try{
+    const j = await jfetch('/api/start', {method:'POST'});
+    if (j.deep_link) {
+      location.href = j.deep_link;
+      toast('已交给 APP 拉起引擎');
+      // 深链吞没兜底：3s 后引擎还没起来就重发一次深链（幂等——APP 侧孤儿接管/拉起锁兜）
+      setTimeout(async () => {
+        try { const st = await jfetch('/api/status'); 
+              if (!(st.instance && st.instance.running)) { location.href = j.deep_link; toast('再次交给 APP 拉起'); }
+        } catch(e) {}
+      }, 3000);
+    }
+  }catch(e){
+    // jfetch 对 ok=false 回执抛 Error(error)——错误文案含深链字样即 self 引导分支，提取跳转
+    const m = String(e.message || '').match(/aiyayi:[/][/][a-z-]+/);
+    if (m) { location.href = m[0]; toast('已交给 APP 拉起引擎'); }
+    else alert('操作失败：' + e.message);
+  }
+  btn.textContent = btnText;
+  await refresh();
+};
 $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
   if(!confirm('停止实例将同时关闭管理页（同一环境内）。\\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
@@ -2253,6 +3003,7 @@ $('btnDsh').onclick = async (e) => {
   try{
     const j = await jfetch('/api/instance_url');
     url = j.url; alive = j.runtime_alive;
+    if (j.token_stale) { toast('引擎 token 已换代：请回 APP 重新「拉起环境」后重试'); return; }
     if (alive === false) { toast('自家环境未拉起：先在 APP 点「拉起环境」（或等引擎就绪后再进）'); return; }
     instRuntimeAlive = true;
     const loc = TABS.find(t => t.id === 'local');
@@ -2298,7 +3049,7 @@ async function tabsInit(){
     hosts = Array.isArray(j.config.remote_hosts) ? j.config.remote_hosts : [];
     showOff = j.config.show_official_tab === true;
   }catch(e){ toast('标签数据读取失败：'+e.message); }
-  TABS = [{id:'local', name:'自家环境(3090)', type:'local', url:null, same:true}];
+  TABS = [{id:'local', name:'自家环境(3092)', type:'local', url:null, same:true}];
   hosts.forEach(h => TABS.push({id:'remote:'+h.url, name:h.name, type:'remote', url:h.url, same:isSameMachine(h.url)}));
   if(showOff){
     const ou = 'http://127.0.0.1:3080/';
@@ -2331,9 +3082,16 @@ async function tabActivate(id){
   if(!IFRAMES[id]){
     const f = document.createElement('iframe');
     f.src = t.url; f.title = t.name; f.setAttribute('referrerpolicy', 'no-referrer');
+    f.style.display = 'none';   // vc15 钉⑥：入池即藏，激活前绝不露头（防叠显泄漏）
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
   }
-  Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
+  // vc15 钉⑥：非活动 iframe 彻底 display:none（内联样式，权重高于 .tabwrap iframe 规则），
+  // 切回管理页时恢复——同机=iframe 内嵌、跨机=window.open 的既有判定不动。
+  Object.entries(IFRAMES).forEach(([k, f]) => {
+    const on = (k === id);
+    f.classList.toggle('on', on);
+    f.style.display = on ? '' : 'none';
+  });
 }
 rhLoad();
 showView(location.pathname === '/dsh' ? 'dsh' : 'console');   // 初始路由：直达 /dsh 时直接进标签页（不推历史）
@@ -2360,16 +3118,30 @@ async function pkPoll(){  // running 时 1.5s 轮询进度，结束后停轮询
     else { await refresh(); }
   }catch(e){}
 }
+// vc15 钉③：插件「检查更新」同款过程态+结果卡片（ekCheckDone 同型 pkCheckDone）
+function pkCheckDone(kind, text){
+  const el = $('pkNote'); if(!el) return;
+  const tag = kind === 'ok' ? '✓ ' : (kind === 'fail' ? '✗ ' : '');
+  el.textContent = tag + text;
+  el.dataset.lastCheck = kind;
+}
 $('btnPkCheck').onclick = async () => {
-  $('btnPkCheck').disabled = true;
+  const btn = $('btnPkCheck');
+  const btnText = btn.textContent;
+  btn.disabled = true; btn.textContent = '检查中…';
   try{
-    const j = await jfetch('/api/plugin/check');
-    if(!j.ok){ toast(j.error); pkRender(await jfetch('/api/plugin/status')); return; }
-    pkTarget = j.up_to_date ? null : j.latest;   // 已是最新：清目标，更新按钮保持禁用
-    toast(j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
-    await pkRefresh();
-  }catch(e){ toast('检查失败：' + e.message); }
-  $('btnPkCheck').disabled = false;
+    try{
+      const j = await jfetch('/api/plugin/check');
+      if(!j.ok){ pkCheckDone('fail', j.error); pkRender(await jfetch('/api/plugin/status')); return; }
+      pkTarget = j.up_to_date ? null : j.latest;   // 已是最新：清目标，更新按钮保持禁用
+      await pkRefresh();   // 先刷状态卡，检查结论最后落卡不被冲
+      pkCheckDone(j.up_to_date ? 'ok' : 'warn',
+          j.up_to_date ? ('插件已是最新 ' + j.local) : ('插件可更新：' + j.local + ' → ' + j.latest));
+    }catch(e){ pkCheckDone('fail', '检查失败：' + e.message); }
+  } finally {
+    btn.textContent = btnText;   // vc15 钉③：finally 强制恢复——early-return 不得吞
+    btn.disabled = false;
+  }
 };
 $('btnPkUpdate').onclick = async () => {
   if(!pkTarget){ toast('先检查更新'); return; }
@@ -2381,20 +3153,44 @@ $('btnPkUpdate').onclick = async () => {
 };
 pkRefresh();
 // ===== 引擎检查 =====
-let ekTarget = null, ekTimer = null;
+let ekTarget = null, ekTimer = null, ekDeployPending = false;
 function ekRender(s){
   const p = s.engine || s;
-  $('ekVer').textContent = '当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查');
+  const selfMode = !!(p.self_mode);
+  const ev = p.env_version || null;   // vc54 ②：环境版本对比结果（check 后经 status 透传）
+  ekDeployPending = !!(selfMode && ev && ev.deploy_pending);
+  $('ekVer').textContent = selfMode ? ('当前 ' + (p.local_now || '未知') + ' · 随环境版本走'
+      + (ev && ev.upstream ? ' · APK 资产 ' + (ev.upstream.runtime_version || '未知') : ''))
+    : ('当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查'));
   const rows = [['状态', p.step || p.phase]];
   if(p.updated_to) rows.push(['已更新到', p.updated_to]);
   if(p.error) rows.push(['错误', p.error]);
+  if(ev && ev.local) rows.push(['本地 rootfs', ev.local.rootfs || '未知']);
+  if(ev && ev.upstream) rows.push(['APK 内资产', ev.upstream.runtime_version + (ev.upstream.apk_version ? '（APK ' + ev.upstream.apk_version + '）' : '')]);
+  if(ev && ev.deploy_pending) rows.push(['⬆ 换代', '检测到新资产待部署（APP 重解包约 3-6 分钟，配置自动迁移）']);
+  if(p.npm) rows.push(['npm 引擎', p.npm.ok
+      ? (p.npm.blocked ? ('最新 ' + p.npm.latest + '（被 node 门槛拦：' + p.npm.blocked + '）')
+         : (p.npm.upgrade_pending ? ('可升级 ' + p.npm.local + ' → ' + p.npm.latest) : '已是最新 ' + (p.npm.latest || p.npm.local || '未知')))
+      : ('对比失败: ' + (p.npm.error || '未知'))]);
+  if(p.gitee) rows.push(['整包升级源', p.gitee.available
+      ? ('gitee 资产 v' + p.gitee.version + '（' + (p.gitee.size/1048576).toFixed(0) + ' MB）待下载部署')
+      : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
   if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
+  if(selfMode) rows.push(['更新方式', '引擎=npmmirror 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
   $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
-  $('btnEkCheck').disabled = running;
-  $('btnEkUpdate').disabled = running || !p.latest || p.latest === p.local_now;   // 由服务端 latest 驱动，页面刷新不丢
+  $('btnEkCheck').disabled = running;   // vc54 ②c：self 也开放真对比（本地 vs APP 资产版本）
+  // vc56 ①：更新钮就绪=三通道任一有动作（npm 待升级 / gitee 资产在 / rootfs 换代待部署）
+  const ekUpReady = selfMode
+      ? (!!((p.npm && p.npm.upgrade_pending) || (p.gitee && p.gitee.available) || ekDeployPending))
+      : !!(!ekDeployPending && p.latest && p.latest !== p.local_now);
+  $('btnEkUpdate').textContent = ekDeployPending ? '更新待部署 · 经 APP 重解包'
+      : (selfMode ? (p.npm && p.npm.upgrade_pending ? '升级引擎 · 线上源（经 APP）'
+         : (p.gitee && p.gitee.available ? '整包升级 · gitee 资产（经 APP）' : '更新方式（APP 侧）'))
+      : '更新引擎');
+  $('btnEkUpdate').disabled = running || !ekUpReady;   // 由服务端对比结果驱动（vc56 三通道）
   const ekIdle = p.desc_idle || '';
-  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : ekIdle));
+  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : (selfMode ? (ekDeployPending ? '新资产待部署：点击按钮交给 APP（重解包+迁移+拉起，boot_log 实时围观）' : (ev && ev.up_to_date ? '环境与 APP 资产版本一致' : (p.desc_idle || ''))) : ekIdle)));
 }
 async function ekRefresh(){ try{ ekRender(await jfetch('/api/engine/status')); }catch(e){} }
 async function ekPoll(){
@@ -2405,19 +3201,75 @@ async function ekPoll(){
     else { await refresh(); }
   }catch(e){}
 }
+// vc15 钉③：检查更新过程态+结果落卡片（ek/pk 同款）——原文只 toast、early-return 跳过
+// disabled 复位（第一下成功/后续全卡死）。现在：点击即过程态（检查中…禁点），
+// 结果统一 ekCheckDone 落 ekNote 卡片（最新版本/已最新/失败原因三态），finally 恢复按钮。
+function ekCheckDone(kind, text){
+  const el = $('ekNote'); if(!el) return;
+  const tag = kind === 'ok' ? '✓ ' : (kind === 'fail' ? '✗ ' : '');
+  el.textContent = tag + text;
+  el.dataset.lastCheck = kind;   // 供 vc58RescueRefresh 等后续刷写区分覆盖
+}
 $('btnEkCheck').onclick = async () => {
-  $('btnEkCheck').disabled = true;
+  const btn = $('btnEkCheck');
+  const btnText = btn.textContent;
+  btn.disabled = true; btn.textContent = '检查中…';
   try{
-    const j = await jfetch('/api/engine/check');
-    if(!j.ok){ toast(j.error); ekRender(await jfetch('/api/engine/status')); return; }
-    ekTarget = j.up_to_date ? null : j.latest;
-    toast(j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
-    await ekRefresh();
-  }catch(e){ toast('检查失败：' + e.message); }
-  $('btnEkCheck').disabled = false;
+    try{
+      const j = await jfetch('/api/engine/check');
+      // vc56 ①：self=真对比回执（env_version + npm + gitee 三通道汇总播报）
+      if(j.self_mode && j.npm){
+        ekTarget = null;
+        let msg;
+        if(j.npm.upgrade_pending) msg = '引擎可升级：' + j.npm.local + ' → ' + j.npm.latest + '（npmmirror 线上源）';
+        else if(j.npm.blocked) msg = '引擎最新 ' + j.npm.latest + ' 被拦：' + j.npm.blocked;
+        else if(j.deploy_pending) msg = '检测到新资产 ' + j.env_version.upstream.runtime_version + '（APK ' + (j.env_version.upstream.apk_version || '?') + '）待部署';
+        else if(j.gitee && j.gitee.available) msg = 'gitee 整包资产 v' + j.gitee.version + ' 待下载部署';
+        else if(j.up_to_date === true) msg = '引擎与 APP 资产均已是最新（' + (j.env_version && j.env_version.local ? (j.env_version.local.rootfs || j.npm.local || '未知') : j.npm.local || '未知') + '）';
+        else msg = j.npm.ok ? '版本信息不全：以 APP 侧为准（重装 APK 后再查）' : ('对比失败：' + (j.npm.error || '未知'));
+        await ekRefresh();   // 先刷状态卡（ekRender 会重写 ekNote），检查结论最后落卡不被冲
+        ekCheckDone(j.npm.upgrade_pending || j.deploy_pending ? 'warn' : 'ok', msg);
+        return;
+      }
+      if(j.self_mode){ await ekRefresh(); ekCheckDone('warn', j.guidance || '自家引擎随环境版本走（更新经 APP 装机生效）'); return; }
+      if(!j.ok){ ekCheckDone('fail', j.error); ekRender(await jfetch('/api/engine/status')); return; }
+      ekTarget = j.up_to_date ? null : j.latest;
+      await ekRefresh();
+      ekCheckDone(j.up_to_date ? 'ok' : 'warn', j.up_to_date ? ('已是最新 ' + j.local) : ('可更新：' + j.local + ' → ' + j.latest));
+    }catch(e){ ekCheckDone('fail', '检查失败：' + e.message); }
+  } finally {
+    btn.textContent = btnText;   // vc15 钉③：finally 强制恢复——early-return 不得吞（原病灶形态）
+    btn.disabled = false;
+  }
 };
 $('btnEkUpdate').onclick = async () => {
   const p = (await (await fetch('/api/engine/status')).json()).engine;
+  // vc54 ②b：self 更新钮真语义——有差=跳 aiyayi://env-upgrade 深链（APP WebView 拦截 →
+  // EngineManager.upgradeRootfs 重解包+迁移重放+重拉；浏览器场景系统分发给 APP）。
+  // 进度围观：boot_log（APP 侧进度经账本落共享存储）。
+  if(p.self_mode){
+    // vc56 ①：更新钮三通道分流——npm 新版优先（轻量、分钟级）→ rootfs 整包 → gitee 资产。
+    const npm = p.npm, gt = p.gitee;
+    if(npm && npm.blocked){ toast('引擎最新版 ' + npm.latest + ' 被 node 门槛拦下：' + npm.blocked); return; }
+    if(npm && npm.upgrade_pending && npm.target){
+      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\\n面板 boot_log 实时围观。继续？')) return;
+      location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
+      toast('已交给 APP：引擎升级进行中（boot_log 围观）');
+      return;
+    }
+    if(gt && gt.available){
+      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+      location.href = 'aiyayi://env-upgrade?source=gitee';
+      toast('已交给 APP：整包升级进行中（boot_log 围观）');
+      return;
+    }
+    const ev = p.env_version;
+    if(!ev || !ev.deploy_pending){ toast('当前无待部署资产：先「检查更新」，或等 APP 升级后再查'); return; }
+    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+    location.href = ev.deep_link || 'aiyayi://env-upgrade';
+    toast('已交给 APP：重解包进行中（boot_log 围观）');
+    return;
+  }
   if(!p.latest || p.latest === p.local_now){ toast('当前已是最新，无需更新'); return; }
   if(!confirm((p.desc_confirm || '把引擎从 ' + p.local_now + ' 更新到 ' + p.latest + '？').replace('{from}', p.local_now).replace('{to}', p.latest))) return;
   try{
@@ -2440,9 +3292,99 @@ ehRefresh();
 $('btnRefresh').onclick = () => refreshLog();
 $('autoRefresh').onchange = (e) => { refreshLog(); };
 setInterval(() => { if ($('autoRefresh').checked) refresh(); }, 3000);
-$('hintClose').onclick = () => { $('pwaHint').remove(); try{localStorage.setItem('pwaHintClosed','1');}catch(_){}};
-try{ if (localStorage.getItem('pwaHintClosed') === '1') $('pwaHint').remove(); }catch(_){}
+// vc15 钉②：hintClose 一次点击即收起——旧实现在「两连 body」畸形 DOM 下
+// getElementById('pwaHint') 命中前一个 body 里的孤儿节点，.remove() 落空（事件冒泡的
+// onclick 不受影响、按钮照响，但界面不动 =「两连点不消」）。现在三保险：
+// classList 收起（CSS 为主）+就近祖先收起+remove 兜底，遮罩/hint 容器一并消失。
+$('hintClose').onclick = (ev) => {
+  ev.preventDefault(); ev.stopPropagation();
+  const h = $('pwaHint');
+  try{ localStorage.setItem('pwaHintClosed','1'); }catch(_){}
+  if (h) {
+    h.style.display = 'none';                 // ① 显式收起（最高优先，遮罩/容器一起）
+    const host = h.closest('.hint') || h;     // ② 就近祖先（hint 容器/遮罩层）
+    if (host && host !== h) host.style.display = 'none';
+    setTimeout(() => { try { h.remove(); } catch(_){} }, 0);   // ③ DOM 摘除兜底
+  }
+  document.querySelectorAll('.hint').forEach(x => { x.style.display = 'none'; });  // 畸形 DOM 残影一并盖住
+};
+try{ if (localStorage.getItem('pwaHintClosed') === '1'){ const h0=$('pwaHint'); if(h0){h0.style.display='none'; setTimeout(()=>{try{h0.remove();}catch(_){}},0);} document.querySelectorAll('.hint').forEach(x=>x.style.display='none'); } }catch(_){}
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(()=>{}); }
+
+// ===== vc58 ④：快修还原（vc57 升级挂死现场：node_modules.vc56-backup 原子还原回 node_modules）=====
+// 状态源=引擎检查卡的 npm.rollback（_rollback_state 只读三态）；按钮渲染与点击都在本段。
+function vc58RescueRender(){
+  try{
+    const ekNote0 = document.getElementById('ekNote');       // 引擎检查卡的锚（卡本体无 id）
+    const card = ekNote0 && ekNote0.parentElement;           // DSH引擎检查 card
+    if(!card || card.querySelector('#vc58Note')) return; // 已渲染过：不重复插
+    const note = document.createElement('p');
+    note.className = 'note'; note.id = 'vc58Note';
+    note.textContent = '快修通道待检（vc57 升级挂死现场备份还原）';
+    const btn = document.createElement('button');
+    btn.className = 'btn ghost'; btn.id = 'btnVc58Rescue';
+    btn.textContent = '快修还原 · 检测中';
+    btn.disabled = true;
+    card.appendChild(btn); card.appendChild(note);
+    btn.onclick = async () => {
+      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\\n继续？')) return;
+      location.href = 'aiyayi://engine-rollback';
+      toast('已交给 APP：快修还原进行中（boot_log 围观）');
+      // vc13 fix9：深链吞没兜底罩（对齐 engine-start 3s 重发形态，r11 第八件）——
+      // rollback 深链此前是裸 location.href，被 singleTask onNewIntent 竞态吞掉就无人管。
+      // 3s 后重探 /api/engine/check：rescue 仍 true（=还原没做成，nm 仍缺+备份仍在）就重发
+      // 一次深链；幂等担保=APP 侧 rollbackNodeModules 三态自判（备份不在+nm 在=直接回 true）。
+      setTimeout(async () => {
+        try {
+          const j2 = await jfetch('/api/engine/check');
+          const rb2 = j2 && j2.npm && j2.npm.rollback ? j2.npm.rollback : null;
+          if (rb2 && rb2.rescue) { location.href = 'aiyayi://engine-rollback'; toast('再次交给 APP：快修还原'); }
+        } catch(_) {}
+      }, 3000);
+    };
+  }catch(_){}
+}
+async function vc58RescueRefresh(){
+  vc58RescueRender();
+  const btn = document.getElementById('btnVc58Rescue'), note = document.getElementById('vc58Note');
+  if(!btn) return;
+  let rb = null, err = null;
+  try{ const j = await jfetch('/api/engine/check'); rb = j && j.npm && j.npm.rollback ? j.npm.rollback : null; }catch(_){ err = _.message || '未知'; }
+  const bkVer = rb && rb.backup_version ? ('（备份版本 ' + rb.backup_version + '）') : '';
+  if(rb && rb.rescue){
+    btn.disabled = false;
+    btn.textContent = '🚑 快修还原 · 交给 APP';
+    btn.className = 'btn primary';
+    note.textContent = '检测到升级挂死现场：node_modules 缺失、备份在 ' + bkVer + '。点按钮交给 APP 一键还原+重拉（引擎回旧版起活）。';
+  } else if(rb && rb.half_dead){
+    // vc15 钉⑤：nm 在但引擎 3092 HTTP 不可达=半残——rescue 按钮亮（APP 侧幂等自判）
+    btn.disabled = false;
+    btn.textContent = '🚑 快修还原 · 半残现场';
+    btn.className = 'btn primary';
+    note.textContent = 'node_modules 在但引擎 3092 探测不可达（存在≠健康）。点按钮交给 APP（幂等自判：包在就直接重拉引擎）。';
+  } else if(rb && rb.residual){
+    // vc15 钉⑤：引擎在线但残留 .vc56-backup 占坑=残局信号，不需要点按钮
+    btn.disabled = true;
+    btn.textContent = '快修还原 · 残局信号';
+    note.textContent = '引擎在线但残留 node_modules.vc56-backup 占坑（还原未收尾信号）' + bkVer + '。不影响使用，择时手动清理。';
+  } else if(rb && rb.in_place){
+    btn.disabled = true;
+    btn.textContent = '快修还原 · 无需';
+    note.textContent = 'node_modules 在位：无需快修（本通道为 vc57 挂死现场专用，幂等待命）。';
+  } else if(err){
+    // vc58 组织法#5：状态未知≠不可用——降级分支显式可见，按钮保持可点（APP 侧幂等自判）
+    btn.disabled = false;
+    btn.textContent = '🚑 快修还原 · 状态未知';
+    note.textContent = '快修状态未知（检查失败：' + err + '）。APP 侧幂等自判（备份在就还原，已完整就不动）——需要时仍可点。';
+  } else {
+    btn.disabled = true;
+    btn.textContent = '快修还原 · 不可用';
+    note.textContent = '备份与 node_modules 皆缺：快修通道不可用（若引擎已死走整包重解包 aiyayi://env-upgrade）。';
+  }
+}
+vc58RescueRefresh();
+setTimeout(vc58RescueRefresh, 5000); // check 有 15s 外呼：回执未到时二次刷兜底
+
 refresh();
 </script>
 </body>
@@ -2501,17 +3443,16 @@ class LauncherHandler(BaseHTTPRequestHandler):
         page = page.replace("__PORT__", str(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])))
         if SELF_MODE:
             page = page.replace("__FOOTER_EXTRA__",
-                "自家环境面板（管理页）· 引擎 3090 · 停止/拉起引擎请在 APP 侧操作")
+                "自家环境面板（管理页）· 引擎 3092 · 停止/拉起引擎请在 APP 侧操作")
             page = page.replace("__EK_DESC__",
-                "引擎在自家环境 rootfs 内 /opt/dsh（本面板管理自家环境 3090）。更新流程：备份 → 安装 → 验证；装完请在 APP「拉起环境/重启引擎」生效（面板无权重启引擎）。")
+                "引擎在自家环境 rootfs 内 /opt/dsh（本面板管理自家环境 3092），随环境版本走。「检查更新」=本地 rootfs 版本 vs APP 内资产版本真对比；有差 → 「更新待部署」经 APP 重解包部署（aiyayi://env-upgrade，配置自动迁移）。")
             page = page.replace("__REDLINE_NOTE__",
-                "红线：自家面板只描述/管理自家环境（3090 引擎/3091 面板）；宿主 308x 账本不掺和。")
-            page = page.replace("__WD_NOTE__", "（自家面板=自家引擎探活 3090）")
+                "红线：自家面板只描述/管理自家环境（3092 引擎/3093 面板）；宿主 308x 账本不掺和。")
+            page = page.replace("__WD_NOTE__", "（自家面板=自家引擎探活 3092）")
             # vc44 ③：迁移卡在自家页面整个隐藏（迁移=老世界→新世界单程票，SELF 世界无迁移需求；
             # 入口只保留在 APP 迁移页）
             page = page.replace("__MIG_TILE__", "")
-            page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。"
-                " <a class=\"legacy\" href=\"aiyayi://migrate\">重新迁移（经 APP）</a>")
+            page = page.replace("__TILE_NOTE__", "四入口在 APP 内经原生层完成；浏览器打开时无动作。")
         else:
             page = page.replace("__FOOTER_EXTRA__",
                 '<a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a>'
@@ -2565,6 +3506,10 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_instance_url(target=q.get("target", [None])[0]))
             elif path == "/api/migrate/instances":
                 self._send_json(api_migrate_instances())
+            elif path == "/api/adb5555/status":
+                self._send_json(api_adb5555_status())
+            elif path == "/api/migrate/instances-via-adb":
+                self._send_json(api_migrate_instances_via_adb())
             elif path == "/api/migrate/status":
                 self._send_json(api_migrate_status())
             elif path == "/api/migrate/package":
@@ -2581,6 +3526,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_engine_check())
             elif path == "/api/env/health":
                 self._send_json(api_env_health())
+            elif path == "/api/env/version":
+                self._send_json(api_env_version())
             elif path == "/api/config":
                 self._send_json(api_config_get())
             elif path == "/manifest.webmanifest":
@@ -2642,7 +3589,60 @@ class LauncherHandler(BaseHTTPRequestHandler):
         }
 
 
+# ======================================================================
+# 5.9 晓晓 TTS 桥自举（vc55）：引擎启动链 env -i 直起，不经过 login shell，
+#     /etc/profile.d/dsh-app.sh 的自启钩子永远轮不到——拉起闭环收进 run()。
+#     幂等判活 + 2 分钟哨兵防抖，语义与 profile.d 钩子一致；非阻塞：
+#     任何失败只记一行日志，绝不影响面板启动。
+# ======================================================================
+
+TTS_BRIDGE_SCRIPT = "/root/workspace/edge_tts_server_stream.py"
+TTS_BRIDGE_OUT = "/root/workspace/edge_tts_server_stream.out"
+TTS_BRIDGE_SENTINEL = "/tmp/.ay-last"   # 与 profile.d 钩子共用哨兵
+
+
+def _tts_bridge_alive():
+    """GET /health 短超时探活：200=已在跑；连接失败/异常=未跑。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:52123/health", timeout=1.5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _tts_bridge_bootstrap():
+    """幂等拉起 TTS 桥（127.0.0.1:52123）：已活→跳过；哨兵 2 分钟内→跳过（防抖）；
+    否则后台拉起（独立会话，面板退出不连带）。任何失败不挡启动。"""
+    try:
+        if _tts_bridge_alive():
+            return
+        try:
+            if time.time() - os.stat(TTS_BRIDGE_SENTINEL).st_mtime < 120:
+                return
+        except OSError:
+            pass
+        if not os.path.isfile(TTS_BRIDGE_SCRIPT):
+            print("[aiyayi-launcher] TTS 桥自举跳过：脚本缺失 %s" % TTS_BRIDGE_SCRIPT, flush=True)
+            return
+        with open(TTS_BRIDGE_SENTINEL, "a"):
+            os.utime(TTS_BRIDGE_SENTINEL, None)
+        outf = open(TTS_BRIDGE_OUT, "a", encoding="utf-8", errors="replace")
+        subprocess.Popen(
+            ["/usr/local/bin/python3", TTS_BRIDGE_SCRIPT],
+            cwd=os.path.dirname(TTS_BRIDGE_SCRIPT),
+            stdin=subprocess.DEVNULL,
+            stdout=outf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        outf.close()  # 子进程已 dup 描述符，父侧即关不妨碍其写
+        print("[aiyayi-launcher] TTS 桥自举：已后台拉起（/health 稍后可用）", flush=True)
+    except Exception as _tts_exc:
+        print("[aiyayi-launcher] TTS 桥自举失败（不挡启动）: %s" % _tts_exc, flush=True)
+
+
 def run():
+    _tts_bridge_bootstrap()
     os.makedirs(LOGS_DIR, exist_ok=True)
     written = PngIcon.write_icons(ICONS_DIR)
     cfg = load_config()
@@ -2696,7 +3696,7 @@ def run():
         # APK v0.5.0 第二实例跳过共享写（globals 开关由 launcher-patch.py 置位）：
         # 老 launcher 也写同一路，两实例互踩会让 APK 的端口发现翻烧饼。
         if not globals().get("AY_SKIP_SHARED_PORT_FILE"):
-            with open("/sdcard/1/dsh/panel-port.json", "w", encoding="utf-8") as f:
+            with open("/sdcard/1/dsh/panel-port-selftest.json", "w", encoding="utf-8") as f:
                 json.dump({"port": panel_port, "preferred": preferred,
                            "ts": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False, indent=2)
     except Exception:

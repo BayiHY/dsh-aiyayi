@@ -13,7 +13,7 @@ import java.io.FileOutputStream;
  * 值纪律：token/credentials 值绝不写日志（拉起日志里 token 行以 mask 形态出现）。
  */
 public final class EngineLog {
-    private static final String NAME = "engine-boot.log";
+    private static final String NAME = "engine-boot-selftest.log";   // selftest 变体：与生产错开
 
     private EngineLog() {}
 
@@ -22,6 +22,26 @@ public final class EngineLog {
         b.append("[").append(ts()).append("] ").append(scrub(event)).append('\n');
         String line = b.toString();
         byte[] data = line.getBytes();
+        // vc54 ③：EngineLog→logcat 全量镜像（看门狗日志可读化——vc53 定案 PanelWatchdog
+        // 在跑但 logcat 零痕迹，李浩排查抓瞎）。看门狗/面板拉起/引擎拉起全部关键行都走本
+        // 方法，此处一处加镜全链亮：adb logcat -s aiyayi-boot。logcat 写失败静默
+        // （unbuffered 落盘三通道不受影响；App 上下文外调用时 Log 也可用，无前置条件）。
+        try { android.util.Log.i("aiyayi-boot", line.trim()); } catch (Throwable ignore) {}
+        // vc54 ②：EngineLog→rootfs 内 proot 可读镜像（launcher-wd.log；app 账本方案对齐
+        // runtime_announce 惯例——proot 读不到宿主 filesDir/Download，看门狗/拉起/换代
+        // 关键行想在面板 boot_log 围观就须落 rootfs 内。面板 /api/boot_log 优先读
+        // BootLogFeed jsonl（Download/app-specific），读不到才读本镜像=面板侧兜底源）。
+        try {
+            File rf = new File(ctx.getFilesDir(),
+                    "runtime/rootfs/root/.dsh-launch/launcher-wd.log");
+            File rd = rf.getParentFile();
+            if (rd != null && (rd.isDirectory() || rd.mkdirs())) {
+                // 512KB 轮转（obs 梯度行 ~10s/条会持续涨；超限整删重来——黑匣子保最近窗口）
+                if (rf.length() > 512 * 1024) rf.delete();
+                FileOutputStream ro = new FileOutputStream(rf, true);
+                try { ro.write(data); } finally { ro.close(); }
+            }
+        } catch (Throwable ignore) {}
         // vc49 ③：EngineLog→jsonl 全量镜像（filesDir engine-boot.log adb 读不到，
         // 23:28 案梯度数据流失教训——obs/消失/exitCode 等关键事件双写保险）。
         // vc49 ③：EngineLog→jsonl 全量镜像（防 filesDir 单点丢失；23:28 案梯度数据

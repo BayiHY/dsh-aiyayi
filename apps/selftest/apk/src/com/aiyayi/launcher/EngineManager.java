@@ -1,0 +1,1790 @@
+package com.aiyayi.launcher;
+
+import android.content.Context;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import com.aiyayi.launcher.PanelWatchdog;
+
+/**
+ * 引擎拉起器（v0.5.0 A 批）：proot 五件套组 argv，把自家第二实例（3090）拉起来。
+ *
+ * argv 逐项照抄 DSH-Go manifest.launch.argv（52 项，台账 1.1#6 的权威模板）：
+ *   proot → binds（/dev /proc /sys /system /apex + empty→selinux + shm→/dev/shm）→ /usr/bin/env -i
+ *   → 固定 GUEST_ENV 白名单 → {GUEST_ENV} 扩展位 → /bin/sh -c "echo $$ > pidfile; exec dsh web ..."。
+ * 唯一改动（对齐台账 3.2#3/#4 + launcher.py 红线闸门）：
+ *   - DSH_HOME=/root/.dsh-launch（独立 home，第二实例隔离）；
+ *   - --port 3090（避四服务 3080/3081/3082/52123）；
+ *   - --patch /opt/dsh-app/ai.patch.yml（自家 overlay，取代 phone/search/auth/speech 四件）；
+ *   - 命令尾带 launcher.py 白名单标记串（闸门放行判据②）。
+ * 超时口径（台账 3.2#10）：token 180s 预算 → URL 出现后 90s 端口探测 → 250ms 轮询。
+ */
+public final class EngineManager {
+
+    public static final int ENGINE_PORT = 3092;   // selftest 变体：错开生产 3090
+    static final long TOKEN_TIMEOUT_MS = 180_000;
+    static final long PORT_PROBE_MS = 90_000;
+
+    /** tokenLine 正则（manifest.launch.tokenLine.regex 原文）。 */
+    static final Pattern TOKEN_URL =
+            Pattern.compile("^dsh web: (http://127\\.0\\.0\\.1:[0-9]+/)\\?token=([A-Za-z0-9_-]+)");
+
+    private static Process proc;
+    private static String token, baseUrl;
+    private static volatile boolean running = false;
+    private static volatile long pid = -1;
+    private static volatile long startedAt = 0;
+
+    // ==================== v0.5.6 案3：proot 僵尸清尸 ====================
+    // 【实锤】每次 install 杀环境积 1 个孤儿 libproot（--kill-on-exit 没收口：install 时
+    // proot 被 SIGKILL 而非退出链，kill-on-exit 只管自己 fork 的子进程、收不到刀）。
+    // 清尸两层：①拉起前扫自家 uid（u0_a387 组）的 libproot 孤儿并 SIGKILL——uid 判别
+    // 写死在代码（自家=android.system.Os.myUid() 实时取，绝不硬编码别的应用 uid，
+    // DSH-Go 的 u0_a431 组/其他任何组一律不碰）；②--kill-on-exit 链路核查结论见注释。
+
+
+    /** r7 裁决②：守卫状态一行可见——.mig-guard-status.json / .mig-pending 三态露日志。 */
+    private static void guardStatusLine(File rootfs) {
+        File home = new File(rootfs, "root/.dsh-launch");
+        File guard = new File(home, ".mig-guard-status.json");
+        File flag = new File(home, ".mig-pending");
+        String state;
+        if (guard.isFile()) state = "守卫已执行（.mig-guard-status.json 在）";
+        else if (flag.isFile()) state = "依赖安装守卫待执行（.mig-pending 在，引擎拉起先 pnpm install）";
+        else state = "无迁移守卫记录（全新 rootfs 或未走迁移）";
+        BootLogFeed.raw("[guard] 依赖安装守卫：" + state);
+    }
+
+    /**
+     * r8 裁决①③：引擎在位预检——/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js 必须存在。
+     * r7 的 rootfs.old 拷回路**判死**（22:51 后实测位置不明、adb 读不到、不再赌）——改走
+     * **守卫正装**：缺 bin.js 时自动落 .mig-pending 标志 + 落 /opt/dsh-app/ay-mig-pnpm.sh
+     * （MigImporter.writeFlagAndHook 现成函数，脚本内容由代码生成非 assets 拷贝），本次拉起
+     * innerCmd 前缀守卫自然触发 pnpm install（面板工程原有正规依赖安装链；pnpm 装完标志自清，
+     * 下次拉起直过）。
+     * r8 裁决②硬闸：守卫正装也不可用时 throw 中断拉起——缺依赖就不白拉，日志停在 FAIL 行，
+     * 省一次"引擎提前退出"的迷惑。
+     * @throws Exception 守卫正装不可用（中断拉起链）
+     */
+    private static void checkEngineBin(Context ctx, File rootfs, File filesDir) throws Exception {
+        File binJs = new File(rootfs, "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js");
+        if (binJs.isFile()) { BootLogFeed.ok("[precheck] 引擎在位（bin.js ✓）"); return; }
+        BootLogFeed.fail("[precheck] 依赖守卫未安装 node_modules（缺 bin.js）——转守卫正装（.mig-pending → pnpm install）");
+        // r9 裁决②：守卫报过 ok 后仍缺 bin.js 的取证线索——pnpm 实际把包装哪了
+        File root = rootfs;
+        File[] nmHits = findDirs(new File(root, "opt/dsh"), "node_modules", 4);
+        StringBuilder hint = new StringBuilder("[precheck] node_modules/dsh 线索：");
+        int n = 0;
+        if (nmHits != null) for (File d : nmHits) {
+            if (new File(d, "package.json").isFile() || d.getName().equals("dsh")) {
+                hint.append(d.getAbsolutePath().replace(root.getAbsolutePath(), "")).append(' ');
+                if (++n >= 3) break;
+            }
+        }
+        if (n == 0) hint.append("（rootfs 内 /opt/dsh 下 4 层内无 dsh 目录——包装别处了或没装）");
+        BootLogFeed.raw(hint.toString());
+        try {
+            // r8 裁决①：复用迁移守卫正装链（写 .mig-pending + ay-mig-pnpm.sh 到 rootfs）
+            MigImporter.writeFlagAndHook(rootfs.getParentFile() == null ? filesDir : filesDir);
+            BootLogFeed.ok("[precheck] 守卫正装已就位：.mig-pending + ay-mig-pnpm.sh 落位，"
+                    + "本次拉起 innerCmd 前缀将自动 pnpm install（三级获取链，装完标志自清）");
+        } catch (Throwable t) {
+            // r8 裁决②硬闸：正装不可用=中断拉起，别白拉
+            BootLogFeed.fail("[precheck] 守卫正装不可用（" + t.getClass().getSimpleName() + ":"
+                    + t.getMessage() + "）——拉起中止，请人工核查 rootfs/opt/dsh-app 可写性后重试");
+            throw new Exception("engine bin missing and guard install failed: " + t.getMessage());
+        }
+    }
+
+
+    /** r9：maxDepth 限定找子目录（守卫假绿灯取证线索用）。 */
+    private static File[] findDirs(File base, String name, int maxDepth) {
+        java.util.List<File> out = new ArrayList<>();
+        scanDirs(base, name, maxDepth, out);
+        return out.toArray(new File[0]);
+    }
+    private static void scanDirs(File d, String name, int depth, java.util.List<File> out) {
+        if (d == null || depth < 0 || out.size() > 16) return;
+        File[] kids = d.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (!k.isDirectory()) continue;
+            if (k.getName().equals(name)) { out.add(k); continue; }
+            scanDirs(k, name, depth - 1, out);
+        }
+    }
+    private static void copyDir(File src, File dst) throws Exception {
+        if (src.isDirectory()) {
+            if (!dst.exists() && !dst.mkdirs()) throw new Exception("mkdirs fail " + dst);
+            File[] kids = src.listFiles();
+            if (kids != null) for (File k : kids) copyDir(k, new File(dst, k.getName()));
+        } else {
+            java.nio.file.Files.copy(src.toPath(), dst.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static int countFiles(File d) {
+        int n = 0;
+        File[] kids = d.listFiles();
+        if (kids != null) for (File k : kids) n += k.isDirectory() ? countFiles(k) : 1;
+        return n;
+    }
+    /** 拉起前清自家 uid 的孤儿 proot（经 ps 扫描，kill 只对自家 uid 的 libproot）。 */
+    private static void reapOrphanProots(Context ctx) {
+        // vc58 ①：升级暂停窗内绝不扫杀——npm 升级 proot 也是自家 uid 的"合法现役"，
+        // 误杀=vc57 备份挪走后没人装回来。时间窗豁免：宁漏一个真孤儿（下轮拉起再收），
+        // 绝不误杀升级现场。
+        if (System.currentTimeMillis() < UPGRADE_PAUSE_UNTIL) {
+            EngineLog.append(ctx, "[vc58] 孤儿清理跳过（升级暂停窗内）");
+            return;
+        }
+        try {
+            // android.system.Os 无 myUid（API 26 表里没有）——用 Process.myUid()
+            int myUid = android.os.Process.myUid();
+            Process ps = new ProcessBuilder("ps", "-A").redirectErrorStream(true).start();
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(ps.getInputStream()));
+            String line;
+            int killed = 0;
+            while ((line = r.readLine()) != null) {
+                String[] cols = line.trim().split("\\s+");
+                // ps -A 列：USER PID PPID ... NAME（8 列起，NAME 在最后一列）
+                if (cols.length < 9 || !cols[8].endsWith("libproot.so")) continue;
+                int uid;
+                try {
+                    java.util.regex.Matcher um = java.util.regex.Pattern
+                            .compile("u(\\d+)_a(\\d+)").matcher(cols[0]);
+                    if (!um.find()) continue;
+                    uid = Integer.parseInt(um.group(1)) * 100000
+                            + Integer.parseInt(um.group(2)) + 10000;
+                } catch (Exception e) { continue; }
+                if (uid != myUid) continue; // 红线：只清自家 uid，别家绝不碰
+                try {
+                    android.system.Os.kill(Integer.parseInt(cols[1]),
+                            android.system.OsConstants.SIGKILL);
+                    killed++;
+                } catch (Exception ignore) {}
+            }
+            r.close();
+            ps.waitFor();
+            if (killed > 0) EngineLog.append(ctx, "orphan proot reaped: " + killed
+                    + " (uid=" + myUid + ",自家组限定)");
+        } catch (Exception e) {
+            EngineLog.append(ctx, "proot reap skip: " + e.getClass().getSimpleName());
+        }
+    }
+    // 【断点钉死】v0.5.4 真机"永远拉起中"链：插页「先回主面板」addView 已挂 view 闪退
+    // （IllegalStateException）→ 进程死 → start() 线程死在 token 捕获窗 → token 静态字段
+    // 随进程蒸发 → 但 proot/node 是孤儿继续活（3090=401 应答）→ APP 重启后 statics 清零、
+    // onCreate 判活跳过插页 → token 无处取回，UI 卡死。修：token/startedAt 落 prefs，
+    // start() 入口发现"进程活着（3090 可达）但自己没有 token"→ 读盘接管，不再重启。
+
+    private static final String PREFS = "engine";
+    private static final String K_TOKEN = "token";
+    private static final String K_PID = "pid";
+
+    private static android.content.SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** v0.5.5：探测式接管（不拉起、不阻塞）——引擎活着且盘里有 token 就恢复内存态。
+     *  @return 恢复成功（token 已在手）true；否则 false（未拉起/无盘 token）。 */
+    public static synchronized boolean tryOrphanTakeover(Context ctx) {
+        if (running && token != null && !token.isEmpty()) return true;
+        String saved = prefs(ctx).getString(K_TOKEN, "");
+        if (saved.isEmpty()) return false;
+        boolean portUp = false;
+        try {
+            java.net.Socket s = new java.net.Socket();
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
+            s.close();
+            portUp = true;
+        } catch (Exception ignore) {}
+        if (!portUp) return false;
+        token = saved;
+        baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";
+        running = true;
+        startedAt = System.currentTimeMillis();
+        pid = prefs(ctx).getLong(K_PID, -1);
+        proc = null;
+        EngineLog.append(ctx, "orphan takeover (probe): token restored");
+        return true;
+    }
+
+    private static void persistToken(Context ctx) {
+        try {
+            prefs(ctx).edit()
+                    .putString(K_TOKEN, token == null ? "" : token)
+                    .putLong(K_PID, pid)
+                    .apply();
+        } catch (Exception ignore) {}
+        writeRuntimeUrlFile(ctx);
+        // vc54 ②：env-version 账本同步写（面板 /api/env/version 本地口径镜像——rootfs.version
+        // 在宿主 filesDir，proot 读不到宿主私有目录；共享位双落点对齐 panel-port 惯例）。
+        try {
+            MainActivity.EnvLedger.write(ctx, RuntimeExtractor.installedVersion(
+                    ctx.getFilesDir()), ownVersionName(ctx));
+        } catch (Throwable ignore) {}
+        announceRuntimeUrl(ctx); // vc40 ①：自报家门给 3091（账本方案，绕开全部文件权限雷区）
+    }
+
+    /** vc54 ②：自家 APP 版本名（账本 apk_version 口径；读不到返回空串）。 */
+    static String ownVersionName(Context ctx) {
+        try {
+            return ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+        } catch (Exception e) { return ""; }
+    }
+
+    /**
+     * vc40 ①：POST /api/runtime_announce 到 3091（APP 自报家门——token 不经文件权限
+     * 雷区，3091 写 proot 内本地账本）。失败静默（3091 未起/网络抖动都不挡拉起链）。
+     * EngineManager 判活前缀拉起 3091 后本方法被调（拉起链顺序 引擎→面板→announce，
+     * 天然闭环）；3091 若晚于 announce 起来，靠「账本空+TCP 活=unknown 提示重拉」兜底。
+     */
+    private static void announceRuntimeUrl(Context ctx) {
+        try {
+            final String tok = token == null ? "" : token;
+            if (tok.isEmpty()) return; // 死机 tombstone 不 announce（面板走 unknown/managed 口径）
+            Thread t = new Thread(new Runnable() { @Override public void run() {
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new URL("http://127.0.0.1:" + GuestSetup.PANEL_PORT + "/api/runtime_announce")
+                                    .openConnection();
+                    c.setConnectTimeout(2500);
+                    c.setReadTimeout(4000);
+                    c.setRequestMethod("POST");
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    c.setDoOutput(true);
+                    java.io.OutputStream o = c.getOutputStream();
+                    o.write(("{\"port\":" + ENGINE_PORT + ",\"token\":\"" + tok + "\"}")
+                            .getBytes("UTF-8"));
+                    o.flush(); o.close();
+                    c.getResponseCode(); // 触发发送；响应不关心
+                    c.disconnect();
+                } catch (Throwable ignore) {}
+            } }, "mig-announce");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable ignore) {}
+    }
+
+    /**
+     * vc37：自家环境实时地址落盘（runtime-url.json）——3090 token 行不落任何 proot 可读
+     * 日志（前置验证坐实：instance.log 无 3090 行、boot-log.jsonl 不在盘上且 v0.5.8 脱敏
+     * 闸门挡明文），token 权威源=EngineManager 内存态，这里落盘供 3081 面板 instance_url
+     * 现查。落点双保险：①/sdcard/1/dsh/（proot 可读实证区，同 panel-port.json 惯例；
+     * ★proot 读 APP external dir 被 scoped storage 挡——_bp1 实测读向也挡，external 不可作
+     * 面板读源）②APP external dir（记录件，proot 读不到但 APP 自看）。主落点写失败静默降级。
+     * 引擎停机写 tombstone（running:false，token 空）——面板显示「未拉起」引导。
+     */
+    static void writeRuntimeUrlFile(Context ctx) {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            boolean alive = token != null && !token.isEmpty();
+            o.put("port", ENGINE_PORT);
+            o.put("url", alive ? "http://127.0.0.1:" + ENGINE_PORT + "/?token=" + token
+                    : "http://127.0.0.1:" + ENGINE_PORT + "/");
+            o.put("token", alive ? token : "");
+            o.put("running", alive);
+            o.put("ts", System.currentTimeMillis());
+            byte[] data = o.toString().getBytes("UTF-8");
+            // 主落点：/sdcard/1/dsh/（proot 可读）
+            try {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                        new File("/sdcard/1/dsh/runtime-url-selftest.json"));
+                fo.write(data);
+                fo.close();
+            } catch (Throwable primaryFail) {
+                // 次落点：APP external dir（proot 读不到，仅记录）
+                try {
+                    File ext = ctx.getExternalFilesDir(null);
+                    if (ext != null) {
+                        java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                                new File(ext, "runtime-url.json"));
+                        fo.write(data);
+                        fo.close();
+                    }
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private EngineManager() {}
+
+    public static synchronized boolean isRunning() { return running; }
+    public static synchronized String token() { return token; }
+    public static synchronized String baseUrl() { return baseUrl; }
+    public static synchronized long pid() { return pid; }
+
+    /** 引擎就绪后的面板地址（带 token 一次换 cookie；cookie 由引擎落盘跨进程有效）。 */
+    public static String panelUrl() {
+        return (token == null || token.isEmpty())
+                ? "http://127.0.0.1:3093/"
+                : "http://127.0.0.1:3092/?token=" + token;
+    }
+
+    /** 拉起引擎（阻塞至 token 捕获 + 端口连通，或超时失败）。回调均在调用线程。 */
+    public static synchronized String start(Context ctx, File rootfs, File filesDir) throws Exception {
+        if (running) return token;
+        // v0.5.5 孤儿接管：proot/node 还活着（3090 可达）但本进程 statics 已清（覆盖装/
+        // 闪退重启）——prefs 里有 token 就直接恢复，绝不重复拉起（会撞端口/杀孤儿的坑）。
+        {
+            String saved = prefs(ctx).getString(K_TOKEN, "");
+            boolean portUp = false;
+            try {
+                java.net.Socket s = new java.net.Socket();
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
+                s.close();
+                portUp = true;
+            } catch (Exception ignore) {}
+            if (portUp && !saved.isEmpty()) {
+                token = saved;
+                baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";
+                running = true;
+                startedAt = System.currentTimeMillis();
+                pid = prefs(ctx).getLong(K_PID, -1);
+                proc = null; // 进程句柄不在本进程：stop 链走 pidfile 兜底（设计内）
+                writeRuntimeUrlFile(ctx); // vc37：接管成功同步刷新 runtime-url.json
+                EngineLog.append(ctx, "orphan takeover: engine alive on " + ENGINE_PORT
+                        + ", token restored from prefs");
+                BootLogFeed.resetSession();
+                BootLogFeed.ok("孤儿接管：引擎已在 3092 活着，token 从盘上恢复（未重新拉起）");
+                return token;
+            }
+            // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
+            //（proot --kill-on-exit 会顶掉旧实例）
+            if (portUp) EngineLog.append(ctx, "engine alive on " + ENGINE_PORT
+                    + " but no saved token; relaunching");
+        }
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("① 前置清扫（孤儿 proot / 运行时核对）");
+        GuestSetup.prepareAll(ctx, rootfs, null);
+        // ---- r7 裁决①：引擎在位预检（bin.js 缺失=换代漏装依赖，直报人话+自动自愈）----
+        guardStatusLine(rootfs); // r7 裁决②：守卫状态一行可见（已装/未装/缺失）
+        checkEngineBin(ctx, rootfs, filesDir);
+        reapOrphanProots(ctx); // v0.5.6 案3：拉起前清自家 uid 孤儿 proot（3090 撞端口的因）
+        BootLogFeed.ok("① 前置清扫完成（" + ((System.currentTimeMillis() - startedAt) / 1000) + "s 内）");
+
+        File bin = new File(filesDir, RuntimeExtractor.BIN_DIR);
+        String nativeLib = bin.getAbsolutePath();           // {NATIVE_LIB_DIR}
+        String rootfsPath = rootfs.getAbsolutePath();       // {ROOTFS}
+        String tmp = new File(filesDir, "proot-tmp").getAbsolutePath(); // {TMP}
+        tmpDir(tmp);
+
+        List<String> argv = new ArrayList<>();
+        // ---- proot 五件套 + binds（manifest.launch.argv[0..31]）----
+        argv.add(nativeLib + "/libproot.so");
+        argv.add("--kill-on-exit");
+        argv.add("--link2symlink");
+        argv.add("--sysvipc");
+        argv.add("-L");
+        argv.add("-0");
+        argv.add("--rootfs=" + rootfsPath);
+        argv.add("--cwd=/root");
+        bind(argv, "/dev");
+        bind(argv, "/dev/urandom:/dev/random");
+        bind(argv, "/proc");
+        bind(argv, "/proc/self/fd:/dev/fd");
+        bind(argv, "/proc/self/fd/0:/dev/stdin");
+        bind(argv, "/proc/self/fd/1:/dev/stdout");
+        bind(argv, "/proc/self/fd/2:/dev/stderr");
+        bind(argv, "/sys");
+        bind(argv, rootfsPath + "/var/lib/dsh-app/empty:/sys/fs/selinux");
+        bind(argv, rootfsPath + "/var/lib/dsh-app/shm:/dev/shm");
+        bind(argv, "/system");
+        bind(argv, "/apex");
+        // selftest 变体（vc58/59 增量参照）：bind 手机存储整层——记忆库/插件热挂载目录
+        // /sdcard/1/dsh 客体直读（12-01 台账五刀之②实测口径）。
+        bind(argv, "/sdcard");
+        // ---- env -i + 固定白名单（argv[32..47]，DSH_HOME 换独立 home）----
+        argv.add("/usr/bin/env");
+        argv.add("-i");
+        argv.add("HOME=/root");
+        argv.add("USER=root");
+        argv.add("LOGNAME=root");
+        argv.add("SHELL=/bin/bash");
+        argv.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        argv.add("LANG=C.UTF-8");
+        argv.add("TERM=xterm-256color");
+        argv.add("TMPDIR=/tmp");
+        argv.add("DSH_HOME=/root/.dsh-launch");
+        argv.add("XDG_DATA_DIRS=/usr/local/share:/usr/share:/system");
+        argv.add("pnpm_config_registry=https://registry.npmmirror.com/");
+        argv.add("UV_USE_IO_URING=0");
+        argv.add("NARB_DISABLE_NATIVE_CACHE=1");
+        argv.add("NODE_OPTIONS=--dns-result-order=ipv4first");
+        // ---- {GUEST_ENV} 扩展位（manifest：standalone element -> zero or more KEY=VALUE；
+        //      本批注入 TZ；B 批 credentials 迁移时在此追加 DEEPSEEK_API_KEY）----
+        argv.add("TZ=Asia/Shanghai");
+        // v0.6.0-alpha/vc33【砍浏览器拉起子进程】：注入非空 SSH_CONNECTION →
+        // dsh-launch-environment launchedThroughSsh=true → node 的浏览器拉起（xdg-open/
+        // gio 在 Android 下全 ENOENT，报错打印还与 stdout 同 pty 抢缓冲）被源头抑制。
+        // 必须放 argv 的 env 白名单层：外层 /usr/bin/env -i 会清空 spawn env，
+        // 只写 pb.environment() 穿不进 proot（APP 是 proot 直接父进程，白名单项原样继承）。
+        // 引擎源码佐证：dsh-launch-environment/src/index.ts:125-133（env 技巧）+
+        // dsh-web-app/src/startup.ts:97-104（--no-open flag，本命令 251 行已带）。
+        argv.add("SSH_CONNECTION=1");
+        // ---- /bin/sh -c ...（argv[49..51]）----
+        argv.add("/bin/sh");
+        argv.add("-c");
+        // v0.5.13：pty 强制行缓冲——node 对管道是块缓冲（4KB 堵积，pnpm 探活输出全憋着），
+        // tailer 无米下锅。外包 util-linux script（rootfs usr/bin/script 实锤在包，67KB）
+        // 让 stdout/stderr 变行缓冲，pnpm 子进程继承终端行为每行即出。
+        // 原命令含双引号/分号：外包层用单引号包裹+内部单引号转义（'\''）。
+        // v0.5.17【pty 副作用根修，证据链：script 起效后 node 自报 URL 即挂起——
+        // 3090 LISTEN(owner=launcher)+TCP 通+HTTP 零响应+stdout 静默，头号嫌疑=
+        // dsh 检测到真 controlling TTY 走交互分支而非 serve】修=保输出、去控制终端：
+        // ①setsid 剥离 controlling terminal（script 仍提供 pty 行缓冲）；
+        // ②stdin 重定向 /dev/null（交互分支探测 stdin=tty 判 false）——两层叠加。
+        // 判定：3090 出现 HTTP 401/200 应答+RAW 仍成串滚动=成功；仍挂起=TTY 检测更深
+        //（TERM//proc fd），如实回报再查。
+        String innerCmd = "echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid;"
+                + " exec /usr/local/bin/dsh web"
+                + " --patch /opt/dsh-app/ai.patch.yml"
+                + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";
+        // vc35 B批迁移：依赖安装守卫前缀（幂等零副作用设计）——
+        // /opt/dsh-app/ay-mig-pnpm.sh 由 MigImporter 落位：无 /root/.dsh-launch/.mig-pending
+        // 标志位时第一行 exit 0（零输出零等待，vc34 拉起链行为不变）；有标志位=迁移刚落位，
+        // 先 pnpm install（成功清标志，失败保留下次拉起重试，绝不挡引擎 exec）。
+        // pnpm 可执行性：rootfs 自带 node+corepack，pnpm 缺席时 sh 报 command not found
+        // 落日志、标志位保留、引擎照常 exec——与「pnpm 失败不挡引擎」口径一致。
+        // vc53②【legacy 兜底链清理】：原前缀段"3091 空闲时拉 launcher.py"整段删除。
+        // 来历：vc35 B批引入（vc37 判活拉起、vc38 /dev/tcp 判活根修、vc41 AY_SELF_MODE 注入、
+        // vc42 三级 python 探测），vc52 分层后本由 startPanel 独立 proot 承担；vc52 保留作
+        // "起不来兜底"——但 vc53 定案：它兜底出来的面板 python 会 spawn 引擎 node（拓扑合并
+        // =vc52 死锁扳机），且该链 python 路径写死/日志静默（②b 的 launcher.out 取证痛点）。
+        // 面板归 startPanel 管（看门狗 vc53 c) 兜底重启），引擎内不再拉——vc52 注释④的
+        // "单点删链风险后置"就此收口。
+        innerCmd = "find /root/.dsh-launch -name \"*.lock\" -delete 2>/dev/null; "  // vc48：残留 .lock 清障（幂等零风险，与守卫同款位置）
+                + "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
+                + innerCmd;
+        String escaped = innerCmd.replace("'", "'\\''");
+        argv.add("command -v script >/dev/null 2>&1"
+                + " && setsid script -qfec '" + escaped + "' /dev/null </dev/null"
+                + " || { echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid; " + innerCmd + "; }"
+                + " # aiyayi-launcher/second-instance");
+
+        ProcessBuilder pb = new ProcessBuilder(argv);
+        pb.redirectErrorStream(true);
+        pb.environment().clear();
+        pb.environment().put("PATH", "/system/bin:/system/xbin");
+        pb.environment().put("HOME", filesDir.getAbsolutePath());
+        pb.environment().put("TMPDIR", tmp);
+        pb.environment().put("PROOT_LOADER", nativeLib + "/libproot-loader.so");
+        pb.environment().put("PROOT_TMP_DIR", tmp);
+        pb.environment().put("PROOT_L2S_DIR", rootfsPath + "/root/.l2s");
+        pb.environment().put("LD_LIBRARY_PATH", nativeLib);
+        running = true;
+        startedAt = System.currentTimeMillis();
+        BootLogFeed.stage("② proot 拉起（五件套 argv）");
+        proc = pb.start();
+        BootLogFeed.ok("② proot 进程已起（pid=" + pidOf() + "）");
+        startLogTailer(ctx); // v0.5.11：engine-boot.log 实时 tail（拉起链+历史行双保险）
+        pid = pidOf();
+
+        // ---- vc42 ①/vc53 ②b：3091 面板就绪确认（startPanel 独立链判据；取证保留）----
+        // vc52 起面板由 startPanel 独立 proot 拉起（并行线程），引擎链内不再 spawn 面板
+        // （vc53②删 legacy 前缀链）。这里保留 3s 存活确认作"面板没起"的取证通道：
+        // launcher.out 尾部 RAW 喂 BootLogFeed（stderr 原文不再吞）；拉起/重启兜底归
+        // PanelWatchdog（vc53 c)），本段只报信不动手。
+        {
+            final Context fctx = ctx;
+            Thread mon = new Thread(new Runnable() { @Override public void run() {
+                try { Thread.sleep(3000); } catch (InterruptedException ie) { return; }
+                boolean up = false;
+                try {
+                    java.net.Socket s = new java.net.Socket();
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 1500);
+                    s.close();
+                    up = true;
+                } catch (Exception ignore) { }
+                if (up) {
+                    BootLogFeed.ok("②b 管理页 3093 已就绪（3s 存活确认过，vc53 startPanel 链）");
+                    return;
+                }
+                BootLogFeed.stage("②b 管理页 3093 未起（3s 存活确认失败）——launcher.out 尾部：");
+                try {
+                    File outF = new File(rootfsDir(fctx), "root/workspace/aiyayi-launcher/launcher.out");
+                    if (outF.isFile()) {
+                        java.io.RandomAccessFile raf = new java.io.RandomAccessFile(outF, "r");
+                        long len = raf.length();
+                        raf.seek(Math.max(0, len - 4000));
+                        byte[] buf = new byte[4000];
+                        int n = raf.read(buf);
+                        raf.close();
+                        String tail = new String(buf, 0, Math.max(0, n), "UTF-8");
+                        for (String ln : tail.split("\n")) {
+                            String t2 = ln.trim();
+                            if (!t2.isEmpty()) BootLogFeed.raw(t2); // stderr 原文进 RAW（脱敏闸门统一管）
+                        }
+                    } else {
+                        BootLogFeed.raw("launcher.out 不存在（python 可能都没跑起来；路径核验见 GuestSetup.verifyPythonLauncher）");
+                    }
+                } catch (Throwable t) {
+                    BootLogFeed.raw("launcher.out 读取失败: " + t.getClass().getSimpleName());
+                }
+            } }, "mig-3093-alive");
+            mon.setDaemon(true);
+            mon.start();
+        }
+
+        // ==================== vc52 ①（架构分层第一批）：面板改由 EngineManager 独立直拉 ====================
+        // 面板进程生命周期跟 APP（独立 proot 实例，APP 死→proot --kill-on-exit 收口），不再挂在
+        // 引擎拉起链里（引擎 pty/script 子进程树带 nohup 面板的旧链路作废——面板 python 曾在
+        // 引擎 proot 链下被 MIUI 查杀连坐）。rootfs 外部署件 bind 进 guest：rootfs 内 launcher.py
+        // 仍是可执行实体（guest 内路径解析），本体文件在宿主 APP filesDir/panel/ 下=装机即更新
+        // （copyAssetIfChanged 逐字对拷 assets，覆盖随 APK 版本走）。账本迁移（panel-ledger/）
+        // 拆到 vc52.5；本批 runtime-url.json 照旧落 /sdcard 旧位，双读兼容。
+        // 并行拉起（不阻塞 token 捕获链）：面板就绪 ~4s，引擎 boot 可达 150s，串行纯亏。
+        final Context fctxP = ctx;
+        final File frootfsP = rootfs;
+        Thread panelBoot = new Thread(new Runnable() { @Override public void run() {
+            boolean ok = startPanel(fctxP, frootfsP);
+            BootLogFeed.log("INFO", "[panel] 独立面板 proot " + (ok ? "已拉起（vc52 分层口径）" : "未确认（引擎内前缀链兜底 + ②b/⑥取证通道）"));
+        } }, "aiyayi-panel-proot");
+        panelBoot.setDaemon(true);
+        panelBoot.start();
+
+        // ---- token 轮询（180s）+ 端口探测（90s），口径照 DshProcess.kt:512/:417 ----
+        StringBuilder logTail = new StringBuilder();
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()));
+            Pattern anyUrl = Pattern.compile("dsh web: (http://\\S+\\?token=[A-Za-z0-9_-]+)");
+            long deadline = System.currentTimeMillis() + TOKEN_TIMEOUT_MS;
+            String line;
+            while (running && System.currentTimeMillis() < deadline) {
+                line = r.readLine();
+                if (line == null) {
+                    // vc46 追加（引擎 15-20s 自杀案取证必做）：退出码+存活时长+RAW 尾巴
+                    // 全进 EngineLog/BootLogFeed——没有退出码=没有死因，两连复现不能白死。
+                    int exitCode = -999;
+                    String exitNote;
+                    try { proc.waitFor(); exitCode = proc.exitValue(); } catch (Throwable ignore) {}
+                    long aliveMs = System.currentTimeMillis() - startedAt;
+                    exitNote = "引擎进程退出：exitCode=" + exitCode
+                            + " 存活=" + (aliveMs / 1000) + "s"
+                            + " （15-20s 稳定窗嫌疑=环境内自杀/被杀，取证见 engine RAW 尾）";
+                    EngineLog.append(ctx, exitNote);
+                    BootLogFeed.fail(exitNote);
+                    if (logTail.length() > 0) {
+                        // stdout 尾 8KB 已在 logTail——RAW 复述最后一段供对表
+                        BootLogFeed.raw("---- 引擎 stdout 尾 ----\n" + logTail.toString());
+                    }
+                    if (exitCode == 0 && aliveMs < 5_000) {
+                        throw new Exception("proot 立即退出（exit 0，五秒内）——检查 proot 五件套/argv");
+                    }
+                    throw new Exception("引擎进程提前退出（stdout 关闭；" + exitNote + "）");
+                }
+                if (logTail.length() > 24_000) logTail.delete(0, logTail.length() - 8_000);
+                logTail.append(line).append('\n');
+                // v0.5.11：引擎 stdout 实时进日志流（RAW 级，node 内部输出如实可见——
+                // 真日志比心跳更有诊断价值；脱敏闸门在 BootLogFeed.log 内统一管）
+                BootLogFeed.raw(line);
+                // v0.6.0-alpha/vc34【matcher 双 find 修】：旧写法 `if(!m.find()) m=anyUrl...; if(m.find())`
+                // 连续两次 find()——TOKEN_URL 命中后匹配区已推进，第二次 find() 必 false →
+                // 捕获块永远进不去 → token 恒 null → 循环卡 readLine 无限挂起（vc31/vc32
+                // "卡 RAW"的 APP 侧根因 A 形；java-test/DoubleFindTest 坐实 find#1=true
+                // find#2=false）。修=命中判据落 boolean 局部变量，fallback 换新 matcher 重 find。
+                Matcher m = TOKEN_URL.matcher(line);
+                boolean hit = m.find();
+                if (!hit) { m = anyUrl.matcher(line); hit = m.find(); }
+                if (hit) {
+                    baseUrl = m.group(1);
+                    token = m.group(2);
+                    // v0.5.7 合规：源头只报长度+4 位前缀，明文不进日志流（脱敏闸门兜底）
+                    BootLogFeed.ok("③ token 捕获完成（耗时 "
+                            + (System.currentTimeMillis() - startedAt) / 1000 + "s，长度 "
+                            + token.length() + "，前缀 " + token.substring(0, Math.min(4, token.length()))
+                            + "***）");
+                    // v0.6.0-alpha/vc33【pty 排水根修】：本循环的使命到 token 为止，但读端
+                    // 绝不能停——script 的 pty slave 缓冲 ~4KB，master 侧无人排水时 node 的
+                    // 下一次 stdout 写永久阻塞（write syscall 冻死 event loop：TCP listen
+                    // 不 accept / CPU=0 / 日志静默）。移交永续排水线程接管 r（同一 BufferedReader，
+                    // 绝不 close），本线程继续端口探测/收尾。
+                    handOffDrain(ctx, r);
+                    break;
+                }
+            }
+            if (running && token == null) {
+                BootLogFeed.fail("③ token 捕获超时（180s 预算用尽）");
+                throw new Exception("180s 内未捕获 token URL（超时）");
+            }
+            // 端口探测 90s（250ms 间隔）；v0.5.11 探测可见化：每 10s 一行探测日志
+            //（node 内部黑箱期——pnpm 插件核对/冷探活 npmmirror——实测 5s~150s+ 方差全在此，
+            // 探测本身可见化治"看不见内部"）
+            long pDeadline = System.currentTimeMillis() + PORT_PROBE_MS;
+            boolean up = false;
+            long lastProbeLog = System.currentTimeMillis();
+            int attempts = 0;
+            while (running && System.currentTimeMillis() < pDeadline) {
+                java.net.Socket s = new java.net.Socket();
+                try {
+                    s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
+                    up = true;
+                    break;
+                } catch (Exception ignore) {
+                } finally {
+                    try { s.close(); } catch (Exception ignore) {}
+                }
+                attempts++;
+                long now = System.currentTimeMillis();
+                if (now - lastProbeLog >= 10_000) {
+                    BootLogFeed.log("INFO", "端口未应答 (attempt " + attempts
+                            + ", " + ((now - pDeadline + PORT_PROBE_MS) / 1000)
+                            + "s)——node 内部启动中（插件核对/冷探活，可达 150s）");
+                    lastProbeLog = now;
+                }
+                Thread.sleep(250);
+            }
+            if (running && !up) {
+                BootLogFeed.fail("④ 端口 3092 连通失败（90s 预算，attempts=" + attempts + "）");
+                throw new Exception("token 已出但 90s 内端口 3092 未连通");
+            }
+            BootLogFeed.ok("④ 端口 3092 连通（引擎应答正常，attempts=" + attempts + "）");
+            EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
+                    + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
+            BootLogFeed.ok("⑤ 引擎就绪（总耗时 "
+                    + (System.currentTimeMillis() - startedAt) / 1000 + "s，pid=" + pid + "）");
+            // v0.5.11：stdout 已实时进流（RAW），成功路径不再重复 feed 尾部 20 行
+            stopLogTailer();
+            persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
+            // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
+            writeInstanceBookkeeping(ctx, logTail.toString());
+            startHangObserver(ctx); // vc47 ②③：挂起梯度采样+消失侦测（黑匣子四形态之二三）
+            return token;
+        } catch (Exception e) {
+            stopLogTailer();
+            BootLogFeed.fail("拉起失败：" + e.getMessage());
+            BootLogFeed.feedFromEngineLog(ctx);
+            EngineLog.append(ctx, "engine start FAILED: " + e.getMessage() + "\n---- log tail ----\n" + logTail);
+            stopQuietly();
+            throw e;
+        }
+    }
+
+    /** 转写 instance.pid / instance.log 进 launcher 目录（guest 视角 /root/workspace/aiyayi-launcher/，
+     *  宿主视角 rootfs/root/workspace/... —— 同一份文件）。pid 用 guest 写的 /tmp/dsh-web.pid
+     *  （proot 无 pid namespace，编号空间与宿主一致，launcher 的 /proc 查找与 kill 都有效）。
+     *  值纪律：登记 cmd 是闸门判据用描述串，含标记串与端口、不含 boot-cache 字样、不含 token。 */
+    private static void writeInstanceBookkeeping(Context ctx, String logTail) {
+        try {
+            File rootfs = rootfsDir(ctx);
+            File dir = new File(rootfs, "root/workspace/aiyayi-launcher");
+            dir.mkdirs();
+            long webPid = readPidFile(new File(rootfs, "tmp/dsh-web.pid"));
+            JSONObject rec = new JSONObject();
+            rec.put("pid", webPid > 0 ? webPid : pid);
+            rec.put("port", ENGINE_PORT);
+            rec.put("started_at", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                    java.util.Locale.US).format(new java.util.Date(startedAt)));
+            rec.put("cmd", "/usr/local/bin/dsh web --port " + ENGINE_PORT
+                    + " --patch /opt/dsh-app/ai.patch.yml # aiyayi-launcher/second-instance");
+            GuestSetup.writeFile(new File(dir, "instance.pid"), rec.toString() + "\n", false);
+            new File(dir, "logs").mkdirs();
+            GuestSetup.writeFile(new File(dir, "logs/instance.log"),
+                    EngineLog.scrub(logTail), false);
+        } catch (Exception ignore) {}
+    }
+
+    /** 优雅停机（manifest.launch.stop 语义）：SIGTERM→pidfile pid，兜底 SIGQUIT→proot。
+     *  v0.6.0-alpha/vc33：排水线程同场收尾（running=false 先行→readLine 会被 interrupt 兜底）。 */
+    // ==================== vc47 ②③：挂起梯度采样 + 进程消失侦测 ====================
+    // 背景：引擎偶发失联家族四形态（①干净退出=退出码通道已备 ②挂起=HTTP 零应答
+    // 但 LISTEN 在 ③延迟全灭 ④??）。⑤就绪 30s 后每 10s 一轮梯度采样（全采纪律：
+    // 一把 shell 完成多值并采，不分步——今晚现场流失教训制度化），挂起发生时梯度自动在案。
+    private static volatile Thread hangObs;
+
+    /** vc49 keepAlive：FGS（AdbKeepService）侧观察线程挂靠入口——Service onCreate/onStartCommand
+     *  调用，确保 obs/drain 随 FGS 存活（APP 切后台主进程被 MIUI 收时 Service 仍驻留，
+     *  线程在 Service 上下文重建；23:28 案⑤ 后 2 分钟全灭+drain 无 EOF=线程裸跑主进程被连杀的教训）。 */
+    public static void ensureObservers(Context ctx) {
+        try {
+            if (running) startHangObserver(ctx);
+        } catch (Throwable ignore) {}
+    }
+
+    private static void startHangObserver(final Context ctx) {
+        if (hangObs != null && hangObs.isAlive()) return;
+        BootLogFeed.log("INFO", "[obs] 观察线程启动（30s 后每 10s 梯度采样；①②③黑匣子在岗）");
+        hangObs = new Thread(new Runnable() { @Override public void run() {
+            try { Thread.sleep(30_000); } catch (InterruptedException ie) { return; }
+            boolean lastAlive = true;
+            while (running) {
+                long obsAt = System.currentTimeMillis();
+                boolean alive = false;
+                String how = "http";
+                try {
+                    // vc49 ②：挂起侦测探活改 HTTP——TCP connect 在挂起态仍成功（内核 backlog
+                    // 代答）=alive 误判根因；真实 HTTP 请求收 401/任何应答=活，超时/拒连=死。
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("http://127.0.0.1:" + ENGINE_PORT + "/").openConnection();
+                    c.setConnectTimeout(1500);
+                    c.setReadTimeout(1500);
+                    int code = c.getResponseCode();   // 401/200/任何 HTTP 应答都算活
+                    c.disconnect();
+                    alive = (code > 0);
+                } catch (Exception tcpOrTimeout) {
+                    alive = false;
+                }
+                if (lastAlive && !alive) {
+                    // ③进程消失侦测：上轮活→本轮死（时差+EOF 归因线索）
+                    EngineLog.append(ctx, "[obs] 引擎消失事件：observeAt=" + obsAt
+                            + " 距上轮存活<" + 10_000 + "ms（③延迟全灭形态候选）");
+                    BootLogFeed.fail("[obs] 引擎消失（观察线程 " + obsAt + "）——梯度采样见上一轮");
+                }
+                lastAlive = alive;
+                if (alive) {
+                    String snap = grabGradientSnapshot();
+                    if (snap != null) {
+                        EngineLog.append(ctx, "[obs] " + snap);
+                        BootLogFeed.log("INFO", "[obs] " + snap); // vc48：梯度行进 jsonl（数据采到流错地方的修正）
+                    }
+                }
+                try { Thread.sleep(10_000); } catch (InterruptedException ie) { return; }
+            }
+        } }, "engine-hang-observer");
+        hangObs.setDaemon(true);
+        hangObs.start();
+    }
+
+    /** vc47 ②：梯度采样一把 shell（全采纪律）：wchan 摘要+Recv-Q+STAT 摘要。 */
+    private static String grabGradientSnapshot() {
+        try {
+            StringBuilder sb = new StringBuilder("梯度采样 ");
+            // ① 各线程 wchan 计数去重（/proc/<pid>/task/*/wchan）
+            File td = new File("/proc/" + pid + "/task");
+            File[] th = td.listFiles();
+            if (th != null) {
+                java.util.Map<String, Integer> wc = new java.util.LinkedHashMap<>();
+                for (File t : th) {
+                    try {
+                        byte[] b = java.nio.file.Files.readAllBytes(new File(t, "wchan").toPath());
+                        String w = new String(b, "UTF-8").trim();
+                        if (w.isEmpty()) w = "0";
+                        Integer cur = wc.get(w);
+                        wc.put(w, cur == null ? 1 : cur + 1);
+                    } catch (Throwable ignore) { }
+                }
+                sb.append("wchan{");
+                boolean first = true;
+                for (java.util.Map.Entry<String, Integer> e : wc.entrySet()) {
+                    if (!first) sb.append(',');
+                    sb.append(e.getKey()).append(':').append(e.getValue());
+                    first = false;
+                }
+                sb.append("} ");
+            }
+            // ② TCP 3092 Recv-Q（/proc/net/tcp 解析 :0C14，selftest 变体；3090=0C12/3091=0C13）
+            try {
+                for (String line : java.nio.file.Files.readAllLines(new File("/proc/net/tcp").toPath())) {
+                    String[] f = line.trim().split("\\s+");
+                    if (f.length > 4 && f[1].endsWith(":0C14")) {
+                        sb.append("RecvQ=").append(f[2]).append(' ');
+                        break;
+                    }
+                }
+            } catch (Throwable ignore) { }
+            // ③ 进程链 STAT 一行
+            try {
+                byte[] b = java.nio.file.Files.readAllBytes(
+                        new File("/proc/" + pid + "/stat").toPath());
+                String st = new String(b, "UTF-8");
+                int p1 = st.lastIndexOf(')');
+                if (p1 > 0 && st.length() > p1 + 2) sb.append("STAT=").append(st.charAt(p1 + 2));
+            } catch (Throwable ignore) { }
+            return sb.toString();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static synchronized void stop(Context ctx) {
+        running = false;
+        if (hangObs != null) hangObs.interrupt(); // vc47：观察线程随 stop 收尾
+        stopDrain(); // vc33：读端显式收尾（与引擎进程同生命周期）
+        // 1) pidfile pid（dsh web 本体，SIGTERM=引擎优雅退出）
+        long p = readPidFile(new File(rootfsDir(ctx), "tmp/dsh-web.pid"));
+        new File(rootfsDir(ctx), "root/.dsh-launch/runtime.pid").delete(); // vc38：自家 pidfile 同步清账（3091 活性判据不读死账）
+        if (p > 0) { try { android.system.Os.kill((int) p, android.system.OsConstants.SIGTERM); } catch (Exception ignore) {} }
+        // 2) proot 本体 SIGQUIT（proot 忽略 SIGTERM，manifest.launch.stop.fallback 口径）
+        if (proc != null) {
+            try { android.system.Os.kill((int) pidValue(), android.system.OsConstants.SIGQUIT); } catch (Exception ignore) {}
+            try { proc.destroy(); } catch (Exception ignore) {}
+        }
+        token = null; baseUrl = null;
+        try { prefs(ctx).edit().remove(K_TOKEN).remove(K_PID).apply(); } catch (Exception ignore) {} // v0.5.5 同步清盘
+        writeRuntimeUrlFile(ctx); // vc37：停机 tombstone（面板「进入 DSH」引导「先拉起环境」）
+        // vc53：这里不停看门狗——vc52 分层口径面板生命周期跟 APP 不跟引擎（面板 proot
+        // 仍在服 3091），看门狗继续盯；看门狗线程=daemon，随 APP 进程收口。
+        EngineLog.append(ctx, "engine stopped");
+    }
+
+    private static long pidValue() {
+        try {
+            java.lang.reflect.Field f = proc.getClass().getDeclaredField("pid");
+            f.setAccessible(true);
+            return f.getLong(proc);
+        } catch (Exception e) {
+            return pid;
+        }
+    }
+
+    // ==================== vc52 ①：独立面板 proot（架构分层第一批） ====================
+    // 面板=面板进程生命周期跟 APP 不跟引擎（李浩拍板分层方案）。实现要点：
+    //   ①部署件（宿主视角）：<filesDir>/panel/launcher.py + config.json（assets 逐字对拷，
+    //     copyAssetIfChanged 同长跳过/不同长覆写——装机即更新，rootfs 快照漂移问题不再波及面板）；
+    //   ②proot argv：引擎 argv 减 binds 之外的原样五件套；额外两条文件 bind——
+    //     <filesDir>/panel/launcher.py → rootfs 内 /root/workspace/aiyayi-launcher/launcher.py
+    //     <filesDir>/panel/config.json  → rootfs 内 /root/workspace/aiyayi-launcher/config.json
+    //     （文件 bind 让 guest 内路径照常解析，exec/py_compile 全兼容；bind 覆盖 rootfs 内实体）；
+    //   ③env：AY_SELF_MODE=1（主判据）+ DSH_HOME=/root/.dsh-launch（与引擎一致，config 账本在
+    //     bind 的 config.json）；python 依赖全在 rootfs 镜像内（proot 视角无宿主干扰，零 PYTHONPATH）；
+    //   ④引擎 proot 内的 3091 前缀拉起链保留不拆（proot 网络栈共享、/dev/tcp 探活自然让位，
+    //     自撞由端口占用天然互斥）——单点删链风险后置 vc52.5；
+    //   ⑤本方法失败绝不抛（面板起不来走既有 ②b/⑥取证通道+引擎内前缀链兜底，不挡引擎）。
+    /** vc53 c)：看门狗专用面板重启入口（PanelWatchdog.restartPanel 调）。
+     *  与 startPanel 的差别：跳过 ⓪ 孤儿清场与①部署件重写（看门狗重启前已 reap；
+     *  部署件由 startPanel 原样执行以免绕过装机更新链——此处直接复用 startPanel 全链，
+     *  幂等设计允许重复部署），只包一层"不再嵌套触发看门狗"的语义隔离。 */
+    static boolean startPanelForWatchdog(Context ctx, File rootfs) {
+        return startPanel(ctx, rootfs);
+    }
+
+    private static boolean startPanel(Context ctx, File rootfs) {
+        try {
+            File filesDir = ctx.getFilesDir();
+            File panelDir = new File(filesDir, "panel");
+            panelDir.mkdirs();
+            // ⓪ 孤儿面板清场（生命周期跟 APP 的硬杀补丁）：APP 被 MIUI 硬杀时 proot 不会
+            // 随父进程死（无 pdeathsig）→ 孤儿面板占 3091，下次拉起会撞口/旧代码续命。
+            // 判据=cmdline 含 launcher.py 且 /proc/<pid>/environ 可读且含 AY_SELF_MODE=1
+            // （environ 只有同 uid 可读：DSH-Go 的 3081 宿主面板=别的 uid，读不到自然豁免；
+            // 引擎 proot 内旧前缀链面板=自家 uid 且带 AY_SELF_MODE=1，一并清=分层收口）。
+            reapOrphanPanelProcs(ctx);
+            // ① 部署件落位（assets → <filesDir>/panel/，逐字对拷=装机即更新）
+            GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+            writePanelConfig(new File(panelDir, "config.json"));
+            String filesPath = filesDir.getAbsolutePath();
+            String rootfsPath = rootfs.getAbsolutePath();
+            // ② guest 内 python 探测（与 GuestSetup.verifyPythonLauncher 同款三级）
+            String pyBin = "/opt/python/bin/python3";
+            try { pyBin = GuestSetup.verifyPythonLauncher(rootfs); } catch (Exception ignore) {
+                if (new File(rootfs, "usr/local/bin/python3").isFile()) pyBin = "/usr/local/bin/python3";
+            }
+            // ③ argv：五件套 + 关键 binds + env -i 白名单 + /bin/sh -c
+            List<String> argv = new ArrayList<>();
+            argv.add(filesPath + "/" + RuntimeExtractor.BIN_DIR + "/libproot.so");
+            argv.add("--kill-on-exit");     // 面板生命周期跟 APP：APP 进程死=面板 proot 收口
+            argv.add("--link2symlink");
+            argv.add("--sysvipc");
+            argv.add("-L");
+            argv.add("-0");
+            argv.add("--rootfs=" + rootfsPath);
+            argv.add("--cwd=/root");
+            bind(argv, "/dev");
+            bind(argv, "/dev/urandom:/dev/random");
+            bind(argv, "/proc");
+            bind(argv, "/proc/self/fd:/dev/fd");
+            bind(argv, "/proc/self/fd/0:/dev/stdin");
+            bind(argv, "/proc/self/fd/1:/dev/stdout");
+            bind(argv, "/proc/self/fd/2:/dev/stderr");
+            bind(argv, "/sys");
+            bind(argv, rootfsPath + "/var/lib/dsh-app/empty:/sys/fs/selinux");
+            bind(argv, rootfsPath + "/var/lib/dsh-app/shm:/dev/shm");
+            bind(argv, "/system");
+            bind(argv, "/apex");
+        // selftest 变体（vc58/59 增量参照）：bind 手机存储整层——记忆库/插件热挂载目录
+        // /sdcard/1/dsh 客体直读（12-01 台账五刀之②实测口径）。
+        bind(argv, "/sdcard");
+            // vc52 ①核心：rootfs 外部署件文件 bind 进 guest（挂点=launcher.py 传统位）
+            bind(argv, panelDir.getAbsolutePath() + "/launcher.py:"
+                    + rootfsPath + "/root/workspace/aiyayi-launcher/launcher.py");
+            bind(argv, panelDir.getAbsolutePath() + "/config.json:"
+                    + rootfsPath + "/root/workspace/aiyayi-launcher/config.json");
+            // 账本目录 bind（空目录即可写 guest 视图 /root/.dsh-launch）
+            File ledger = new File(panelDir, "panel-ledger");
+            ledger.mkdirs();
+            bind(argv, ledger.getAbsolutePath() + ":" + rootfsPath + "/root/.dsh-launch");
+            argv.add("/usr/bin/env");
+            argv.add("-i");
+            argv.add("HOME=/root");
+            argv.add("USER=root");
+            argv.add("LOGNAME=root");
+            argv.add("SHELL=/bin/bash");
+            argv.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            argv.add("LANG=C.UTF-8");
+            argv.add("TERM=xterm-256color");
+            argv.add("TMPDIR=/tmp");
+            argv.add("DSH_HOME=/root/.dsh-launch");
+            argv.add("TZ=Asia/Shanghai");
+            argv.add("SSH_CONNECTION=1");
+            argv.add("AY_SELF_MODE=1");
+            argv.add("/bin/sh");
+            argv.add("-c");
+            // vc53【死锁根修·b 拓扑拆分】：面板只管 HTTP，绝不 spawn 引擎。
+            // 依据（解剖报告 2026-11-30T01:48Z + 考古）：vc52 现场 proot ptrace 事件循环
+            // lost-wakeup 死锁（tracer 15877 全线程停摆→tracee 舰队跟随冻死，40+ 分钟
+            // 无自愈），直接扳机=旧引擎 proot 自退后面板 python 经 /api/start(_self_engine_
+            // start) 在面板 proot 内 spawn 引擎 node（"proot→子进程再 fork"的 ptrace 事件
+            // 路径）。考古结论：①修法 a 判死——libproot 5.1.107.102 --help 全参数实测无一
+            // ptrace 开关（机制本体即 ptrace，无参数可绕）；②官方 DSH-Go 已把默认拉起换成
+            // libtawcroot.so（seccomp+SIGSYS 路径翻译，无 ptrace；TawcrootLaunch.kt），但其
+            // 构建链需 NDK+外部 pinned tawc 归档（runtime/tawcroot/build.py），本环境不可得，
+            // vc53 不引入。因此根修落在拓扑：面板 proot 内 python 只跑 launcher.py（HTTP
+            // 管理面），引擎只由 APP 侧 startPanel/start() 独立 proot 链拉起；面板 /api/start
+            // 的 SELF spawn 链同步拆除（launcher.py vc53 配套改动）。附带收益=拓扑不再合并
+            // （3090/3091 各归各 proot，vc52 冻结连带面消除）。
+            argv.add("cd /root/workspace/aiyayi-launcher && exec " + pyBin
+                    + " launcher.py >> launcher.out 2>&1");
+            ProcessBuilder pb = new ProcessBuilder(argv);
+            pb.redirectErrorStream(true);
+            pb.environment().clear();
+            pb.environment().put("PATH", "/system/bin:/system/xbin");
+            pb.environment().put("HOME", filesPath);
+            pb.environment().put("TMPDIR", new File(filesDir, "proot-tmp").getAbsolutePath());
+            pb.environment().put("PROOT_LOADER", filesPath + "/" + RuntimeExtractor.BIN_DIR + "/libproot-loader.so");
+            pb.environment().put("PROOT_TMP_DIR", new File(filesDir, "proot-tmp").getAbsolutePath());
+            pb.environment().put("PROOT_L2S_DIR", rootfsPath + "/root/.l2s");
+            pb.environment().put("LD_LIBRARY_PATH", filesPath + "/" + RuntimeExtractor.BIN_DIR);
+            final Process pp = pb.start();
+            // 排水线程：stdout 进 EngineLog（launcher.out 同时在 guest 内落盘，双取证）
+            final Thread drain = new Thread(new Runnable() { @Override public void run() {
+                try {
+                    java.io.BufferedReader r = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(pp.getInputStream()));
+                    String line;
+                    while ((line = r.readLine()) != null) EngineLog.append(ctx, "[panel] " + line);
+                } catch (Throwable ignore) {}
+            } }, "aiyayi-panel-proot-drain");
+            drain.setDaemon(true);
+            drain.start();
+            // 3s 存活确认（对齐 ②b 口径）
+            Thread.sleep(3000);
+            boolean up = false;
+            try {
+                java.net.Socket s = new java.net.Socket();
+                s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 1500);
+                s.close();
+                up = true;
+            } catch (Exception ignore) {}
+            EngineLog.append(ctx, "[panel] vc53 独立 proot 拉起 " + (up ? "OK（3s TCP 3093 确认）" : "未确认（3093 不通；②b/⑥通道取证）"));
+            // vc53 c)：看门狗生命周期挂钩——拉起确认即启动；未确认也启动（窗口计在途），
+            // 启动失败路径（异常 return false 前）已由 catch 块 notePanelStartFailed 收口。
+            if (up) PanelWatchdog.notePanelUp(ctx);
+            else PanelWatchdog.notePanelStartFailed(ctx);
+            return up;
+        } catch (Throwable t) {
+            EngineLog.append(ctx, "[panel] vc52 独立拉起失败（不挡引擎）: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
+            PanelWatchdog.notePanelStartFailed(ctx); // vc53 c)：失败路径也让看门狗接管判定
+            return false;
+        }
+    }
+
+    /** vc52 ①：清自家 uid 的孤儿面板 python（判据见 startPanel ⓪；只 SIGTERM，非 3080/非他家）。
+     *  vc53 c)：改包内可见——PanelWatchdog.restartPanel 复用同一判据收尸。 */
+    static void reapOrphanPanelProcs(Context ctx) {
+        int killed = 0;
+        try {
+            File procDir = new File("/proc");
+            String[] pids = procDir.list();
+            if (pids == null) return;
+            for (String p : pids) {
+                if (!p.matches("\\d+")) continue;
+                try {
+                    byte[] cb = java.nio.file.Files.readAllBytes(new File("/proc/" + p + "/cmdline").toPath());
+                    String cmd = new String(cb, "UTF-8");
+                    if (!cmd.contains("launcher.py")) continue;
+                    byte[] eb;
+                    try {
+                        eb = java.nio.file.Files.readAllBytes(new File("/proc/" + p + "/environ").toPath());
+                    } catch (Throwable perm) {
+                        continue; // 非自家 uid（如 DSH-Go 的 3081）读不到 environ=豁免，绝不碰
+                    }
+                    if (!new String(eb, "UTF-8").contains("AY_SELF_MODE=1")) continue;
+                    android.system.Os.kill(Integer.parseInt(p), android.system.OsConstants.SIGTERM);
+                    killed++;
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
+        if (killed > 0) {
+            try { Thread.sleep(500); } catch (InterruptedException ie) { }
+            EngineLog.append(ctx, "[panel] 孤儿面板清理: " + killed + " (自家 uid+AY_SELF_MODE 判据)");
+        }
+    }
+
+    /** vc52 ①：面板 config.json 生成（宿主侧 panel/ 目录；键对齐 GuestSetup.deployLauncher）。 */
+    private static void writePanelConfig(File dst) {
+        try {
+            org.json.JSONObject cfg = new org.json.JSONObject();
+            cfg.put("engine_cmd", "");
+            cfg.put("instance_port", ENGINE_PORT);
+            cfg.put("panel_port", Integer.parseInt(GuestSetup.PANEL_PORT));
+            cfg.put("dsh_url", "http://127.0.0.1:" + ENGINE_PORT);
+            cfg.put("exec_enabled", false);
+            cfg.put("env_whitelist", new org.json.JSONArray(
+                    new String[]{"LANG", "PATH", "HOME", "TERM", "TMPDIR", "DSH_HOME"}));
+            cfg.put("env", new org.json.JSONObject());
+            cfg.put("show_official_tab", false);
+            cfg.put("remote_hosts", new org.json.JSONArray());
+            GuestSetup.writeFile(dst, cfg.toString() + "\n", false);
+        } catch (Exception ignore) {}
+    }
+
+    private static long readPidFile(File f) {
+        try {
+            String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8").trim();
+            return Long.parseLong(s.split("\\s+")[0]);
+        } catch (Exception e) { return -1; }
+    }
+
+    private static long pidOf() {
+        // proot 是 argv[0]：Process.pid 无公开 API（API 26 无 Process.pid()），
+        // 反射拿；拿不到靠 stop 链的 pidfile 兜底。
+        return pidValue();
+    }
+
+
+    // ==================== v0.5.11：engine-boot.log 实时 tail ====================
+    // 【李浩问"node 内部的日志能拉出来么"——能】①stdout 逐行喂（v0.5.11 已做，redirectErrorStream
+    // 合流含 stderr）；②本 tailer 对 EngineLog 落盘文件实时 tail（拉起链+历史行双保险），
+    // 文件轮转/暂缺重试（1s 间隔），偏移超文件长自动回末尾。RAW 级进流过 scrub 闸门，
+    // 终端区淡灰显示与绿字事件行视觉区分。
+
+    private static volatile Thread logTailer;
+
+    private static void startLogTailer(final Context ctx) {
+        if (logTailer != null && logTailer.isAlive()) return;
+        logTailer = new Thread(new Runnable() {
+            @Override public void run() {
+                long offset = -1; // -1=首次定位到文件末尾（不回灌历史）
+                java.io.File f = new File(ctx.getFilesDir(), "engine-boot.log");
+                int miss = 0;
+                while (running && miss < 10) {
+                    try {
+                        if (!f.isFile()) { miss++; Thread.sleep(1000); continue; }
+                        long len = f.length();
+                        if (offset < 0 || offset > len) offset = len; // 首挂/轮转回末尾
+                        if (len > offset) {
+                            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+                            raf.seek(offset);
+                            byte[] buf = new byte[(int) (len - offset)];
+                            raf.readFully(buf);
+                            raf.close();
+                            offset = len;
+                            for (String ln : new String(buf, "UTF-8").split("\n")) {
+                                if (!ln.trim().isEmpty()) BootLogFeed.raw(ln);
+                            }
+                        }
+                        miss = 0;
+                    } catch (InterruptedException e) { return; }
+                    catch (Exception e) { miss++; }
+                    try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+                }
+            }
+        }, "aiyayi-boot-tailer");
+        logTailer.setDaemon(true);
+        logTailer.start();
+    }
+
+    private static void stopLogTailer() {
+        Thread t = logTailer;
+        logTailer = null;
+        if (t != null) t.interrupt();
+    }
+
+    // ==================== v0.6.0-alpha/vc33：永续排水线程（pty 读端根修） ====================
+    // 【定罪】v0.5.11 起 token 捕获循环 break（原 :306）后 proc.getInputStream() 无人读：
+    // script 的 pty slave 缓冲 ~4KB 写满后 node 的下一次 stdout 写永久阻塞在 write syscall
+    // → event loop 冻死（TCP listen 不 accept / CPU=0 / 日志静默）。vc32 卡死=此根因
+    // （脱敏平反：SCRUB_ENABLED 旁路与卡死无关，假设检验已结案）。
+    // 【修法】读端与引擎进程同生命周期：token 捕获成功后把 BufferedReader 移交本线程继续读，
+    // 逐行 BootLogFeed.raw（内存流自带 500 行上限；boot-log.jsonl 持续落盘；UI 终端区/
+    // 面板 /api/boot_log 想看再拉——读端与 UI 展示解耦，无背压依赖）。退出条件：stdout
+    // 关闭（proot 链退出）或 stop()/stopQuietly() 显式收尾。绝不 close 读端（close 即断流）。
+    private static volatile Thread drainThread;
+
+    /** token 捕获后移交读端（在 start() 的 token 循环线程上调用，r 由本线程独占移交）。 */
+    private static void handOffDrain(final Context ctx, final BufferedReader r) {
+        if (drainThread != null && drainThread.isAlive()) return; // 理论不达：start() 串行
+        final Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                BootLogFeed.log("INFO", "[drain] 永续排水接管 stdout（读端与引擎同生命周期）");
+                try {
+                    String line;
+                    while (running && (line = r.readLine()) != null) {
+                        BootLogFeed.raw(line);
+                    }
+                } catch (Throwable t2) {
+                    if (running) BootLogFeed.log("INFO", "[drain] 排水读异常收尾: "
+                            + t2.getClass().getSimpleName());
+                }
+                if (running) {
+                    // stdout 关闭=proot 链已退出（非 stop 主动收尾）：状态落地防"假运行"
+                    BootLogFeed.log("INFO", "[drain] 引擎 stdout 已关闭（进程退出），排水线程收尾");
+                    EngineLog.append(ctx, "engine stdout closed (drain end)");
+                    running = false;
+                }
+            }
+        }, "aiyayi-engine-drain");
+        t.setDaemon(true);
+        drainThread = t;
+        t.start();
+    }
+
+    /** 显式收尾：清引用+best-effort interrupt（真退出靠进程死→管道 EOF，interrupt 只是兜底）。 */
+    private static void stopDrain() {
+        Thread t = drainThread;
+        drainThread = null;
+        if (t != null) t.interrupt();
+    }
+
+    private static void stopQuietly() {
+        running = false;
+        stopDrain(); // vc33：读端显式收尾（与引擎进程同生命周期）
+        if (proc != null) {
+            try { android.system.Os.kill((int) pidValue(), android.system.OsConstants.SIGQUIT); } catch (Exception ignore) {}
+            try { proc.destroy(); } catch (Exception ignore) {}
+        }
+        proc = null; pid = -1; token = null; baseUrl = null;
+    }
+
+    public static File rootfsDir(Context ctx) {
+        return new File(ctx.getFilesDir(), RuntimeExtractor.RUNTIME_DIR + "/" + RuntimeExtractor.ROOTFS_DIR);
+    }
+
+    // ==================== vc56 ①【真升级通道】一次性 proot 执行件 ====================
+    // 用途：引擎 npm 升级（node_modules 原子备份→一次性 proot 跑 npm install→版本校验→
+    // 失败回滚）与 vc56 ②整包下载文件的 sha256 校验/备份脚本等 rootfs 内动作。
+    // 架构依据（vc53 死锁根修结论）：面板 proot 内 python 绝不 spawn 引擎/node；npm 动作
+    // 由 APP 侧经独立一次性 proot 执行（拓扑与面板 proot 分离，APP 进程生命周期收口）。
+    // 环境口径与 start() 引擎 argv 同款（env -i 白名单+proot 五件套），但用 /bin/sh -c
+    // 直接执行（不碰 /usr/local/bin/dsh、不写 pidfile、不占 3090）。
+    // 红线自查：目标只指向自家 rootfs 内路径（rootfsDir 下），零宿主写、零 3080/3081/3082。
+
+    /** 一次性 proot 执行结果。 */
+    public static final class ProotResult {
+        public int exitCode = -1;
+        public String output = "";     // stdout+stderr 合流（尾部 8KB）
+        public boolean timedOut = false;
+    }
+
+    /**
+     * 在自家 rootfs 的一次性 proot 里执行 shell 命令（阻塞，可超时）。
+     * @param timeoutMs 超时毫秒；超时后进程组被销毁（proot --kill-on-exit 收口）
+     */
+    public static ProotResult runInProot(Context ctx, String shellCmd, long timeoutMs) throws Exception {
+        File filesDir = ctx.getFilesDir();
+        File rootfs = rootfsDir(ctx);
+        File bin = new File(filesDir, RuntimeExtractor.BIN_DIR);
+        String nativeLib = bin.getAbsolutePath();
+        String rootfsPath = rootfs.getAbsolutePath();
+        String tmp = new File(filesDir, "proot-tmp").getAbsolutePath();
+        tmpDir(tmp);
+        List<String> argv = new ArrayList<>();
+        argv.add(nativeLib + "/libproot.so");
+        argv.add("--kill-on-exit");
+        argv.add("--link2symlink");
+        argv.add("--sysvipc");
+        argv.add("-L");
+        argv.add("-0");
+        argv.add("--rootfs=" + rootfsPath);
+        argv.add("--cwd=/root");
+        bind(argv, "/dev");
+        bind(argv, "/dev/urandom:/dev/random");
+        bind(argv, "/proc");
+        bind(argv, "/proc/self/fd:/dev/fd");
+        bind(argv, "/proc/self/fd/0:/dev/stdin");
+        bind(argv, "/proc/self/fd/1:/dev/stdout");
+        bind(argv, "/proc/self/fd/2:/dev/stderr");
+        bind(argv, "/sys");
+        bind(argv, rootfsPath + "/var/lib/dsh-app/empty:/sys/fs/selinux");
+        bind(argv, rootfsPath + "/var/lib/dsh-app/shm:/dev/shm");
+        bind(argv, "/system");
+        bind(argv, "/apex");
+        // selftest 变体（vc58/59 增量参照）：bind 手机存储整层——记忆库/插件热挂载目录
+        // /sdcard/1/dsh 客体直读（12-01 台账五刀之②实测口径）。
+        bind(argv, "/sdcard");
+        argv.add("/usr/bin/env");
+        argv.add("-i");
+        argv.add("HOME=/root");
+        argv.add("USER=root");
+        argv.add("LOGNAME=root");
+        argv.add("SHELL=/bin/bash");
+        argv.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        argv.add("LANG=C.UTF-8");
+        argv.add("TERM=xterm-256color");
+        argv.add("TMPDIR=/tmp");
+        argv.add("DSH_HOME=/root/.dsh-launch");
+        argv.add("TZ=Asia/Shanghai");
+        argv.add("pnpm_config_registry=https://registry.npmmirror.com/");
+        argv.add("UV_USE_IO_URING=0");
+        argv.add("NARB_DISABLE_NATIVE_CACHE=1");
+        argv.add("NODE_OPTIONS=--dns-result-order=ipv4first");
+        argv.add("SSH_CONNECTION=1");
+        argv.add("/bin/sh");
+        argv.add("-c");
+        argv.add(shellCmd);
+        ProcessBuilder pb = new ProcessBuilder(argv);
+        pb.redirectErrorStream(true);
+        pb.environment().clear();
+        pb.environment().put("PATH", "/system/bin:/system/xbin");
+        pb.environment().put("HOME", filesDir.getAbsolutePath());
+        pb.environment().put("TMPDIR", tmp);
+        pb.environment().put("PROOT_LOADER", nativeLib + "/libproot-loader.so");
+        pb.environment().put("PROOT_TMP_DIR", tmp);
+        pb.environment().put("PROOT_L2S_DIR", rootfsPath + "/root/.l2s");
+        pb.environment().put("LD_LIBRARY_PATH", nativeLib);
+        ProotResult r = new ProotResult();
+        Process p = pb.start();
+        StringBuilder out = new StringBuilder();
+        java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(p.getInputStream()));
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        // vc58 ②：超时旗（AtomicBoolean 跨 drain/主线程共享，匿名类只吃 final）
+        final java.util.concurrent.atomic.AtomicBoolean timedOutFlag =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        final Process pF = p;
+        final java.io.BufferedReader brF = br;
+        final StringBuilder outF = out;
+        Thread drain = new Thread(new Runnable() { @Override public void run() {
+            try {
+                String line;
+                // vc58 ②：逐行循环内不间断查超时——一旦过 deadline 立即走强杀收尾，
+                // 绝不信 readLine()（管道有数据就永远不返回=vc57 静默挂死的同型竞态）。
+                while ((line = brF.readLine()) != null) {
+                    synchronized (outF) {
+                        if (outF.length() > 16_000) outF.delete(0, outF.length() - 8_000);
+                        outF.append(line).append('\n');
+                    }
+                    if (!timedOutFlag.get() && System.currentTimeMillis() >= deadline) {
+                        finishProotTimeout(ctx, pF, r, deadline);
+                        timedOutFlag.set(true);
+                    }
+                }
+            } catch (Throwable ignore) {}
+        } }, "vc56-proot-drain");
+        drain.setDaemon(true);
+        drain.start();
+        boolean done = false;
+        long nextProgressLog = System.currentTimeMillis() + 30_000;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                r.exitCode = p.exitValue();
+                done = true;
+                break;
+            } catch (IllegalThreadStateException still) {
+                if (System.currentTimeMillis() >= nextProgressLog) { // vc58 ②：挂死必留痕
+                    EngineLog.append(ctx, "[vc58] runInProot 进行中已 "
+                            + ((System.currentTimeMillis() - deadline + timeoutMs) / 1000)
+                            + "s（tail: " + tail(synchronizedOutput(out), 120).replace('\n', ' ') + "）");
+                    nextProgressLog = System.currentTimeMillis() + 30_000;
+                }
+                try { Thread.sleep(300); } catch (InterruptedException ie) { break; }
+            }
+        }
+        if (!done && !timedOutFlag.get()) {
+            // vc58 ②：强杀收尾（层层加码）+ join 带时限——绝不无界 waitFor。
+            // vc57 静默挂死真身=proot ptrace 冻结时 SIGTERM 杀不动 + waitFor() 无界阻塞，
+            // 超时日志没来得及输出线程已永挂。现在：finishProotTimeout 产出日志后才收线程。
+            finishProotTimeout(ctx, p, r, deadline);
+            timedOutFlag.set(true);
+        }
+        drain.join(4000);
+        synchronized (out) { r.output = out.toString(); }
+        return r;
+    }
+
+    /** vc58 ②：一次性 proot 超时强杀收尾（层层加码+每步日志，绝不阻塞不抛）。
+     *  幂等：r.timedOut 已真=重复调用直接补日志收尾，不重复发信号。 */
+    private static void finishProotTimeout(Context ctx, Process p, ProotResult r, long deadline) {
+        long waited = System.currentTimeMillis() - (deadline - 1);
+        if (!r.timedOut) {
+            r.timedOut = true;
+            try { p.destroy(); } catch (Exception ignore) {}                       // SIGTERM
+        }
+        for (int i = 0; i < 5 && procAlive(p); i++) {   // destroy 不保证同步生效，短轮询
+            try { Thread.sleep(200); } catch (InterruptedException ie) { break; }
+        }
+        if (procAlive(p)) { try { p.destroyForcibly(); } catch (Exception ignore) {} } // SIGKILL
+        if (procAlive(p)) { // 兜底：反射取 pid 直接 kill -9（ProcessImpl 是隐藏 API，
+            // android.jar 无引用——经 getClass() 运行时类反射够得着）
+            try {
+                java.lang.reflect.Field f = p.getClass().getDeclaredField("pid");
+                f.setAccessible(true);
+                android.system.Os.kill((int) f.getLong(p), android.system.OsConstants.SIGKILL);
+            } catch (Throwable ignore) {}
+        }
+        EngineLog.append(ctx, "[vc58] runInProot 超时强杀完成（耗时≥" + (waited / 1000)
+                + "s，进程" + (procAlive(p) ? "仍存活（孤儿，交给拉起前 reapOrphanProots 收尸）" : "已终止")
+                + "）——vc57 挂死修复验证点");
+    }
+
+    /** vc58 ②：进程是否仍活着（exitValue 可取=已退出）。 */
+    private static boolean procAlive(Process p) {
+        try { p.exitValue(); return false; } catch (IllegalThreadStateException alive) { return true; }
+    }
+
+    private static String synchronizedOutput(StringBuilder out) {
+        synchronized (out) { return out.toString(); }
+    }
+
+    // ==================== vc13 fix9：rename 悬案修复四件套帮手 ====================
+    // 背景（12-03 15:04 挂账）：三轮升级+一次快修全死在 File.renameTo(node_modules↔
+    // .vc56-backup)，报错只有布尔没有 errno——收尸日志根本不存在（"见前置收尸日志"是空话）。
+    // 70% 主嫌=java.io renameTo 对 app 私有目录 rootfs/opt/dsh（FUSE/bind 挂载点内）跨挂载
+    // 受限或 SELinux 约束；次嫌=EBUSY 句柄占用。本批四刀：①errno 透出 ②升级窗隔离
+    // ③退避重试 ④开窗前收尸。只改"换目录"这一条链，不动 npm/停启链。
+
+    /**
+     * ①errno 透出：os.rename 直通（同分区原子），失败抛 ErrnoException——
+     * errno 数值+错误消息完整带出，不再被 boolean 吞掉。errno 数值表：2=ENOENT
+     * （源/目标缺失）、13=EACCES（SELinux/权限）、16=EBUSY、17=EEXIST（目标非空，
+     * 跨挂载 rename 的典型报法——由内核把 EXDEV 翻成 EEXIST/ENOTEMPTY）、18=EXDEV
+     * （跨文件系统，bind/FUSE 挂载点边界）、39=ENOTEMPTY。
+     */
+    private static void osRename(File src, File dst) throws Exception {
+        try {
+            android.system.Os.rename(src.getAbsolutePath(), dst.getAbsolutePath());
+        } catch (android.system.ErrnoException e) {
+            throw new Exception("rename errno=" + e.errno
+                    + " (" + e.getMessage() + ") src=" + src.getAbsolutePath()
+                    + " dst=" + dst.getAbsolutePath());
+        }
+    }
+
+    /**
+     * ①+③：rename with errno 透出 + 退避重试（1s/3s/6s/10s，共 5 次尝试）。
+     * r11 版只 sleep 1s 重试一次，对"面板 proot 退出句柄释放"窗口不够。EBUSY 类
+     * 句柄占用通常在秒级释放，分段退避给足窗口；EEXIST/EXDEV 类挂载边界错误重试
+     * 也救不了（恒定失败），靠日志 errno 定性（这正是①的使命）。
+     */
+    private static void renameWithBackoff(Context ctx, String tag, File src, File dst) throws Exception {
+        final long[] BACKOFF_MS = {1000L, 3000L, 6000L, 10000L};
+        Exception last = null;
+        for (int attempt = 1; attempt <= BACKOFF_MS.length + 1; attempt++) {
+            try {
+                osRename(src, dst);
+                if (attempt > 1) BootLogFeed.log("INFO", "[vc13] " + tag + " rename 第 " + attempt + " 次成功（前次失败已退避重试）");
+                return;
+            } catch (Exception e) {
+                last = e;
+                String detail = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                if (attempt <= BACKOFF_MS.length) {
+                    long wait = BACKOFF_MS[attempt - 1];
+                    BootLogFeed.log("WARN", "[vc13] " + tag + " rename 失败（第 " + attempt + "/"
+                            + (BACKOFF_MS.length + 1) + " 次）：" + detail + " —— 退避 " + wait + "ms 后重试");
+                    try { Thread.sleep(wait); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new Exception(tag + " rename 重试被中断：" + detail);
+                    }
+                }
+            }
+        }
+        throw new Exception(tag + " rename 五连败（1s/3s/6s/10s 退避后仍败）：" + last.getMessage());
+    }
+
+    /**
+     * ④开窗前收尸：对 node_modules 半残与 .vc56-backup 残留做检查+清理+逐字日志。
+     * r11 已有"备份在场→rmrf 清场"，但 rmrf 静默吞错、且不查 nm 半残（既非目录也
+     * 非不存在=半残文件/怪形态，rename 目标非空必败）。本函数四种现场全量如实报：
+     *   backup无+nm目录=干净（常态）；backup在=上轮失败孤儿，rmrfChecked 清（逐字报错）；
+     *   nm半残=报警照走（rename 换入即修复）；双目录同在=最危险（rename 必 EEXIST），
+     *   rmrfChecked 备份清场后照走。
+     */
+    private static void preUpgradeSweep(Context ctx, File nm, File backup) throws Exception {
+        boolean nmDir = nm.isDirectory();
+        boolean nmExist = nm.exists();
+        boolean bkDir = backup.isDirectory();
+        boolean bkExist = backup.exists();
+        BootLogFeed.log("INFO", "[vc13] 开窗前收尸检查：node_modules(dir=" + nmDir + ",exist=" + nmExist
+                + ") backup(dir=" + bkDir + ",exist=" + bkExist + ")");
+        if (nmExist && !nmDir) {
+            BootLogFeed.log("WARN", "[vc13] node_modules 半残（存在但非目录=上轮半途残骸）——rename 换入即覆盖，继续");
+        }
+        if (bkExist) {
+            BootLogFeed.stage("[vc13] 残留备份收尸 node_modules.vc56-backup（rmrfChecked 逐字报错）");
+            try {
+                RuntimeExtractor.rmrf(backup);
+            } catch (Throwable t) {
+                throw new Exception("[vc13] 残留备份收尸失败：" + t.getClass().getSimpleName()
+                        + ": " + t.getMessage() + " —— 上轮进程句柄可能仍占，人工处理 " + backup.getAbsolutePath());
+            }
+            if (backup.exists()) {
+                throw new Exception("[vc13] 残留备份 rmrf 后仍在（delete 全静默失败，多见句柄占用/SELinux）——拒绝继续 "
+                        + backup.getAbsolutePath());
+            }
+            BootLogFeed.ok("[vc13] 残留备份已清（rmrfChecked 过，932M 级占坑归还）");
+        }
+    }
+
+    /**
+     * ②升级窗隔离：停 3093 面板 proot（自家 uid 同窗句柄的最大嫌疑源）。
+     * reapOrphanPanelProcs 判据=cmdline 含 launcher.py 且 environ 含 AY_SELF_MODE=1
+     * （只 SIGTERM 自家面板，3081 宿主面板别的 uid 天然豁免）。面板死了看门狗
+     * decide() 走"进程消失=SKIP"分支不会中途拉回（PanelWatchdog 现行判定核语义）。
+     * 升级窗收口后由 EngineManager.start() 的 panelBoot 并行线程自动带回来。
+     */
+    private static void quarantinePanelForUpgrade(Context ctx) {
+        try {
+            BootLogFeed.stage("[vc13] 升级窗隔离：停 3093 面板 proot（同 uid 句柄占用嫌疑源）");
+            reapOrphanPanelProcs(ctx);
+            // 补刀确认：SIGTERM 后最多等 4s 让 proot 收口（含 python 子进程退出）
+            long deadline = System.currentTimeMillis() + 4000L;
+            while (System.currentTimeMillis() < deadline && panelProcAliveQuick()) {
+                try { Thread.sleep(400); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            }
+            if (panelProcAliveQuick()) {
+                // 还活着=SIGTERM 没收口（proot 容忍 SIGTERM 的形态），升级窗强杀
+                BootLogFeed.log("WARN", "[vc13] 面板 SIGTERM 4s 未收口，升级窗内强杀（SIGKILL，自家 uid 判据同）");
+                forceKillPanelSelfMode();
+            } else {
+                BootLogFeed.ok("[vc13] 面板 proot 已隔离（引擎重拉时 startPanel 并行链自动带回）");
+            }
+        } catch (Throwable t) {
+            // 隔离失败不挡升级（面板本就不该占 node_modules 句柄，隔离是排嫌疑）——如实报
+            BootLogFeed.log("WARN", "[vc13] 面板隔离跳过：" + t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : ": " + t.getMessage()));
+        }
+    }
+
+    /** 面板进程存活快查（reapOrphanPanelProcs 同判据：launcher.py cmdline+AY_SELF_MODE=1）。 */
+    private static boolean panelProcAliveQuick() {
+        try {
+            String[] pids = new File("/proc").list();
+            if (pids == null) return false;
+            for (String p : pids) {
+                if (!p.matches("\\d+")) continue;
+                try {
+                    byte[] cb = java.nio.file.Files.readAllBytes(new File("/proc/" + p + "/cmdline").toPath());
+                    if (!new String(cb, "UTF-8").contains("launcher.py")) continue;
+                    byte[] eb;
+                    try { eb = java.nio.file.Files.readAllBytes(new File("/proc/" + p + "/environ").toPath()); }
+                    catch (Throwable perm) { continue; } // 非自家 uid=豁免（如 3081）
+                    if (new String(eb, "UTF-8").contains("AY_SELF_MODE=1")) return true;
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
+        return false;
+    }
+
+    /** SIGKILL 收尾（panelProcAliveQuick 同判据；只碰自家 AY_SELF_MODE 面板）。 */
+    private static void forceKillPanelSelfMode() {
+        try {
+            String[] pids = new File("/proc").list();
+            if (pids == null) return;
+            for (String p : pids) {
+                if (!p.matches("\\d+")) continue;
+                try {
+                    byte[] cb = java.nio.file.Files.readAllBytes(new File("/proc/" + p + "/cmdline").toPath());
+                    if (!new String(cb, "UTF-8").contains("launcher.py")) continue;
+                    byte[] eb;
+                    try { eb = java.nio.file.Files.readAllBytes(new File("/proc/" + p + "/environ").toPath()); }
+                    catch (Throwable perm) { continue; }
+                    if (new String(eb, "UTF-8").contains("AY_SELF_MODE=1")) {
+                        android.system.Os.kill(Integer.parseInt(p), android.system.OsConstants.SIGKILL);
+                    }
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    /**
+     * vc13 fix9：npm in-place 升级/还原公共链——"四件套换目录"单点实现。
+     * 调用前提：升级暂停窗已由外层（upgradeEngineNpm/rollbackNodeModules）开好。
+     * 顺序（r11 第八场验尸修订+本批四刀）：②面板隔离 → ④开窗前收尸 → [①停引擎]
+     * → ①+③ rename with errno+退避（forward=备份向，reverse=还原向）。
+     * 任意 rename 失败的异常消息直接含 errno 数值+路径（①的使命：下次再败，
+     * 一行日志定罪，不再盲修）。
+     *
+     * @param forward true=node_modules → .vc56-backup（升级备份向）；false=反向（还原向）
+     * @param stopEngineFirst true=换目录前先停引擎（升级备份向）；false=引擎已死不重复停（还原向）
+     */
+    private static void upgradeInPlace(Context ctx, File nm, File backup,
+                                       String tag, boolean forward, boolean stopEngineFirst) throws Exception {
+        // ②升级窗隔离（3093 面板 proot=同 uid 句柄最大嫌疑）
+        quarantinePanelForUpgrade(ctx);
+        // ④开窗前收尸（残留备份+半残检查，逐字日志）
+        preUpgradeSweep(ctx, nm, backup);
+        if (stopEngineFirst && isRunning()) {
+            BootLogFeed.stage("停引擎（npm 升级前置）");
+            stop(ctx);
+            try { Thread.sleep(1500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+        }
+        File src = forward ? nm : backup;
+        File dst = forward ? backup : nm;
+        String desc = forward ? "node_modules → node_modules.vc56-backup（备份向）"
+                              : "node_modules.vc56-backup → node_modules（还原向）";
+        // ①+③：errno 透出 + 分段退避（1s/3s/6s/10s）
+        renameWithBackoff(ctx, tag, src, dst);
+        BootLogFeed.ok("[vc13] " + tag + " 换目录完成：" + desc + "（os.rename 原子）");
+    }
+
+    /**
+     * vc56 ①：引擎 npm in-place 升级（APP 侧执行件——线上源真升级的核心链）。
+     * 流程：停引擎 → node_modules 原子 rename 备份 → 一次性 proot 跑 npm install 定版
+     * → package.json 版本校验 → 成功重拉/失败自动回滚（备份 rename 回来）。
+     * vc57 热修：引擎目录 opt/dsh2-engine→opt/dsh——launcher rootfs 引擎实包在 /opt/dsh
+     * （dsh shim + launcher.py SELF_MODE ENGINE_DIR 同口径），不改会死在「引擎目录异常」。
+     * @param target 目标版本（x.y.z[-prerelease]）；调用方已做 engines 预检
+     * @return 失败时抛异常（消息含 npm 输出尾部，供 boot_log 取证）
+     */
+    // ==================== vc58 ①：升级暂停窗（孤儿清理豁免） ====================
+    // vc57 案：19:27:50 拉起链前置 reapOrphanProots 疑似误杀 npm 升级 proot（时间窗吻合，
+    // FINDINGS 嫌疑高未定罪）。修法=动作侧豁免：upgradeEngineNpm 全程开"暂停窗"
+    // （20min 兜底 > npm 600s 超时；finally 必关），窗口内 reapOrphanProots 直接跳过。
+    // 为什么不用 pid 白名单：npm proot 的 pid 只在升级线程手里，ps 扫描判归属竞态多；
+    // 时间窗是全链互斥的粗护栏（升级时本就不该并发拉起，UI 侧另有 envUpgrading 挡）。
+    static volatile long UPGRADE_PAUSE_UNTIL = 0L;   // >0=窗口内（epoch ms），0=常态
+
+    public static void upgradeEngineNpm(Context ctx, File rootfs, String target) throws Exception {
+        File engineDir = new File(rootfs, "opt/dsh");
+        File nm = new File(engineDir, "node_modules");
+        File backup = new File(engineDir, "node_modules.vc56-backup");
+        EngineLog.append(ctx, "[vc56] 引擎 npm 升级开始 target=" + target
+                + " engineDir=" + engineDir.getAbsolutePath());
+        if (!engineDir.isDirectory() || !new File(engineDir, "package.json").isFile()) {
+            throw new Exception("引擎目录异常（/opt/dsh 无 package.json）——rootfs 资产不完整，拒绝升级");
+        }
+        // vc58 ①：开窗（20min 兜底 > npm 600s 超时；成败 finally 都收窗）
+        UPGRADE_PAUSE_UNTIL = System.currentTimeMillis() + 20 * 60_000L;
+        EngineLog.append(ctx, "[vc58] 升级暂停窗开启（拉起前孤儿清理豁免，20min 兜底）");
+        try {
+            // vc13 ②④：面板隔离+收尸 → 停引擎 → 备份向 rename（errno+退避）
+            upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
+            // ③ 一次性 proot 跑 npm install（定版，npmmirror 源——手机直连国内镜像）
+            BootLogFeed.stage("npm install @deepseek-ai/dsh@" + target + "（一次性 proot）");
+            ProotResult r = runInProot(ctx,
+                    "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1",
+                    600_000);
+            if (r.timedOut) throw new Exception("npm install 超时（600s）——网络慢/镜像抖动，已中止");
+            // ④ 版本校验（package.json 实读，不信 npm 退出码）
+            File pkg = new File(nm, "@deepseek-ai/dsh/package.json");
+            String got = null;
+            try {
+                org.json.JSONObject j = new org.json.JSONObject(
+                        new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+                got = j.optString("version", null);
+            } catch (Exception ignore) {}
+            if (!target.equals(got)) {
+                throw new Exception("npm install 后版本校验失败：expect=" + target + " got=" + got
+                        + "（npm 输出尾: " + tail(r.output, 400) + "）");
+            }
+            // ⑤ 成功：备份清理 + 账本落盘
+            rmrfQuiet(backup);
+            NpmLedger.write(ctx, target, null);
+            EngineLog.append(ctx, "[vc56] 引擎 npm 升级完成 " + target);
+            BootLogFeed.ok("[vc56] 引擎 npm 升级完成 " + target + "（版本校验过）");
+        } catch (Exception e) {
+            // 回滚：备份 rename 回来（原子、秒级）
+            BootLogFeed.fail("[vc56] 升级失败，自动回滚: " + e.getMessage());
+            if (backup.isDirectory()) {
+                try {
+                    rollbackSwap(ctx, nm, backup);
+                    EngineLog.append(ctx, "[vc56] 已回滚 node_modules（旧版 " + oldVersionFromBackup(ctx) + "）");
+                    BootLogFeed.ok("[vc56] 已回滚到旧版引擎（node_modules 原子还原）");
+                } catch (Throwable re) {
+                    String rd = (re.getMessage() == null ? re.getClass().getSimpleName() : re.getMessage());
+                    EngineLog.append(ctx, "[vc56] 回滚 rename 失败！" + rd + " —— 备份在 node_modules.vc56-backup（人工处理）");
+                    BootLogFeed.fail("[vc56] 回滚 rename 失败：" + rd + " —— 备份保留在 /opt/dsh/node_modules.vc56-backup");
+                }
+            }
+            throw e;
+        } finally {
+            UPGRADE_PAUSE_UNTIL = 0L;
+            EngineLog.append(ctx, "[vc58] 升级暂停窗关闭（孤儿清理恢复常态）");
+        }
+    }
+
+    /**
+     * vc13 fix9：还原向换目录（升级失败回滚用）。与 preUpgradeSweep 的方向性区别：
+     * 这里 node_modules 是"目标清位"（半装残骸必须删，rename 到非空目录=EEXIST/ENOTEMPTY
+     * 必败——11:20 快修"双目录在场却 rename 失败"的最简解释），backup 是"还原源"绝不动。
+     * rmrfChecked 口径：删除失败带路径逐字报错，不静默。
+     */
+    private static void rollbackSwap(Context ctx, File nm, File backup) throws Exception {
+        if (nm.exists()) {
+            BootLogFeed.stage("[vc13] 回滚清位：移除半装 node_modules 残骸（rmrfChecked）");
+            try {
+                RuntimeExtractor.rmrf(nm);
+            } catch (Throwable t) {
+                throw new Exception("[vc13] node_modules 清位失败：" + t.getClass().getSimpleName()
+                        + ": " + t.getMessage() + " —— " + nm.getAbsolutePath());
+            }
+            if (nm.exists()) {
+                throw new Exception("[vc13] node_modules 清位后仍在（delete 全静默失败，多见句柄占用/SELinux）——拒绝继续 "
+                        + nm.getAbsolutePath());
+            }
+            BootLogFeed.ok("[vc13] 半装残骸已清位");
+        }
+        // ①+③：errno 透出 + 分段退避（backup → nm 还原向）
+        renameWithBackoff(ctx, "升级回滚", backup, nm);
+    }
+
+    /** 旧版本号取证（回滚后写账本用；读不到返回 null）。 */
+    private static String oldVersionFromBackup(Context ctx) {
+        try {
+            File pkg = new File(rootfsDir(ctx), "opt/dsh/node_modules/@deepseek-ai/dsh/package.json");
+            org.json.JSONObject j = new org.json.JSONObject(
+                    new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+            return j.optString("version", null);
+        } catch (Exception e) { return null; }
+    }
+
+    /**
+     * vc58 ④【快修通道】node_modules.vc56-backup 原子还原（vc57 升级挂死现场专用）。
+     * 现场：vc57 升级把 node_modules rename 成备份后挂死在 npm install，引擎 3090 死于
+     * ERR_MODULE_NOT_FOUND。本方法=把备份 rename 回 node_modules（引擎回 rc.1 起活），
+     * APP 自身文件权限直达，零 proot 零宿主干预。幂等三态：备份在=还原；nm 在+备份无=
+     * 幂等回 true；双无=rootfs 资产残缺回 false（如实报，不猜）。
+     * @param ctx 环境上下文（日志+停引擎）
+     * @return true=已还原或本就完整；false=双目录皆无（资产残缺，需走整包重解包）
+     */
+    public static boolean rollbackNodeModules(Context ctx) {
+        File engineDir = new File(rootfsDir(ctx), "opt/dsh");
+        File nm = new File(engineDir, "node_modules");
+        File backup = new File(engineDir, "node_modules.vc56-backup");
+        EngineLog.append(ctx, "[vc58] 快修通道：node_modules 备份还原检查（backup="
+                + backup.isDirectory() + ", nm=" + nm.isDirectory() + "）");
+        if (!backup.isDirectory()) {
+            if (nm.isDirectory()) {
+                EngineLog.append(ctx, "[vc58] node_modules 在位，无需还原（幂等）");
+                return true;
+            }
+            EngineLog.append(ctx, "[vc58] 备份与 node_modules 皆缺——资产残缺，需整包重解包（aiyayi://env-upgrade）");
+            return false;
+        }
+        // vc13 fix9：还原向也走四件套链（开暂停窗→面板隔离→①errno+③退避 rename；
+        // 收尸方向=rollbackSwap：nm 残骸清位、backup 是还原源绝不动）。
+        UPGRADE_PAUSE_UNTIL = System.currentTimeMillis() + 20 * 60_000L;
+        EngineLog.append(ctx, "[vc58] 升级暂停窗开启（快修还原向，20min 兜底）");
+        try {
+            // vc13 ②：快修还原向同样隔离面板 proot（11:20 快修 rename 失败案同嫌）
+            quarantinePanelForUpgrade(ctx);
+            // 换文件前先停引擎（node 活着时换 lib/bin.js 是事故源；stop 对死引擎幂等）
+            if (isRunning()) {
+                BootLogFeed.stage("停引擎（快修还原前置）");
+                stop(ctx);
+                try { Thread.sleep(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            }
+            rollbackSwap(ctx, nm, backup);
+        } catch (Exception e) {
+            String d = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            EngineLog.append(ctx, "[vc58] 还原失败！" + d + " —— 备份保留在 node_modules.vc56-backup");
+            BootLogFeed.fail("[vc58] 快修 rename 失败：" + d + " —— 备份仍在 /opt/dsh/node_modules.vc56-backup");
+            return false;
+        } finally {
+            UPGRADE_PAUSE_UNTIL = 0L;
+            EngineLog.append(ctx, "[vc58] 升级暂停窗关闭（快修还原向，孤儿清理恢复常态）");
+        }
+        EngineLog.append(ctx, "[vc58] node_modules 已还原（引擎回旧版起活，账本不动）");
+        BootLogFeed.ok("[vc58] 快修完成：node_modules 原子还原（os.rename errno+退避链，回旧版 rc.1）");
+        return true;
+    }
+
+    private static void rmrfQuiet(File f) {
+        try { RuntimeExtractor.rmrf(f); } catch (Throwable ignore) {}
+    }
+
+    private static String tail(String s, int n) {
+        if (s == null) return "";
+        return s.length() <= n ? s : s.substring(s.length() - n);
+    }
+
+    // ==================== vc56 ①：npm 升级账本（engine-npm-upgrade.json） ====================
+    // 三落点对齐 EnvLedger 惯例（主=rootfs 内 DSH_HOME 经 panel-ledger bind 供面板读，
+    // 次=/sdcard 巡检位，备份=app-specific external）。只含版本号与时间戳，无敏感值。
+    public static final class NpmLedger {
+        static void write(android.content.Context ctx, String engineVersion, String note) {
+            org.json.JSONObject o = new org.json.JSONObject();
+            try {
+                o.put("engine_version", engineVersion == null ? "" : engineVersion);
+                o.put("note", note == null ? "" : note);
+                o.put("ts", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date()));
+            } catch (Exception ignore) {}
+            String data = o.toString() + "\n";
+            byte[] b;
+            try { b = data.getBytes("UTF-8"); } catch (Exception e) { return; }
+            try {
+                java.io.File dir = new java.io.File(ctx.getFilesDir(),
+                        "runtime/rootfs/root/.dsh-launch");
+                if (dir.isDirectory() || dir.mkdirs()) {
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(dir, "engine-npm-upgrade.json"));
+                    fo.write(b);
+                    fo.close();
+                }
+            } catch (Throwable ignore) {}
+            try {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                        new java.io.File("/sdcard/1/dsh/engine-npm-upgrade-selftest.json"));
+                fo.write(b);
+                fo.close();
+            } catch (Throwable ignore) {}
+            try {
+                java.io.File ext = ctx.getExternalFilesDir(null);
+                if (ext != null) {
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(ext, "engine-npm-upgrade.json"));
+                    fo.write(b);
+                    fo.close();
+                }
+            } catch (Throwable ignore) {}
+        }
+    }
+
+    // ==================== vc54 ②：引擎换代资产探测（"检查更新引擎"的上游口径） ====================
+    // 上游源定案：0.6.x 时代 rootfs 资产住 DSH-Go APK（RuntimeExtractor 从对方 base.apk
+    // 读 assets/runtime/*，自家 APK assets 只带面板部署件）——"新资产"=DSH-Go 升级带来
+    // 的新 manifest/runtimeVersion。探测=只读对方 base.apk 的 manifest.json（ZipFile，
+    // 公开构建物 other 可读，DSH-Go 数据目录零接触=v0.5.0 定案红线）。换代执行链在
+    // MainActivity.handleEnvUpgradeLink（RuntimeExtractor 重解包+MigImporter 迁移重放）。
+
+    /** 换代资产探测结果（只读，无动作）。 */
+    public static final class AssetInfo {
+        public boolean available;       // 上游 manifest 可读
+        public String localVersion;     // 盘上 rootfs.version（null=未装/损坏）
+        public String upstreamVersion;  // 上游 manifest.runtimeVersion（null=读不到）
+        public String upstreamApkVer;   // 上游 APK versionName
+        public boolean upgradePending;  // 双版本齐全且不等=待部署
+        public String error = "";
+    }
+
+    /** 探测换代资产：盘上版本 vs DSH-Go APK 内 manifest 版本（纯只读对比，零动作）。 */
+    public static AssetInfo engineAssetInfo(Context ctx) {
+        AssetInfo a = new AssetInfo();
+        a.localVersion = RuntimeExtractor.installedVersion(ctx.getFilesDir());
+        DshGoLocator.Info dsh = DshGoLocator.probe(ctx);
+        if (dsh.installed && dsh.runtimeVersion != null) {
+            a.available = true;
+            a.upstreamVersion = dsh.runtimeVersion;
+            a.upstreamApkVer = dsh.versionName;
+        } else {
+            a.error = dsh.error == null ? "DSH-Go manifest 不可读" : dsh.error;
+        }
+        a.upgradePending = a.available && a.localVersion != null
+                && !a.localVersion.equals(a.upstreamVersion);
+        return a;
+    }
+
+    private static void bind(List<String> argv, String spec) {
+        argv.add("-b");
+        argv.add(spec);
+    }
+
+    private static void tmpDir(String path) {
+        File d = new File(path);
+        d.mkdirs();
+        try { d.setExecutable(true, false); d.setWritable(true, false); } catch (Exception ignore) {}
+    }
+}

@@ -8,7 +8,7 @@ import android.content.Intent;
 public class ConfirmReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        if ("com.aiyayi.launcher.CONFIRM".equals(intent == null ? null : intent.getAction())) {
+        if ("com.aiyayi.yayiselftest.CONFIRM".equals(intent == null ? null : intent.getAction())) {
             ConfirmGate.answer(intent.getBooleanExtra("answer", false));
         }
     }

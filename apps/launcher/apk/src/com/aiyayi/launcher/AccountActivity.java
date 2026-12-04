@@ -547,7 +547,7 @@ public class AccountActivity extends Activity {
         new Thread(new Runnable() { @Override public void run() {
             try {
                 java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                        new java.net.URL("http://127.0.0.1:3091/api/config").openConnection();
+                        new java.net.URL("http://127.0.0.1:3093/api/config").openConnection();
                 c.setConnectTimeout(2500);
                 c.setReadTimeout(4000);
                 c.setRequestMethod("POST");

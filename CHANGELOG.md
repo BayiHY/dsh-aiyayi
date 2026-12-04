@@ -5,6 +5,12 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## Unreleased（1.27.1-alpha.0，本地迭代：门牌修正 + 开发环）
+- **`engine_whoami` 的 engine/dsh 字段换上"本会话真源"优先链**（修掉两个设计缝）。此前 engine 只读 `/sdcard/1/dsh/runtime-url.json`（APP 受管 3090 的名牌），dsh 只读 `$DSH_HOME/env-version.json`——在自测壳引擎等"名牌写的是别的引擎、env-version 不存在"的环境里，两字段双双失真。现在：**engine** 优先解析 `DSH_WEB_URL` 的端口（本会话引擎亲自注入的伺服地址），未设/解析不出再落回名牌文件链路（1.27.0 逻辑保留）；**dsh** 优先读 `DSH_INSTALL_DIR` 自身及其向上逐级（最多 4 级）的 package.json（包根直读命中现役布局、包内深处也能兜到宿主引擎根），读不到再落回 `env-version.json` 链路。返回值新增 `engineFrom`（dsh_web_url/nameplate）与 `dshFrom`（install_pkg/env_version）来源标记，detail 人话里同步标注来源；环境变量全缺时行为与 1.27.0 完全一致（向后兼容）。名牌文件里的 token/url 照旧一个字节不外带。
+- 新增 `test/whoami-local.test.mjs` 本地测试台（7 用例，脱离引擎直接 `node --test` 可跑）：三场景环境注入（实况复刻 / 名牌兜底 / 全缺不炸）+ 新纯函数四态 + 旧 API 兼容 + token 隔离回归。
+- 新增 `sync-plugin.mjs`：源码仓→profile 装位文件级同步工具（dry-run diff → 逐文件 .bak-时间戳 备份覆盖 → 复 diff 应为零 → import 冒烟；同步集合=npm files 白名单展开+package.json，test/ 永不进装位）。
+- **实弹验证修正**（1.27.1-alpha.0 同版追加）：env 优先链在引擎主进程落空——DSH_WEB_URL/DSH_INSTALL_DIR 只注入会话子进程，引擎主进程 environ 只有 DSH_HOME（doorplate-audit 2026-12-04 坐实），实报 engine=3090（名牌）/dsh=不可得。补第三级：读本进程 `/proc/self/cmdline`（null 分隔解析）提取 `--port` 与 bin.js 路径里的引擎目录——engine 优先链变 DSH_WEB_URL → cmdline → 名牌，dsh 候选链变 DSH_INSTALL_DIR → cmdline 引擎目录 → env-version，from 标记加 `cmdline`。测试台补引擎主进程模拟等 4 用例（读 /proc/self/cmdline 抽成可注入函数）。
+
 ## 1.27.0（2026-12-03）
 - **修复迁移指路落点错位：读指针支持双路径回退**。mig-pack 迁移工具曾把 location.json 落在 `$DSH_HOME/aiyayi/`，而读指针只认主路径 `~/.dsh/aiyayi/location.json`——迁移后指路永不生效（seed-tracer 取证定性）。现在读指针按候选序列走：先主路径（现役口径），**不存在**才尝试副路径（`$DSH_HOME/aiyayi/location.json`，DSH_HOME 取环境变量、未设则无此候选），两处都没有再走 AIYAYI_HOME/内置默认。**只加读路径，写入仍按现役口径只落主路径**（不影响已稳定环境的布局）；主路径存在但坏时不静默跳副路径（防两份记忆分叉，坏指针照旧硬失败）。生效的指路文件在 `resolveRoot().pointerPath` 里报实际读取的文件路径。
 - **`engine_whoami` 的档案/端口路径支持环境变量注入**。`RUNTIME_URL_PATH` / `DEVICE_ARCHIVE_PATH` 原来写死 `/sdcard/1/dsh/…`——现在 `AIYAYI_RUNTIME_URL_PATH` / `AIYAYI_ARCHIVE_PATH` 优先（空白串按未设），手机现役路径作默认值兜底，非 proot 环境不必硬造 /sdcard 布局。默认值常量（`RUNTIME_URL_DEFAULT_PATH` / `DEVICE_ARCHIVE_DEFAULT_PATH`）照旧导出且不随环境变量变。

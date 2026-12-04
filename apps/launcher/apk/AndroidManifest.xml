@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.aiyayi.launcher"
-    android:versionCode="49"
-    android:versionName="0.6.13">
+    package="com.aiyayi.yayiselftest"
+    android:versionCode="16"
+    android:versionName="0.2.4-alpha">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
 
@@ -13,6 +13,9 @@
          ③ 存储权限（targetSdk 28 legacy 语义）：bridge.json/黑匣子尽力落公共目录用。 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+    <!-- fix8（2026-12-03）：「所有文件访问」——迁移/proot 读 /sdcard 工作区刚需；
+         启动自检引导见 MainActivity.checkStoragePermGuide() -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
     <queries>
         <package android:name="io.github.ccch1mneyyy.dsh_app"/>
     </queries>
@@ -30,7 +33,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
 
     <application
-        android:label="娅伊面板"
+        android:label="娅伊自测"
         android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme"
@@ -43,6 +46,16 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!-- vc54 ①：aiyayi:// 深链兜底——面板 PWA/浏览器场景（APP 不在前台）点
+                 「启动实例/更新待部署」时 location.href=aiyayi://engine-start|env-upgrade
+                 由系统分发进 APP（MainActivity onNewIntent/onCreate 处理，autoVerify
+                 不需要——自定义 scheme 无域校验）。v0.3.3 aiyayi://account 同款姿势。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="aiyayi"/>
             </intent-filter>
         </activity>
 
@@ -83,6 +96,11 @@
             android:exported="false"
             android:label="迁移"/>
 
+        <!-- selftest v0.2：四区工具页（体检/练靶/端口扳机/shell 沙盒，v0.1 并入） -->
+        <activity android:name=".YiYiToolsActivity"
+            android:exported="false"
+            android:label="自测工具"/>
+
         <!-- v0.5.2 读屏之眼：配置按需订阅（typeWindowStateChanged 单事件），
              界面指向 res/xml/aiyayi_a11y_config.xml。 -->
         <service android:name=".AiyayiA11yService"
@@ -98,7 +116,7 @@
         <!-- 轻确认（SMS/拨号）通知 action 回执 -->
         <receiver android:name=".ConfirmReceiver" android:exported="false">
             <intent-filter>
-                <action android:name="com.aiyayi.launcher.CONFIRM"/>
+                <action android:name="com.aiyayi.yayiselftest.CONFIRM"/>
             </intent-filter>
         </receiver>
     </application>
