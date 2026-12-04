@@ -177,6 +177,88 @@ test('readPkgVersion：缺文件/坏 JSON/缺 version 三态', async () => {
   }
 })
 
+test('场景④（实弹修正）：引擎主进程模拟——DSH_* 全缺、cmdline 含 --port → from=cmdline', () => {
+  const sandbox = makeSandbox()
+  try {
+    // 名牌也指到不存在（引擎主进程里名牌写的是 3090，会误导——本用例验证 cmdline 级先于名牌命中）。
+    const r = probe({
+      AIYAYI_RUNTIME_URL_PATH: join(sandbox, '不存在.json'),
+    })
+    // 探针子进程（node -e …）自己的 cmdline 没有 --port → 仍应落 none/名牌。
+    assert.equal(r.engineFrom, 'none')
+    // 真正的模拟：在探针里传模拟 cmdline 再跑一遍 buildWhoami。
+    const SIM = `
+      import('./lib/whoami.js').then((m) => {
+        const cl = ['/opt/node/bin/node', '/opt/dsh2-engine/node_modules/@deepseek-ai/dsh/lib/bin.js', 'web', '--host', '127.0.0.1', '--port', '3092', '--no-open'].join('\\0')
+        const r = m.buildWhoami({ cmdlineRaw: cl })
+        process.stdout.write(JSON.stringify({ engine: r.engine, engineFrom: r.engineFrom, dsh: r.dsh, dshFrom: r.dshFrom }))
+      }).catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(3) })
+    `
+    const sim = spawnSync(process.execPath, ['-e', SIM], { cwd: REPO_ROOT, env: baseEnv(), encoding: 'utf8', timeout: 30000 })
+    if (sim.status !== 0) throw new Error(`模拟探针失败 status=${sim.status} stderr=${sim.stderr}`)
+    const result = JSON.parse(sim.stdout)
+    assert.equal(result.engine, '3092', 'cmdline 的 --port 应被解析为引擎端口')
+    assert.equal(result.engineFrom, 'cmdline')
+    // dsh 也应从 cmdline 提取的引擎目录读到 @deepseek-ai/dsh 版本（本机真身 0.2.2-rc.5）。
+    assert.equal(result.dshFrom, 'cmdline')
+    assert.match(result.dsh, /^0\.2\.\d/, '版本应来自引擎目录的 package.json')
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('场景⑤（实弹修正）：cmdline 无 --port → 静默落名牌', async () => {
+  const m = await import('../lib/whoami.js')
+  const sandbox = makeSandbox()
+  try {
+    const plate = join(sandbox, 'runtime-url.json')
+    writeFileSync(plate, JSON.stringify({ port: 3090 }))
+    const r = m.readEnginePortAuto({ webUrl: '', runtimeUrlPath: plate, cmdlineRaw: ['/opt/node/bin/node', '/opt/dsh2-engine/node_modules/@deepseek-ai/dsh/lib/bin.js', 'web'].join('\\0') })
+    assert.deepEqual(r, { port: 3090, from: 'nameplate', reason: '' })
+    // 名牌也没有 → none，reason 带两路缘由。
+    const none = m.readEnginePortAuto({ webUrl: '', runtimeUrlPath: join(sandbox, 'nope.json'), cmdlineRaw: '' })
+    assert.equal(none.port, null)
+    assert.equal(none.from, 'none')
+    assert.ok(none.reason.length > 0)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+test('parseCmdlineEngine：--port 空格/等号两式、engineDir 提取、坏值不猜', async () => {
+  const m = await import('../lib/whoami.js')
+  const NUL = String.fromCharCode(0)
+  // 空格式（实弹蓝本）。
+  const spaced = m.parseCmdlineEngine(['node', 'bin.js', 'web', '--port', '3092', '--no-open'].join(NUL))
+  assert.deepEqual(spaced, { port: 3092, engineDir: null })
+  // 等号式。
+  const eq = m.parseCmdlineEngine(['node', '--port=3081'].join(NUL))
+  assert.equal(eq.port, 3081)
+  // 引擎目录提取（bin.js 在包内深处）。
+  const withDir = m.parseCmdlineEngine(['node', '/opt/dsh2-engine/node_modules/@deepseek-ai/dsh/lib/bin.js', 'web'].join(NUL))
+  assert.equal(withDir.engineDir, '/opt/dsh2-engine')
+  assert.equal(withDir.port, null)
+  // 坏值不猜：--port 后面不是正整数。
+  const bad = m.parseCmdlineEngine(['node', '--port', 'abc'].join(NUL))
+  assert.equal(bad.port, null)
+  // 多个 --port 取最后合法值（命令行覆盖语义）。
+  const multi = m.parseCmdlineEngine(['node', '--port', '3090', '--port', '3092'].join(NUL))
+  assert.equal(multi.port, 3092)
+  // 空串/非串安全。
+  assert.deepEqual(m.parseCmdlineEngine(''), { port: null, engineDir: null })
+  assert.deepEqual(m.parseCmdlineEngine(null), { port: null, engineDir: null })
+})
+
+test('readSelfCmdlineRaw：本进程可读且含 node（沙盘外仅冒烟，不假设内容）', async () => {
+  const m = await import('../lib/whoami.js')
+  const raw = m.readSelfCmdlineRaw()
+  // 测试进程 cmdline 一定存在且非空（node --test …）；断言只看形状不猜端口。
+  assert.ok(raw.length > 0)
+  assert.ok(raw.includes('node'))
+  // 不存在的路径 → 空串（不炸）。
+  assert.equal(m.readSelfCmdlineRaw('/nonexistent/cmdline'), '')
+})
+
 test('向后兼容：旧 API readEnginePort / readDshVersion 原样可用', async () => {
   const m = await import('../lib/whoami.js')
   const sandbox = makeSandbox()
