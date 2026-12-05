@@ -55,13 +55,16 @@ const check = (label, cond, extra = '') => {
 const HOUR = 60 * 60 * 1000
 const NOW = Date.now()
 
-/** 造一份档案文本：header(preset) + N 轮，closureTurns 里给的轮次落 remember（三件套正典），末行时间 lastTime。 */
-function archiveText({ preset = 'aiyayi', turns = 5, closureTurns = [], closureTool = 'remember', lastTime = NOW - 48 * HOUR, sessionId = 'session-x', origin = null, title = null }) {
+/** 造一份档案文本：header(preset) + N 轮，closureTurns 里给的轮次落 remember（三件套正典），末行时间 lastTime。
+ *  title 按引擎真实形状写进 session/title 的 data.title（2026-12-05 实锤，顶层 title 是旧误读）；
+ *  firstUser 可选：写一条 user/message 行（供"无题会话"取首条消息兜底的用例）。 */
+function archiveText({ preset = 'aiyayi', turns = 5, closureTurns = [], closureTool = 'remember', lastTime = NOW - 48 * HOUR, sessionId = 'session-x', origin = null, title = null, firstUser = null }) {
   const lines = []
   const header = { type: 'session', version: 4, id: sessionId, createdAt: lastTime - 10 * HOUR, cwd: '/tmp/ws', isSeeded: false, delegationDepth: 0, agentPreset: preset }
   if (origin) header.origin = origin
   lines.push(JSON.stringify(header))
-  if (title) lines.push(JSON.stringify({ type: 'session/title', seq: 0, time: lastTime - 9 * HOUR, title }))
+  if (firstUser) lines.push(JSON.stringify({ type: 'user/message', seq: 0, time: lastTime - 9.5 * HOUR, data: { turn: 1, content: [{ type: 'text', text: firstUser }] } }))
+  if (title) lines.push(JSON.stringify({ type: 'session/title', seq: 0, time: lastTime - 9 * HOUR, data: { title } }))
   let seq = 1
   for (let turn = 1; turn <= turns; turn++) {
     const turnTime = lastTime - (turns - turn) * 5 * 60 * 1000
@@ -97,6 +100,7 @@ const SUSPECT_FRESH = 'session-dddd4444-0000-0000-0000-000000000004' // 尾部�
 const PLAIN_OLD = 'session-eeee5555-0000-0000-0000-000000000005' // 明文档案的疑似 → 报
 const EXCLUDED = 'session-9999aaaa-0000-0000-0000-000000000009' // 在 exclude 名单 → 不报
 const ZERO_TURN = 'session-eeee6666-0000-0000-0000-000000000006' // 0 轮空档案 → 新口径进巡查面
+const NO_TITLE = 'session-cccc7777-0000-0000-0000-000000000007' // 无题会话 → 首条用户消息前 24 字兜底
 
 writeArchive(SESSIONS, CLOSED_OLD, { turns: 4, closureTurns: [3], lastTime: NOW - 48 * HOUR })
 writeArchive(SESSIONS, SUSPECT_OLD, { turns: 4, closureTurns: [1], lastTime: NOW - 48 * HOUR, title: '老会话甲' })
@@ -105,19 +109,20 @@ writeArchive(SESSIONS, SUSPECT_FRESH, { turns: 4, closureTurns: [], lastTime: NO
 writeArchive(SESSIONS, PLAIN_OLD, { turns: 4, closureTurns: [], lastTime: NOW - 30 * HOUR }, { compress: false })
 writeArchive(SESSIONS, EXCLUDED, { turns: 4, closureTurns: [], lastTime: NOW - 48 * HOUR })
 writeArchive(SESSIONS, ZERO_TURN, { turns: 0, closureTurns: [], lastTime: NOW - 5 * HOUR })
+writeArchive(SESSIONS, NO_TITLE, { turns: 4, closureTurns: [], lastTime: NOW - 48 * HOUR, firstUser: '帮我看看明天出门要不要带伞和防晒霜' })
 
 const cfg = mergeConfig({ sessionsDir: SESSIONS, idleHours: 24 }) // 旧门槛沙盘：显式 idleHours=24（向后兼容正数语义）
 const cfgAll = mergeConfig({ sessionsDir: SESSIONS }) // 新口径沙盘：全默认（minTurns=0 / idleHours=0 / maxListed=50）
 
 /* ---------- 1. mergeConfig ---------- */
 check('默认值齐全（2026-12-05 19:32 口径：0 门槛+maxListed 50）', mergeConfig().enabled === true && mergeConfig().idleHours === 0 && mergeConfig().tailTurns === 2 && mergeConfig().minTurns === 0 && mergeConfig().maxListed === 50 && mergeConfig().activeGuardMinutes === 30 && mergeConfig().proactiveIntervalMinutes === 3)
-check('CLOSURE_CRITERIA 与默认配置同步', CLOSURE_CRITERIA.minTurns === 0 && CLOSURE_CRITERIA.idleHours === 0 && CLOSURE_CRITERIA.criteriaVersion === 2)
+check('CLOSURE_CRITERIA 与默认配置同步', CLOSURE_CRITERIA.minTurns === 0 && CLOSURE_CRITERIA.idleHours === 0 && CLOSURE_CRITERIA.criteriaVersion === 3)
 check('presetNames 净化去空去重', JSON.stringify(mergeConfig({ presetNames: ['aiyayi', 'aiyayi', '', ' ']}).presetNames) === '["aiyayi"]')
 check('tailTurns 下限钳 1', mergeConfig({ tailTurns: 0 }).tailTurns === 1)
 check('minTurns 负数钳 0、小数取整', mergeConfig({ minTurns: -1 }).minTurns === 0 && mergeConfig({ minTurns: 2.7 }).minTurns === 2)
 check('idleHours 0 合法、负数钳 0', mergeConfig({ idleHours: 0 }).idleHours === 0 && mergeConfig({ idleHours: -5 }).idleHours === 0)
 check('maxListed 默认 50、上限钳 500', mergeConfig({ maxListed: 999 }).maxListed === 500 && mergeConfig({ maxListed: 0 }).maxListed === 1)
-check('proactive 默认关', mergeConfig().proactive === false && mergeConfig({ proactive: true }).proactive === true)
+check('proactive 默认开（2026-12-05 晚救生索口径）、显式 false 可关', mergeConfig().proactive === true && mergeConfig({ proactive: false }).proactive === false)
 
 /* ---------- 1.5 判据正典与一致性（对账锚点：session_audit 工具） ---------- */
 // 同源口径：落盘动作白名单三件套、preset 全等、tailTurns=2 一致；
@@ -160,6 +165,31 @@ check('白名单外的工具不进落盘轮次', scanClosed.closureTurns.size ==
 const scanPlain = scanArchiveFile(join(SESSIONS, PLAIN_OLD, 'session.v4.jsonl'), cfg)
 check('明文档案同样可扫', scanPlain?.preset === 'aiyayi' && scanPlain.turns === 4, JSON.stringify(scanPlain))
 
+{
+  // 标题提取（2026-12-05 晚修）：引擎真实形状是 session/title 的 data.title，
+  // 旧版误读顶层 title 恒 null（李浩"光报短 ID 没法核对"的根因）。
+  const scanTitled = scanArchiveFile(join(SESSIONS, SUSPECT_OLD, 'session.v4.jsonl.zstd'), cfg)
+  check('标题从 data.title 提取', scanTitled?.title === '老会话甲', JSON.stringify(scanTitled?.title))
+  // 无题会话：首条用户消息前 24 字兜底（超长带省略号）。
+  const scanNoTitle = scanArchiveFile(join(SESSIONS, NO_TITLE, 'session.v4.jsonl.zstd'), cfg)
+  check('无题会话取首条用户消息前 24 字兜底', scanNoTitle?.title === '帮我看看明天出门要不要带伞和防晒霜', JSON.stringify(scanNoTitle?.title))
+  const longUser = scanArchiveFile(
+    (() => {
+      const dir = join(SESSIONS, 'session-cccc8888-0000-0000-0000-000000000008')
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, 'session.v4.jsonl')
+      writeFileSync(path, archiveText({ turns: 2, closureTurns: [], lastTime: NOW - 40 * HOUR, firstUser: '这一条用户消息特别长特别长特别长特别长特别长特别长特别长，超过二十四个字的长度上限用来验证截断省略号' }), 'utf8')
+      return path
+    })(),
+    cfg,
+  )
+  check(
+    '超长首条消息截断 24 字+省略号',
+    typeof longUser?.title === 'string' && longUser.title.startsWith('这一条用户消息') && longUser.title.endsWith('…') && longUser.title.length === 25,
+    JSON.stringify(longUser?.title),
+  )
+}
+
 check('坏档案返回 null', scanArchiveFile(join(tmp, 'no-such-file.zstd'), cfg) === null)
 {
   const bad = join(tmp, 'bad.zstd')
@@ -169,7 +199,7 @@ check('坏档案返回 null', scanArchiveFile(join(tmp, 'no-such-file.zstd'), cf
 
 /* ---------- 3. listArchiveFiles ---------- */
 const files = listArchiveFiles(SESSIONS)
-check('列出全部 8 份档案且按 mtime 新→旧', files.length === 8 && files[0].mtime >= files[7].mtime, String(files.length))
+check('列出全部 10 份档案且按 mtime 新→旧', files.length === 10 && files[0].mtime >= files[9].mtime, String(files.length))
 check('目录不存在返回空数组', listArchiveFiles(join(tmp, 'nope')).length === 0)
 // 引擎真实布局：<sessionsDir>/<工作区标签>/<会话id>/session.v4.jsonl.zstd，要下探一层。
 {
@@ -236,6 +266,15 @@ check('新判词不再说"已闲置"（活跃会话也列）', !j7.reason.includ
   )
   check('已收口与未超阈值的不进渲染', !text.includes('aaaa1111') && !text.includes('dddd4444'), text)
   check('疑似会话进渲染（id+标题+时间+依据）', text.includes('session-bbbb2222') && text.includes('老会话甲') && text.includes('48.1'), text)
+  check('渲染行=中文名（短ID）形状', text.includes('「老会话甲」（session-bbbb2222）'), text)
+  // 无题会话渲染：firstUserText 兜底。
+  const noTitleText = renderPatrolLine(
+    [{ sessionId: NO_TITLE, title: null, firstUserText: '帮我看看明天出门要不要带伞和防晒霜', lastTime: NOW - 48 * HOUR, judge: { closed: false, reason: '尾部 2 轮无落盘动作', idleHours: 48 } }],
+    cfgAll,
+    NOW,
+  )
+  check('渲染：无题会话用首条消息兜底', noTitleText.includes('「帮我看看明天出门要不要带伞和防晒霜」（session-cccc7777）'), noTitleText)
+  check('渲染：无题无消息才裸短 ID', renderPatrolLine([{ sessionId: 'session-bare0000-0000-0000-000000000000', title: null, firstUserText: null, lastTime: NOW - 48 * HOUR, judge: { closed: false, reason: 'x', idleHours: 48 } }], cfgAll, NOW).includes('会话 session-bare0000'), '')
   check('注入行带 [收口巡查] 头与事实定位声明', text.startsWith('[收口巡查]') && text.includes('不是他发的消息'), text)
   check('渲染依据带新口径三件套', text.includes('remember / memory_organize / precompact_run'), text)
   // 新口径（idleHours=0）：刚活跃的也进渲染。
@@ -324,7 +363,13 @@ __resetForTest()
   const evidence = { turns: 9, closureTurns: [1], lastTime: NOW - 30 * HOUR }
   const first = buildResurrectionNotice(self, cfg, NOW, evidence)
   check('B 腿出补收口行', first.startsWith('[收口巡查·补收口]') && first.includes('30 小时'), first)
-  check('B 腿去重', buildResurrectionNotice(self, cfg, NOW, evidence) === '')
+  check('B 腿 24 小时冷却内去重', buildResurrectionNotice(self, cfg, NOW + 12 * HOUR, evidence) === '')
+  {
+    // 救生索（2026-12-05 晚李浩定案"投过没收口照旧再投"）：冷却期过=再投。
+    __resetForTest()
+    const again = buildResurrectionNotice(self, cfg, NOW + 25 * HOUR, evidence)
+    check('B 腿冷却期过=照旧再投（救生索）', again.startsWith('[收口巡查·补收口]') && again.includes('55 小时'), again.slice(0, 120))
+  }
   __resetForTest()
   const closedEvidence = { turns: 9, closureTurns: [8, 9], lastTime: NOW - 30 * HOUR }
   check('尾部落过记忆=零注入', buildResurrectionNotice(self, cfg, NOW, closedEvidence) === '')
@@ -367,10 +412,15 @@ __resetForTest()
   check('护栏：间隔过线=放行', proactiveGuard({ origin: null, lastTime: NOW - 48 * HOUR }, guardCfg, NOW, NOW - 4 * 60 * 1000) === null)
 }
 {
-  // 开关关=零投递（默认态）。
+  // 默认开（2026-12-05 晚救生索口径）：空 ctx（无 agents 服务）也不抛错，
+  // 投不出的逐个静默记 skip 原因（巡查方会话绝不连坐）。
   __resetForTest()
   const off = await runProactivePatrol({}, 'session-self-0000-0000-0000-00000000000a', mergeConfig({ sessionsDir: SESSIONS, idleHours: 24 }), NOW)
-  check('proactive 默认关=零投递零跳过', off.delivered.length === 0 && off.skipped.length === 0, JSON.stringify(off))
+  check('proactive 默认开：无 ctx 服务不抛错、未投出记 skip 原因', off.delivered.length === 0 && off.skipped.length > 0 && off.skipped.every((s) => typeof s.reason === 'string' && s.reason), JSON.stringify(off))
+  // 显式关：零投递零跳过（向后兼容）。
+  __resetForTest()
+  const disabled = await runProactivePatrol({}, 'session-self-0000-0000-0000-00000000000a', mergeConfig({ sessionsDir: SESSIONS, idleHours: 24, proactive: false }), NOW)
+  check('proactive 显式关=零投递零跳过', disabled.delivered.length === 0 && disabled.skipped.length === 0, JSON.stringify(disabled))
 }
 {
   // 开关开+模拟投递：拦的记原因、放的投出去。
@@ -411,7 +461,7 @@ check('短 id 无前缀也处理', shortSessionId('abcdef123456') === 'session-a
   const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'))
   check('账本含扫描缓存与注入去重', typeof ledger.scans === 'object' && typeof ledger.injected === 'object')
   check('缓存条目带 mtime/size（增量扫描依据）', Object.values(ledger.scans).every((s) => Number.isFinite(s.mtime) && Number.isFinite(s.size)))
-  check('缓存条目盖判据版本号与白名单指纹', Object.values(ledger.scans).every((s) => s.criteriaVersion === 2 && JSON.stringify(s.toolWhitelist) === '["remember","memory_organize","precompact_run"]'), JSON.stringify(Object.values(ledger.scans)[0]))
+  check('缓存条目盖判据版本号与白名单指纹', Object.values(ledger.scans).every((s) => s.criteriaVersion === 3 && JSON.stringify(s.toolWhitelist) === '["remember","memory_organize","precompact_run"]'), JSON.stringify(Object.values(ledger.scans)[0]))
 }
 
 /* ---------- 11. 判据版本闸：旧判据缓存作废重扫（4c11b793 旧账教训） ---------- */
@@ -431,11 +481,11 @@ check('短 id 无前缀也处理', shortSessionId('abcdef123456') === 'session-a
   check('旧版本缓存作废重扫：目标按新判据回到名单', suspectsAfterPoison.some((s) => s.sessionId === SUSPECT_OLD), JSON.stringify(suspectsAfterPoison.map((s) => s.sessionId)))
   // 重扫后账本被新版本条目覆写。
   const healed = JSON.parse(readFileSync(ledgerPath, 'utf8'))
-  check('中毒条目重扫后按新判据覆写（版本号+真落盘轮）', healed.scans[suspectKey].criteriaVersion === 2 && healed.scans[suspectKey].closureTurns.includes(1) && !healed.scans[suspectKey].closureTurns.includes(4), JSON.stringify(healed.scans[suspectKey]))
+  check('中毒条目重扫后按新判据覆写（版本号+真落盘轮）', healed.scans[suspectKey].criteriaVersion === 3 && healed.scans[suspectKey].closureTurns.includes(1) && !healed.scans[suspectKey].closureTurns.includes(4), JSON.stringify(healed.scans[suspectKey]))
   // ② 白名单指纹不符（版本同号）也作废——兜"只改工具名单不递版本"的人为失误。
   __resetForTest()
   const smeared = JSON.parse(readFileSync(ledgerPath, 'utf8'))
-  smeared.scans[suspectKey] = { ...smeared.scans[suspectKey], criteriaVersion: 2, toolWhitelist: ['remember', 'memory_organize'], closureTurns: [4] }
+  smeared.scans[suspectKey] = { ...smeared.scans[suspectKey], criteriaVersion: 3, toolWhitelist: ['remember', 'memory_organize'], closureTurns: [4] }
   writeFileSync(ledgerPath, JSON.stringify(smeared, null, 2) + '\n', 'utf8')
   __resetForTest({ reloadLedger: true })
   const suspectsAfterSmear = collectSuspects(self, cfgAll, NOW)

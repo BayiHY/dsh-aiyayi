@@ -291,10 +291,15 @@
           # 活跃中的短会话都进巡查面；配正数可恢复旧门槛行为（向后兼容）。
           # 扫描缓存条目盖判据版本号（criteriaVersion）与落盘白名单指纹，与
           # 当前代码不符即作废重扫（防旧判据缓存被当真）。
-          # 主动投递 proactive（默认关）：把标准投递件代投进疑似未收口会话，
-          # 护栏写死——不投子代理会话、不投 activeGuardMinutes 内活跃会话、
-          # 同批多目标间隔 ≥proactiveIntervalMinutes 分钟防抢写记忆库，归档会话
-          # 引擎侧拒绝。防打扰：每会话每行只注一次（<记忆根>/closure-patrol.json 去重）；
+          # 主动投递 proactive（2026-12-05 晚起默认开——李浩当晚实测"测试会话没接到
+          # 投递"定的救生索口径）：把标准投递件代投进疑似未收口会话（沉睡会话经
+          # schedule/resolve-agent 激活链从存档唤醒后投），护栏写死——不投子代理
+          # 会话、不投 activeGuardMinutes 内活跃会话、同批多目标间隔
+          # ≥proactiveIntervalMinutes 分钟防抢写记忆库，归档会话引擎侧拒绝。
+          # B 腿复活提醒=24 小时冷却（投过未收口隔天照旧再投，不再永久一次去重）。
+          # 会话展示名：中文名优先（session/title 的 data.title），无题取首条
+          # 用户消息前 24 字兜底——光报短 ID 没法核对（李浩同晚反馈）。
+          # 防打扰：A 腿清单每会话只注一次（<记忆根>/closure-patrol.json 去重）；
           # 自己不报自己；presetNames 之外的派生 preset（worker/bag/retriever）不进扫描面。
           # 扫描源：$DSH_HOME/sessions 的会话存档（.jsonl.zstd 用 node:zlib 内建
           # zstdDecompressSync 解包，Node ≥23.7），只读、带 mtime/size 增量缓存。
@@ -308,7 +313,8 @@
               idleHours: 0
               maxListed: 50
               resurrection: true
-              proactive: false
+              # proactive 显式写 true：与代码新默认对齐，引擎重启加载后生效。
+              proactive: true
           # 压缩前沉淀（1.5.37）：在 dsh-compaction-basic 动手压缩前，把值得沉淀的
           # 知识先落盘（docs/ 经验文档 + 记忆 + 索引），让压缩只清流水。时机A=接近
           # 阈值自动触发（pre-step 量 token，ratio×threshold）；时机B=本体用
