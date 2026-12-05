@@ -115,7 +115,12 @@ check('守则含先读屏纪律', /screen/.test(first.text) && /编号只在本�
 check('守则含 intent 优先', /intent/.test(first.text), first.text)
 check('守则含 handoff 分寸', /handoff/.test(first.text), first.text)
 check('守则含敏感不碰清单', /银行/.test(first.text) && /验证码/.test(first.text), first.text)
-check('守则含产出目录', /sdcard\/Download\/DSH-Go\//.test(first.text), first.text)
+check('守则含产出目录（Download 根，不写死子目录）', /sdcard\/Download\/（手机存储挂在 \/sdcard）/.test(first.text), first.text)
+check('守则含 engine_whoami 查门牌号', /engine_whoami/.test(first.text) && /别认上下文标头/.test(first.text), first.text)
+check('守则含不抢实体屏焦点红线', /实体屏焦点/.test(first.text) && /他明确让你占屏/.test(first.text), first.text)
+check('守则含影子屏=分享欲开关', /shadow_display/.test(first.text) && /分享欲/.test(first.text) && /平时隐形/.test(first.text), first.text)
+check('守则含勿扰工具经百宝袋授权口径', /百宝袋/.test(first.text) && /selftest_cdp/.test(first.text) && /wurao_app/.test(first.text), first.text)
+check('守则三份模板不写死 DSH-Go', !/DSH-Go/.test(first.text), first.text)
 check('守则含不派小伙伴', /不派小伙伴/.test(first.text), first.text)
 
 // 3b. 同会话第二轮：只给短行，不重复长守则。
@@ -123,6 +128,7 @@ const second = await run(agentA)
 check('第二轮仍注入（短行）', second.injected === true, second.text)
 check('第二轮是短行不是长守则', second.text === __testing.renderPhoneLine(), second.text)
 check('短行不重复完整守则内容', !/sdcard\/Download/.test(second.text), second.text)
+check('短行带 engine_whoami 查门牌号', /engine_whoami/.test(second.text), second.text)
 
 // 3c. step !== 1 不注入。
 const step2 = await run(agentA, 2)
@@ -151,6 +157,8 @@ check('手机上但操控不可用 → 首轮提示', absent1.injected === true 
 check('提示含去设置开手机操控', /设置/.test(absent1.text) && /手机操控开关/.test(absent1.text), absent1.text)
 check('提示不编屏幕内容', /别凭空编/.test(absent1.text), absent1.text)
 check('同会话第二次不再提', absent2.injected === false, absent2.text)
+check('没工具版含 engine_whoami 且不写死 DSH-Go', /engine_whoami/.test(absent1.text) && !/DSH-Go/.test(absent1.text), absent1.text)
+check('没工具版含勿扰工具兜底（百宝袋异步仍可用）', /百宝袋/.test(absent1.text) && /selftest_cdp/.test(absent1.text) && /不抢他实体屏焦点/.test(absent1.text), absent1.text)
 
 // 3g. 别的会话不受记账影响（新会话首轮照常给提示）。
 const agentAbsent2 = makeAgent('s-absent-2', ['working_directory'])
