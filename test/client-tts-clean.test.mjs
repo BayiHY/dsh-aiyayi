@@ -105,5 +105,95 @@ test("重听按钮注册要素齐全（方案A）", () => {
 	assert.match(src, /dsh-aiyayi-tts\.played/, "播过登记 localStorage key");
 	assert.match(src, /markPlayedIfRead\(streamAttempts/, "default 流式侧播过登记");
 	assert.match(src, /markPlayedIfRead\(edgeAttempts/, "edge 流式侧播过登记");
-	assert.match(src, /exports\.__testing = \{ cleanForSpeech, stripMarkdown \}/, "测试钩子");
+	assert.match(src, /exports\.__testing = \{/, "测试钩子");
+	assert.match(src, /edgeAudio\.pause\(\);/, "叠音修复：edgeFinishOne 收口必须显式 pause 旧音频");
+});
+
+// ---- 重播范围升级（2026-12-05）：聚合"上一条用户消息之后的全部助手回复" ----
+// 事件流形状按真实档案实证（2026-12-05，/root/.dsh-launch/sessions 解包统计）：
+// assistant/message 逐条 append 带 seq 与截至当时全文；user/message 是边界。
+
+/** 造假事件流：entries 数组形状与 getSnapshot().entries 一致。 */
+function fakeEntries(spec) {
+	return spec.map(([type, seq, data]) => ({ event: { type, seq, surfaceOp: "append", data } }));
+}
+
+function withSessions(entries) {
+	pluginExports.__testing.setSessionsServiceForTest({
+		binding: () => ({ eventSource: { getSnapshot: () => ({ entries }) } }),
+	});
+}
+
+test("重播聚合：上条 user 消息之后的全部 assistant 回复按序串全", () => {
+	const entries = fakeEntries([
+		["assistant/message", 10, { message: { id: "m-old", content: [{ type: "text", text: "上一轮" }] } }],
+		["user/message", 20, { message: { id: "u1", content: [{ type: "text", text: "问一句" }] } }],
+		["assistant/message", 30, { message: { id: "m1", content: [{ type: "text", text: "第一段回复" }] } }],
+		["assistant/message", 40, { message: { id: "m2", content: [{ type: "text", text: "第二段回复" }] } }],
+	]);
+	withSessions(entries);
+	const span = pluginExports.__testing.resolveReplaySpan("s1", "m1");
+	assert.ok(span && !span.single, "应聚合为多块");
+	assert.equal(span.text, "第一段回复\n第二段回复");
+});
+
+test("重播聚合：目标消息多条 append 取最新全文（后见覆盖）", () => {
+	const entries = fakeEntries([
+		["user/message", 10, {}],
+		["assistant/message", 20, { message: { id: "m1", content: [{ type: "text", text: "流式前半" }] } }],
+		["assistant/message", 30, { message: { id: "m1", content: [{ type: "text", text: "流式前半+后半" }] } }],
+	]);
+	withSessions(entries);
+	const span = pluginExports.__testing.resolveReplaySpan("s1", "m1");
+	assert.equal(span.text, "流式前半+后半");
+});
+
+test("重播聚合：文本块之外的 content（图片占位等）不进朗读", () => {
+	const entries = fakeEntries([
+		["user/message", 10, {}],
+		["assistant/message", 20, { message: { id: "m1", content: [{ type: "image", url: "x.png" }, { type: "text", text: "图说明" }] } }],
+	]);
+	withSessions(entries);
+	const span = pluginExports.__testing.resolveReplaySpan("s1", "m1");
+	assert.equal(span.text, "图说明");
+});
+
+test("重播边界缺失：窗口里没有 user 消息 → 保守只读目标块（single=true）", () => {
+	const entries = fakeEntries([
+		["assistant/message", 20, { message: { id: "m1", content: [{ type: "text", text: "本块" }] } }],
+		["assistant/message", 30, { message: { id: "m2", content: [{ type: "text", text: "别的块" }] } }],
+	]);
+	withSessions(entries);
+	const span = pluginExports.__testing.resolveReplaySpan("s1", "m1");
+	assert.ok(span && span.single, "应保守退回单块");
+	assert.equal(span.text, "本块");
+});
+
+test("重播聚合：边界取'最近一条' user 消息，不把更早轮卷进来", () => {
+	const entries = fakeEntries([
+		["assistant/message", 5, { message: { id: "m-old", content: [{ type: "text", text: "更早轮" }] } }],
+		["user/message", 10, {}],
+		["assistant/message", 15, { message: { id: "m-mid", content: [{ type: "text", text: "上一轮" }] } }],
+		["user/message", 20, {}],
+		["assistant/message", 25, { message: { id: "m1", content: [{ type: "text", text: "当前轮" }] } }],
+	]);
+	withSessions(entries);
+	const span = pluginExports.__testing.resolveReplaySpan("s1", "m1");
+	assert.equal(span.text, "当前轮");
+});
+
+test("重播超长截断：超过上限保护到 REPLAY_MAX_CHARS", () => {
+	const long = "长".repeat(4000);
+	const entries = fakeEntries([
+		["user/message", 10, {}],
+		["assistant/message", 20, { message: { id: "m1", content: [{ type: "text", text: long }] } }],
+	]);
+	withSessions(entries);
+	const span = pluginExports.__testing.resolveReplaySpan("s1", "m1");
+	assert.equal(span.text.length, 3000);
+});
+
+test("重播：目标消息不在事件流窗口 → 返回 null 走 DOM 兜底路径", () => {
+	withSessions(fakeEntries([["user/message", 10, {}]]));
+	assert.equal(pluginExports.__testing.resolveReplaySpan("s1", "nope"), null);
 });
