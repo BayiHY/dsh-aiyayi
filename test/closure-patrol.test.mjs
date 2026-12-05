@@ -93,9 +93,10 @@ mkdirSync(SESSIONS, { recursive: true })
 const CLOSED_OLD = 'session-aaaa1111-0000-0000-0000-000000000001' // 尾部落过记忆+久闲 → 已收口，不报
 const SUSPECT_OLD = 'session-bbbb2222-0000-0000-0000-000000000002' // 尾部没落+久闲 → 报
 const WORKER_OLD = 'session-cccc3333-0000-0000-0000-000000000003' // worker preset → 永不报
-const SUSPECT_FRESH = 'session-dddd4444-0000-0000-0000-000000000004' // 尾部没落但刚活跃 → 不报
+const SUSPECT_FRESH = 'session-dddd4444-0000-0000-0000-000000000004' // 尾部没落但刚活跃 → 旧门槛不报；新口径（0 门槛）报
 const PLAIN_OLD = 'session-eeee5555-0000-0000-0000-000000000005' // 明文档案的疑似 → 报
 const EXCLUDED = 'session-9999aaaa-0000-0000-0000-000000000009' // 在 exclude 名单 → 不报
+const ZERO_TURN = 'session-eeee6666-0000-0000-0000-000000000006' // 0 轮空档案 → 新口径进巡查面
 
 writeArchive(SESSIONS, CLOSED_OLD, { turns: 4, closureTurns: [3], lastTime: NOW - 48 * HOUR })
 writeArchive(SESSIONS, SUSPECT_OLD, { turns: 4, closureTurns: [1], lastTime: NOW - 48 * HOUR, title: '老会话甲' })
@@ -103,18 +104,25 @@ writeArchive(SESSIONS, WORKER_OLD, { preset: 'aiyayi-worker', turns: 4, closureT
 writeArchive(SESSIONS, SUSPECT_FRESH, { turns: 4, closureTurns: [], lastTime: NOW - 1 * HOUR })
 writeArchive(SESSIONS, PLAIN_OLD, { turns: 4, closureTurns: [], lastTime: NOW - 30 * HOUR }, { compress: false })
 writeArchive(SESSIONS, EXCLUDED, { turns: 4, closureTurns: [], lastTime: NOW - 48 * HOUR })
+writeArchive(SESSIONS, ZERO_TURN, { turns: 0, closureTurns: [], lastTime: NOW - 5 * HOUR })
 
-const cfg = mergeConfig({ sessionsDir: SESSIONS, idleHours: 24 })
+const cfg = mergeConfig({ sessionsDir: SESSIONS, idleHours: 24 }) // 旧门槛沙盘：显式 idleHours=24（向后兼容正数语义）
+const cfgAll = mergeConfig({ sessionsDir: SESSIONS }) // 新口径沙盘：全默认（minTurns=0 / idleHours=0 / maxListed=50）
 
 /* ---------- 1. mergeConfig ---------- */
-check('默认值齐全', mergeConfig().enabled === true && mergeConfig().idleHours === 24 && mergeConfig().tailTurns === 2 && mergeConfig().minTurns === 3 && mergeConfig().activeGuardMinutes === 30 && mergeConfig().proactiveIntervalMinutes === 3)
+check('默认值齐全（2026-12-05 19:32 口径：0 门槛+maxListed 50）', mergeConfig().enabled === true && mergeConfig().idleHours === 0 && mergeConfig().tailTurns === 2 && mergeConfig().minTurns === 0 && mergeConfig().maxListed === 50 && mergeConfig().activeGuardMinutes === 30 && mergeConfig().proactiveIntervalMinutes === 3)
+check('CLOSURE_CRITERIA 与默认配置同步', CLOSURE_CRITERIA.minTurns === 0 && CLOSURE_CRITERIA.idleHours === 0 && CLOSURE_CRITERIA.criteriaVersion === 2)
 check('presetNames 净化去空去重', JSON.stringify(mergeConfig({ presetNames: ['aiyayi', 'aiyayi', '', ' ']}).presetNames) === '["aiyayi"]')
 check('tailTurns 下限钳 1', mergeConfig({ tailTurns: 0 }).tailTurns === 1)
-check('minTurns 下限钳 0', mergeConfig({ minTurns: -1 }).minTurns === 0 && mergeConfig({ minTurns: 2.7 }).minTurns === 2)
+check('minTurns 负数钳 0、小数取整', mergeConfig({ minTurns: -1 }).minTurns === 0 && mergeConfig({ minTurns: 2.7 }).minTurns === 2)
+check('idleHours 0 合法、负数钳 0', mergeConfig({ idleHours: 0 }).idleHours === 0 && mergeConfig({ idleHours: -5 }).idleHours === 0)
+check('maxListed 默认 50、上限钳 500', mergeConfig({ maxListed: 999 }).maxListed === 500 && mergeConfig({ maxListed: 0 }).maxListed === 1)
 check('proactive 默认关', mergeConfig().proactive === false && mergeConfig({ proactive: true }).proactive === true)
 
 /* ---------- 1.5 判据正典与一致性（对账锚点：session_audit 工具） ---------- */
-// 同源口径（2026-12-05 定稿）：落盘动作白名单三件套、preset 全等、tail/min/交互量门槛默认值一致。
+// 同源口径：落盘动作白名单三件套、preset 全等、tailTurns=2 一致；
+// minTurns/idleHours 与工具刻意分叉（2026-12-05 19:32 李浩口径：插件 0 门槛全量巡查，
+// 工具保留 minTurns=3/闲置 30 分钟默认服务人工抽查，可 --min-turns 0 覆盖）。
 // session_audit.js 的实现在 <记忆根>/toolbox/（不进包、不上仓）——盘上有则实读对账，无则锚定本包正典。
 check('判据正典=三件套', JSON.stringify(CLOSURE_CRITERIA.closureTools) === '["remember","memory_organize","precompact_run"]')
 check('默认 closureTools 取自正典', JSON.stringify(mergeConfig().closureTools) === JSON.stringify(CLOSURE_CRITERIA.closureTools))
@@ -125,7 +133,7 @@ check('默认 closureTools 取自正典', JSON.stringify(mergeConfig().closureTo
     const mTools = auditSrc.match(/const CLOSURE_TOOLS = \[([^\]]*)\]/)
     const auditTools = mTools ? mTools[1].match(/'([^']+)'/g).map((s) => s.slice(1, -1)) : null
     check('session_audit 白名单与插件判据一致', JSON.stringify(auditTools) === JSON.stringify(CLOSURE_CRITERIA.closureTools), JSON.stringify(auditTools))
-    check('session_audit minTurns 与插件一致', auditSrc.includes('min-turns=3') && CLOSURE_CRITERIA.minTurns === 3)
+    check('session_audit minTurns 与插件默认值分叉（插件 0，工具 3）', auditSrc.includes('min-turns=3') && CLOSURE_CRITERIA.minTurns === 0)
     check('session_audit tailRounds 与插件 tailTurns 一致', auditSrc.includes('tail-rounds=2') && CLOSURE_CRITERIA.tailTurns === 2)
   } else {
     check('session_audit 不在盘上=锚定本包判据正典', CLOSURE_CRITERIA.closureTools.length === 3)
@@ -161,7 +169,7 @@ check('坏档案返回 null', scanArchiveFile(join(tmp, 'no-such-file.zstd'), cf
 
 /* ---------- 3. listArchiveFiles ---------- */
 const files = listArchiveFiles(SESSIONS)
-check('列出全部 7 份档案且按 mtime 新→旧', files.length === 7 && files[0].mtime >= files[6].mtime, String(files.length))
+check('列出全部 8 份档案且按 mtime 新→旧', files.length === 8 && files[0].mtime >= files[7].mtime, String(files.length))
 check('目录不存在返回空数组', listArchiveFiles(join(tmp, 'nope')).length === 0)
 // 引擎真实布局：<sessionsDir>/<工作区标签>/<会话id>/session.v4.jsonl.zstd，要下探一层。
 {
@@ -201,10 +209,17 @@ check('读不到时间=证据不足', j4.closed === false && j4.idleHours === nu
 const j5 = judgeClosure({ turns: 6, closureTurns: new Set([6, 5]) }, mergeConfig({ tailTurns: 2 }), NOW)
 check('tailTurns 回看窗内=已收口', j5.closed === true)
 
-const j6 = judgeClosure({ turns: 2, closureTurns: new Set(), lastTime: NOW - 48 * HOUR }, cfg, NOW)
-check('总轮数低于 minTurns 门槛=不巡查（判已收口兜底）', j6.closed === true && j6.reason.includes('门槛'), JSON.stringify(j6))
-const j7 = judgeClosure({ turns: 3, closureTurns: new Set(), lastTime: NOW - 48 * HOUR }, cfg, NOW)
+// 旧门槛行为向后兼容：显式 minTurns 正数仍拦短会话。
+const j6 = judgeClosure({ turns: 2, closureTurns: new Set(), lastTime: NOW - 48 * HOUR }, mergeConfig({ minTurns: 3, idleHours: 24 }), NOW)
+check('显式 minTurns=3：总轮数低于门槛不巡查（向后兼容）', j6.closed === true && j6.reason.includes('门槛'), JSON.stringify(j6))
+// 新口径（默认 0 门槛）：0 轮、2 轮短会话都判疑似进巡查面。
+const j6b = judgeClosure({ turns: 2, closureTurns: new Set(), lastTime: NOW - 48 * HOUR }, cfgAll, NOW)
+check('新口径：2 轮短会话进巡查面（minTurns=0 不设下限）', j6b.closed === false && j6b.idleHours >= 48, JSON.stringify(j6b))
+const j6c = judgeClosure({ turns: 0, closureTurns: new Set(), lastTime: NOW - 5 * HOUR }, cfgAll, NOW)
+check('新口径：0 轮空档案进巡查面（活跃也列）', j6c.closed === false && j6c.idleHours >= 5, JSON.stringify(j6c))
+const j7 = judgeClosure({ turns: 3, closureTurns: new Set(), lastTime: NOW - 48 * HOUR }, cfgAll, NOW)
 check('minTurns 边界=3 轮进巡查', j7.closed === false && j7.idleHours >= 24, JSON.stringify(j7))
+check('新判词不再说"已闲置"（活跃会话也列）', !j7.reason.includes('已闲置') && j7.reason.includes('距最后活动'), JSON.stringify(j7))
 
 /* ---------- 5. renderPatrolLine：渲染 ---------- */
 {
@@ -223,10 +238,17 @@ check('minTurns 边界=3 轮进巡查', j7.closed === false && j7.idleHours >= 2
   check('疑似会话进渲染（id+标题+时间+依据）', text.includes('session-bbbb2222') && text.includes('老会话甲') && text.includes('48.1'), text)
   check('注入行带 [收口巡查] 头与事实定位声明', text.startsWith('[收口巡查]') && text.includes('不是他发的消息'), text)
   check('渲染依据带新口径三件套', text.includes('remember / memory_organize / precompact_run'), text)
+  // 新口径（idleHours=0）：刚活跃的也进渲染。
+  const allText = renderPatrolLine([mk(SUSPECT_FRESH, NOW - 1 * HOUR, 1)], cfgAll, NOW)
+  check('新口径：活跃未落盘会话进渲染（0 时间门槛）', allText.includes('dddd4444'), allText)
 
+  // maxListed：旧沙盘显式配 3 验截断（默认已放大到 50）。
+  const cfgListed3 = mergeConfig({ sessionsDir: SESSIONS, idleHours: 24, maxListed: 3 })
   const many = Array.from({ length: 6 }, (_, i) => mk(`session-eeee000${i}-0000-0000-0000-00000000000${i}`, NOW - 40 * HOUR, 40))
-  const manyText = renderPatrolLine(many, cfg, NOW)
-  check('超出 maxListed 只列 3 条+报总数', (manyText.match(/^- /gm) ?? []).length === 3 && manyText.includes('（另有 3 个会话同状未列出）'), manyText)
+  const manyText = renderPatrolLine(many, cfgListed3, NOW)
+  check('显式 maxListed=3 只列 3 条+报总数（向后兼容）', (manyText.match(/^- /gm) ?? []).length === 3 && manyText.includes('（另有 3 个会话同状未列出）'), manyText)
+  const manyAllText = renderPatrolLine(many, cfgAll, NOW)
+  check('新口径默认 maxListed=50：6 条全列', (manyAllText.match(/^- /gm) ?? []).length === 6, manyAllText)
   check('空名单返回空串', renderPatrolLine([], cfg, NOW) === '' && renderPatrolLine([mk('session-x1', NOW, 48, true)], cfg, NOW) === '')
 }
 
@@ -236,9 +258,23 @@ __resetForTest()
   const suspects = collectSuspects('session-ffff6666-0000-0000-0000-000000000006', cfg, NOW)
   const ids = suspects.map((s) => s.sessionId)
   check('扫描面只收本体 preset', !ids.some((id) => id === WORKER_OLD), JSON.stringify(ids))
-  check('疑似名单=两个久闲未收口+排除名单外', ids.includes(SUSPECT_OLD) && ids.includes(PLAIN_OLD), JSON.stringify(ids))
-  check('刚活跃的不进疑似名单', !ids.includes(SUSPECT_FRESH))
+  check('疑似名单=两个久闲未收口+排除名单外（旧门槛沙盘）', ids.includes(SUSPECT_OLD) && ids.includes(PLAIN_OLD), JSON.stringify(ids))
+  check('刚活跃的不进疑似名单（旧门槛）', !ids.includes(SUSPECT_FRESH))
   check('已收口会话不进疑似名单', !ids.includes(CLOSED_OLD))
+}
+__resetForTest()
+{
+  // 新口径（全默认 0 门槛）：所有非当前、非排除、非收口的 aiyayi 会话都进面。
+  const suspects = collectSuspects('session-ffff6666-0000-0000-0000-000000000006', cfgAll, NOW)
+  const ids = suspects.map((s) => s.sessionId)
+  check('新口径：活跃未落盘会话进名单', ids.includes(SUSPECT_FRESH), JSON.stringify(ids))
+  check('新口径：0 轮空档案进名单', ids.includes(ZERO_TURN), JSON.stringify(ids))
+  check('新口径：久闲未收口的仍在名单', ids.includes(SUSPECT_OLD) && ids.includes(PLAIN_OLD), JSON.stringify(ids))
+  check('新口径：已收口/派生 preset 照旧不在', !ids.includes(CLOSED_OLD) && !ids.includes(WORKER_OLD), JSON.stringify(ids))
+  check('新口径：当前会话被排除', !ids.includes('session-ffff6666-0000-0000-0000-000000000006'), JSON.stringify(ids))
+  // 排除名单是独立配置：显式配上才生效（默认空名单=不排任何人）。
+  const suspectsEx = collectSuspects('session-ffff6666-0000-0000-0000-000000000006', mergeConfig({ sessionsDir: SESSIONS, excludeSessionIds: ['session-9999aaaa'] }), NOW)
+  check('新口径：excludeSessionIds 配上即生效', !suspectsEx.some((s) => s.sessionId === EXCLUDED), JSON.stringify(suspectsEx.map((s) => s.sessionId)))
 }
 
 /* ---------- 7. A 腿：buildFirstTurnNotice ---------- */
@@ -268,6 +304,17 @@ __resetForTest()
   const selfScan = await buildFirstTurnNotice(self, cfg, NOW)
   check('自己不报自己', !selfScan.includes('ffff6666'), selfScan)
 }
+{
+  // 新口径 A 腿（全默认 0 门槛）：活疑似全列，当前会话即使 0 轮刚建档也绝不入榜。
+  __resetForTest()
+  const self = 'session-ffff6666-0000-0000-0000-000000000006'
+  writeArchive(SESSIONS, self, { turns: 1, closureTurns: [], lastTime: NOW }) // 模拟 step1 时本会话刚建、0-1 轮
+  const text = await buildFirstTurnNotice(self, cfgAll, NOW)
+  check('新口径 A 腿：活跃+0轮+久闲疑似全列', text.includes('dddd4444') && text.includes('eeee6666') && text.includes('bbbb2222') && text.includes('eeee5555'), text.slice(0, 200))
+  check('新口径 A 腿：当前会话（1 轮刚建档）不入榜', !text.includes('ffff6666'), text)
+  // 还原 B 腿沙盘要用的 self 档案（久闲未落盘形态）。
+  writeArchive(SESSIONS, self, { turns: 4, closureTurns: [], lastTime: NOW - 48 * HOUR })
+}
 
 /* ---------- 8. B 腿：buildResurrectionNotice ---------- */
 __resetForTest()
@@ -281,6 +328,12 @@ __resetForTest()
   __resetForTest()
   const closedEvidence = { turns: 9, closureTurns: [8, 9], lastTime: NOW - 30 * HOUR }
   check('尾部落过记忆=零注入', buildResurrectionNotice(self, cfg, NOW, closedEvidence) === '')
+  // 新口径（0 时间门槛）：刚活跃但尾部没落盘也提醒补收口。
+  __resetForTest()
+  const freshShortEvidence = { turns: 3, closureTurns: [], lastTime: NOW - 10 * 60 * 1000 }
+  const freshNotice = buildResurrectionNotice(self, cfgAll, NOW, freshShortEvidence)
+  check('新口径 B 腿：刚活跃未落盘也提醒补收口', freshNotice.startsWith('[收口巡查·补收口]') && freshNotice.includes('0.2 小时'), freshNotice.slice(0, 160))
+  check('新口径 B 腿：旧门槛下同一目标仍免打扰（向后兼容）', buildResurrectionNotice(self, cfg, NOW, freshShortEvidence) === '')
   const freshEvidence = { turns: 9, closureTurns: [], lastTime: NOW - 1 * HOUR }
   check('刚活跃过=零注入', buildResurrectionNotice(self, cfg, NOW, freshEvidence) === '')
   __resetForTest()
@@ -352,12 +405,41 @@ check('短 id 无前缀也处理', shortSessionId('abcdef123456') === 'session-a
 {
   // 先触发一次真实扫描（reset 后缓存为空，会全量重扫并落账本）。
   __resetForTest()
-  collectSuspects('session-ffff6666-0000-0000-0000-000000000006', cfg, NOW)
+  collectSuspects('session-ffff6666-0000-0000-0000-000000000006', cfgAll, NOW)
   const ledgerPath = join(tmp, 'closure-patrol.json')
   check('账本已落记忆根', existsSync(ledgerPath))
   const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'))
   check('账本含扫描缓存与注入去重', typeof ledger.scans === 'object' && typeof ledger.injected === 'object')
   check('缓存条目带 mtime/size（增量扫描依据）', Object.values(ledger.scans).every((s) => Number.isFinite(s.mtime) && Number.isFinite(s.size)))
+  check('缓存条目盖判据版本号与白名单指纹', Object.values(ledger.scans).every((s) => s.criteriaVersion === 2 && JSON.stringify(s.toolWhitelist) === '["remember","memory_organize","precompact_run"]'), JSON.stringify(Object.values(ledger.scans)[0]))
+}
+
+/* ---------- 11. 判据版本闸：旧判据缓存作废重扫（4c11b793 旧账教训） ---------- */
+{
+  const ledgerPath = join(tmp, 'closure-patrol.json')
+  const self = 'session-ffff6666-0000-0000-0000-000000000006'
+  // ① 版本号不符：把 SUSPECT_OLD 的账本缓存条目篡改成旧判据时代产物
+  //    （criteriaVersion:1 + closureTurns 塞进尾部轮 4 = "旧口径判已收口"）。
+  //    版本闸失效的世界里它会误判已收口从名单消失；闸生效=作废重扫、按真档案回到名单。
+  __resetForTest()
+  const poisoned = JSON.parse(readFileSync(ledgerPath, 'utf8'))
+  const suspectKey = Object.keys(poisoned.scans).find((k) => k.includes('bbbb2222'))
+  poisoned.scans[suspectKey] = { ...poisoned.scans[suspectKey], criteriaVersion: 1, closureTurns: [4] }
+  writeFileSync(ledgerPath, JSON.stringify(poisoned, null, 2) + '\n', 'utf8')
+  __resetForTest({ reloadLedger: true })
+  const suspectsAfterPoison = collectSuspects(self, cfgAll, NOW)
+  check('旧版本缓存作废重扫：目标按新判据回到名单', suspectsAfterPoison.some((s) => s.sessionId === SUSPECT_OLD), JSON.stringify(suspectsAfterPoison.map((s) => s.sessionId)))
+  // 重扫后账本被新版本条目覆写。
+  const healed = JSON.parse(readFileSync(ledgerPath, 'utf8'))
+  check('中毒条目重扫后按新判据覆写（版本号+真落盘轮）', healed.scans[suspectKey].criteriaVersion === 2 && healed.scans[suspectKey].closureTurns.includes(1) && !healed.scans[suspectKey].closureTurns.includes(4), JSON.stringify(healed.scans[suspectKey]))
+  // ② 白名单指纹不符（版本同号）也作废——兜"只改工具名单不递版本"的人为失误。
+  __resetForTest()
+  const smeared = JSON.parse(readFileSync(ledgerPath, 'utf8'))
+  smeared.scans[suspectKey] = { ...smeared.scans[suspectKey], criteriaVersion: 2, toolWhitelist: ['remember', 'memory_organize'], closureTurns: [4] }
+  writeFileSync(ledgerPath, JSON.stringify(smeared, null, 2) + '\n', 'utf8')
+  __resetForTest({ reloadLedger: true })
+  const suspectsAfterSmear = collectSuspects(self, cfgAll, NOW)
+  check('白名单指纹不符也作废重扫（目标回名单）', suspectsAfterSmear.some((s) => s.sessionId === SUSPECT_OLD), JSON.stringify(suspectsAfterSmear.map((s) => s.sessionId)))
 }
 
 console.log(ok ? '\nALL PASS' : '\nSOME FAILED')

@@ -278,15 +278,19 @@
             name: 'dsh-aiyayi/manuals'
           - id: aiyayi-updates
             name: 'dsh-aiyayi/updates'
-          # 会话收口巡查（2026-12-04 立项，2026-12-05 判据定稿）：新会话首轮扫描引擎
-          # 会话存档，把"疑似没收口落记忆"的本体会话整理成事实行注入（[收口巡查]，
-          # 风格照 [闹钟]/[重逢]；事实与决策分离：插件只报事实，处置留给会话里的助手）。
-          # 老会话复活首轮注入 [收口巡查·补收口] 标准投递件（B 腿，含回扫/判据/去处/
-          # 边界/并行礼让五要素）。判据正典（与人工核查工具 session_audit 同源对账，
-          # 见 lib/closure-patrol.js 的 CLOSURE_CRITERIA）：尾部 tailTurns 轮内出现过
-          # closureTools（remember / memory_organize / precompact_run 三件套）记忆类
-          # 落盘调用=已收口；状态/心愿/闹钟类与只读 recall 不算；总轮数低于 minTurns
-          # 不巡查；否则空闲超 idleHours 判疑似。
+          # 会话收口巡查（2026-12-04 立项，2026-12-05 19:32 李浩原话定口径）：
+          # 新会话首轮扫描引擎会话存档，把"疑似没收口落记忆"的本体会话整理成
+          # 事实行注入（[收口巡查]，风格照 [闹钟]/[重逢]；事实与决策分离：插件
+          # 只报事实，处置留给会话里的助手）。老会话复活首轮注入 [收口巡查·补收口]
+          # 标准投递件（B 腿，含回扫/判据/去处/边界/并行礼让五要素）。
+          # 判据正典（见 lib/closure-patrol.js 的 CLOSURE_CRITERIA）：尾部 tailTurns
+          # 轮内出现过 closureTools（remember / memory_organize / precompact_run
+          # 三件套）记忆类落盘调用=已收口；状态/心愿/闹钟类与只读 recall 不算。
+          # 范围（李浩 19:32 原话"不要设置时间门槛，只要不是当前会话都作为提醒
+          # 收口目标"）：minTurns=0、idleHours=0，0=不设门槛——0 轮空档案、
+          # 活跃中的短会话都进巡查面；配正数可恢复旧门槛行为（向后兼容）。
+          # 扫描缓存条目盖判据版本号（criteriaVersion）与落盘白名单指纹，与
+          # 当前代码不符即作废重扫（防旧判据缓存被当真）。
           # 主动投递 proactive（默认关）：把标准投递件代投进疑似未收口会话，
           # 护栏写死——不投子代理会话、不投 activeGuardMinutes 内活跃会话、
           # 同批多目标间隔 ≥proactiveIntervalMinutes 分钟防抢写记忆库，归档会话
@@ -300,9 +304,9 @@
               enabled: true
               presetNames: ['aiyayi']
               tailTurns: 2
-              minTurns: 3
-              idleHours: 24
-              maxListed: 3
+              minTurns: 0
+              idleHours: 0
+              maxListed: 50
               resurrection: true
               proactive: false
           # 压缩前沉淀（1.5.37）：在 dsh-compaction-basic 动手压缩前，把值得沉淀的
