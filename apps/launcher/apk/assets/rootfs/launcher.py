@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import time as _t   # vc20：模块级别名（页脚 svc/铺 标记用；既有函数内局部导入不受影响）
 import urllib.request
 import zlib
 from html import escape as html_escape
@@ -47,6 +48,9 @@ from urllib.parse import urlparse, parse_qs
 # ======================================================================
 
 LAUNCHER_VERSION = "0.1.0"
+_svc_start_dt = _t.localtime()   # vc20：进程启动时刻（页脚 svc 标记用）
+def _svc_start_stamp():
+    return _t.strftime("%m-%d %H:%M", _svc_start_dt)
 LAUNCHER_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(LAUNCHER_DIR, "config.json")
 PIDFILE_PATH = os.path.join(LAUNCHER_DIR, "instance.pid")
@@ -2422,7 +2426,7 @@ self.addEventListener('fetch', (event) => {
 });
 """
 
-PAGE_TEMPLATE = """<!doctype html>
+PAGE_TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -2471,6 +2475,10 @@ footer .legacy{color:#5b6472;font-size:10px;text-decoration:underline}
 .rh-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #3a4a5f;background:#1a2230;color:#e8eaed;font-size:14px;margin-bottom:8px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 body.view-dsh{max-width:none;padding:8px}
 body.view-dsh #viewConsole{display:none}
+/* vc30 ②（追一天终局修）：对话视图下 body 直接子元素里除 #viewDsh 外一律不渲染——
+   不依赖 JS 摘挂时序/状态记忆/实机路径差异，纯 CSS 封死全部可能（含未来新增区块）。
+   #tabMenu 浮层菜单单列豁免。 */
+body.view-dsh > :not(#viewDsh):not(#tabMenu){display:none!important}
 body.view-console #viewDsh{display:none}
 #viewDsh{display:flex;flex-direction:column;height:calc(100vh - 16px)}
 .dshbar{display:flex;align-items:center;gap:2px;min-height:36px}
@@ -2636,6 +2644,8 @@ async function jfetch(url, opts){
 }
 async function refresh(){
   try{
+    // vc19：对话视图已把 #viewConsole 摘出 DOM——内部节点 getElementById 落空，静默跳过渲染
+    if ($('autoRefresh') == null) return;
     const s = await jfetch('/api/status');
     const inst = s.instance || {};
     const running = inst.running === true;
@@ -2650,7 +2660,7 @@ async function refresh(){
       const bl = await jfetch('/api/boot_log');
       const el = $('bootLog');
       if (bl.ok && bl.events.length){
-        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\\n');
+        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\n');
         $('bootLogCount').textContent = bl.count + ' 条';
         el.scrollTop = el.scrollHeight;
       }
@@ -2691,9 +2701,11 @@ async function refresh(){
 }
 async function refreshLog(){
   try{
+    // vc19：console 摘出期间 log/logMeta 不在文档流，静默跳过（回控制台后 refresh 会补渲染）
+    if ($('log') == null || $('logMeta') == null) return;
     const j = await jfetch('/api/logs?n=100');
     const t = j.lines || [];
-    $('log').textContent = t.length ? t.join('\\n') : '（日志为空）';
+    $('log').textContent = t.length ? t.join('\n') : '（日志为空）';
     $('logMeta').textContent = (j.returned ?? 0) + '/' + (j.total_lines ?? 0) + ' 行';
     $('log').scrollTop = $('log').scrollHeight;
   }catch(e){ $('logMeta').textContent = '加载失败：' + e.message; }
@@ -2722,7 +2734,7 @@ $('btnStart').onclick = async () => {
 };
 $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
-  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
+  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
 };
 $('btnDsh').onclick = async (e) => {
@@ -2742,12 +2754,92 @@ $('btnDsh').onclick = async (e) => {
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
 };
 // ===== SPA 视图路由（/ 控制台 · /dsh 标签页）=====
+// vc19（2026-12-06 李浩点破"别研究怎么遮住"）：对话视图激活时把 #viewConsole 从渲染里
+// 整个移除（removeChild 摘出 DOM 流，回控制台时原位插回）——CSS 类切换/hidden 属性
+// 在实机WebView 仍出现过残留，结构移除后文档流里 console 零节点，无内容可滚出。
+// 摘挂引用保存在模块级，避免重复摘挂与引用丢失。
+let __vcConsoleNode = null;
+// vc31 ②（李浩 19:34 拍板"按内容特征定位摘"+19:36 误伤红线修正）：
+// 【作用域红线】摘除器只对对话视图负责——只在 #viewDsh 容器内部扫描摘除，
+// #viewConsole 一根手指都不碰（原控制页卡片靠自己的显隐机制管理）；
+// 被摘元素的祖先链里若含 #viewConsole 一律跳过（防结构变化误伤）；
+// 离开对话视图时**恢复**（插回原位——控制台视图必须完整，验收项）。
+// 幂等可重复调；误伤防护=只认管理卡特征词（词表集中维护），聊天正文偶然提到不会命中
+// （卡片标题是 h2 专属结构，聊天文本不在 h2/卡片标题位）。
+const __VC_ADMIN_CARDS = [
+  'DSH引擎检查', 'dsh-aiyayi 检查', '环境检查', '实例日志', 'DeepSeek Harness 引擎实例', '绑定 Remote 账号'
+];
+const __vcPurged = [];   // vc31 ②：摘除登记簿（离开 dsh 恢复用：{node, parent, next}）
+function __vcPurgeAdminCards(){
+  const vd = document.getElementById('viewDsh');
+  if (!vd || document.body.classList.contains('view-console')) return;
+  const inConsole = (n) => {   // 祖先链含 #viewConsole → 过界，跳过
+    let p = n;
+    while (p) { if (p.id === 'viewConsole') return true; p = p.parentElement; }
+    return false;
+  };
+  let n = 0;
+  const all = vd.querySelectorAll('h2, summary');   // ①扫描起点=#viewDsh 根（不扫 body）
+  for (const el of all) {
+    const txt = (el.textContent || '').trim();
+    if (!__VC_ADMIN_CARDS.some(w => txt.indexOf(w) >= 0)) continue;
+    let node = el;
+    for (let i = 0; i < 6 && node && node !== vd; i++) {
+      if (node.classList && (node.classList.contains('card') || node.classList.contains('api') || node.tagName === 'DETAILS')) break;
+      node = node.parentElement;
+    }
+    const target = (node && node !== vd && node.parentElement) ? node : el;
+    if (inConsole(target)) continue;               // ②过界防护
+    if (target.style.display === 'none') continue; // 已摘过
+    __vcPurged.push({ node: target, parent: target.parentElement, next: target.nextSibling });
+    target.style.display = 'none';
+    n++;
+  }
+  if (n > 0) { try { toast('已隐藏 ' + n + ' 个管理卡片'); } catch (e) {} }
+}
+function __vcRestoreAdminCards(){   // vc31 ②：离开对话视图——全部恢复原位（控制台必须完整）
+  for (const rec of __vcPurged.splice(0)) {
+    try {
+      rec.node.style.display = '';
+      if (rec.parent && rec.next && rec.next.parentElement === rec.parent) rec.parent.insertBefore(rec.node, rec.next);
+      else if (rec.parent) rec.parent.appendChild(rec.node);
+    } catch (e) {}
+  }
+}
 function showView(v){
   document.body.className = 'view-' + v;   // 单一路径设 body 类：进入任一视图时另一视图的类必被清除
   $('viewDsh').hidden = v !== 'dsh';
-  $('viewConsole').hidden = v === 'dsh';
-  $('viewConsole').toggleAttribute('hidden', v === 'dsh');   // 双保险：hidden 属性兜底互斥
+  if (v === 'dsh') __vcPurgeAdminCards(); else __vcRestoreAdminCards();   // vc31 回补
+  const vc = $('viewConsole');
+  if (v === 'dsh') {
+    // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
+    // 已摘则 vc 为 null 直接跳过），不再依赖"上次插回了没有"的状态记忆；
+    // 同时叠加 visibility:hidden+height:0+overflow:hidden 内联兜底——就算未来某条路径
+    // 把节点弄回文档流，也零占位零渲染（双保险，插回逻辑只恢复可见性）。
+    if (vc && vc.parentNode) { __vcConsoleNode = vc; vc.parentNode.removeChild(vc); }
+  } else {
+    if (!vc && __vcConsoleNode) {
+      const vd = $('viewDsh');
+      (vd && vd.parentNode) ? vd.parentNode.insertBefore(__vcConsoleNode, vd.nextSibling)
+                            : document.body.appendChild(__vcConsoleNode);               // 原位插回
+      __vcConsoleNode = null;
+      __vcSetHidden(vc0());
+    } else if (vc) {
+      vc.hidden = false;
+      vc.removeAttribute('hidden');
+      __vcSetHidden(vc);
+    }
+  }
   window.scrollTo(0, 0);
+}
+function vc0(){ return document.getElementById('viewConsole'); }
+function __vcSetHidden(el){   // vc29 ③：console 可见性统一出口（display 由 body 类+hidden 管，内联只管"若在流里也看不见"）
+  if (!el) return;
+  if (document.body.classList.contains('view-dsh')) {
+    el.style.visibility = 'hidden'; el.style.height = '0'; el.style.overflow = 'hidden';
+  } else {
+    el.style.visibility = ''; el.style.height = ''; el.style.overflow = '';
+  }
 }
 function navigate(v, push){
   showView(v);
@@ -2796,10 +2888,71 @@ function tabRender(){
     b.className = 'tab'; b.dataset.id = t.id;
     b.textContent = t.name + (t.type === 'remote' && !t.same ? ' ↗' : '');
     b.onclick = () => tabActivate(t.id);
+    // vc20：长按标签→菜单（在外部浏览器打开/取消）。外开 URL=该 tab 的 t.url（面板页
+    // 自身即管理页无 token 需求；local tab 未激活时可能为 null，现取 /api/instance_url）。
+    // 诊断用途：Chrome 地址栏人肉核对端口/路径（iframe 页面来源争议时的人肉取证工具）。
+    let lpTimer = null;
+    const startLp = (ev) => { lpTimer = setTimeout(() => { lpTimer = null; tabLongPressMenu(t, b); }, 550); };
+    const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+    b.addEventListener('touchstart', startLp, {passive:true});
+    b.addEventListener('touchend', cancelLp);
+    b.addEventListener('touchmove', cancelLp);
+    b.addEventListener('touchcancel', cancelLp);
+    b.oncontextmenu = (ev) => { ev.preventDefault(); tabLongPressMenu(t, b); };   // 桌面右键等效
     bar.appendChild(b);
   });
   const cnt = $('rhCount');
   if(cnt) cnt.textContent = TABS.length > 1 ? ('已绑定 ' + (TABS.length - 1) + ' 台') : '';
+}
+async function tabLongPressMenu(t, btn){
+  let url = t.url;
+  if (!url && t.type === 'local') {
+    try{ const j = await jfetch('/api/instance_url'); url = j.url; t.url = j.url; }catch(e){}
+  }
+  if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
+  // vc30（李浩 19:28 体验反馈）：三态级联 confirm 要连点取消、交互差——改**一次长按弹
+  // 自绘浮层菜单**（四项一次可见一次可选：复制/刷新/浏览器打开/关闭），点外处消失。
+  // 选页面内自绘而非壳侧 AlertDialog：链路短（不进深链就能刷新/关）、样式与暗色主题一致、
+  // 单实例（重复长按先拆旧层）。
+  tabMenuDismiss();
+  const ov = document.createElement('div');
+  ov.id = 'tabMenu';
+  ov.style.cssText = 'position:fixed;inset:0;z-index:98;background:rgba(0,0,0,.45)';
+  const menu = document.createElement('div');
+  menu.style.cssText = 'position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);' +
+    'background:#1a2230;border:1px solid #3a4a5f;border-radius:12px;min-width:230px;' +
+    'padding:6px;z-index:99;box-shadow:0 8px 30px rgba(0,0,0,.5)';
+  const b64u = btoa(unescape(encodeURIComponent(url)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const mk = (label, fn, accent) => {
+    const x = document.createElement('button');
+    x.textContent = label;
+    x.style.cssText = 'display:block;width:100%;text-align:left;padding:11px 14px;margin:2px 0;' +
+      'background:' + (accent ? '#2b3b52' : 'transparent') + ';border:none;border-radius:8px;' +
+      'color:#e8eaed;font-size:14px;cursor:pointer';
+    x.onclick = (ev) => { ev.stopPropagation(); tabMenuDismiss(); fn(); };
+    return x;
+  };
+  menu.appendChild(mk('📋 复制完整链接', () => {
+    location.href = 'aiyayi://open-external?u=' + b64u + '&copy=1';
+  }, true));
+  menu.appendChild(mk('🔄 刷新页面', async () => {
+    if (t.type === 'local') { try{ const j = await jfetch('/api/instance_url'); t.url = j.url; }catch(e){} }
+    const f = IFRAMES[t.id];
+    if (f && t.url) { f.src = t.url; toast('已刷新：' + t.name); }
+    else toast('该标签尚未激活过，点一下标签即可打开');
+  }, false));
+  menu.appendChild(mk('🌐 浏览器打开', () => {
+    location.href = 'aiyayi://open-external?u=' + b64u;
+  }, false));
+  menu.appendChild(mk('✕ 关闭', () => {}, false));
+  ov.appendChild(menu);
+  ov.onclick = () => tabMenuDismiss();   // 点外处（遮罩）消失
+  document.body.appendChild(ov);
+}
+function tabMenuDismiss(){
+  const old = document.getElementById('tabMenu');
+  if (old) old.remove();
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;
@@ -2811,11 +2964,29 @@ async function tabActivate(id){
   if(!IFRAMES[id]){
     const f = document.createElement('iframe');
     f.src = t.url; f.title = t.name; f.setAttribute('referrerpolicy', 'no-referrer');
+    // vc20：剪贴板权限委托——iframe 嵌套形态下 3090 聊天页代码块复制按钮无声失败，
+    // 顶层页面必须显式授权 clipboard-write/read（Chrome 直开正常/iframe 坏的根因）。
+    f.setAttribute('allow', 'clipboard-write; clipboard-read');
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
   }
   Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
 }
+// vc18+（2026-12-06）：壳层下拉刷新钩子（selftest APK 观察式手势专用，网页直用无害）。
+// 语义=只重拉标签清单+重渲染（tabsInit 重取 /api/config 幂等），绝不触碰聊天 iframe
+// 池（IFRAMES 只增不改内容）与控制台视图；防并发=执行中重复调用复用同一进行中 Promise。
+if (typeof window.__yiyiRefreshTabs !== 'function') {
+  let __yiyiTabsBusy = null;
+  window.__yiyiRefreshTabs = () => __yiyiTabsBusy
+    || (__yiyiTabsBusy = tabsInit().finally(() => { __yiyiTabsBusy = null; }));
+}
 rhLoad();
+// vc29 ③：初始路由也过一遍可见性兜底（body 初始类=view-console，正常走不到 dsh 分支，
+// 但壳层 deep link 直达 /dsh 时 ensure 兜底生效）。
+__vcSetHidden(document.getElementById('viewConsole'));
+if (location.pathname === '/dsh') __vcPurgeAdminCards();
+new MutationObserver(() => { if (document.body.classList.contains('view-dsh')) __vcPurgeAdminCards(); else __vcRestoreAdminCards(); })
+  .observe(document.body, { childList: true, subtree: true });
+setInterval(() => { if (document.body.classList.contains('view-dsh')) __vcPurgeAdminCards(); else __vcRestoreAdminCards(); }, 2000);
 showView(location.pathname === '/dsh' ? 'dsh' : 'console');   // 初始路由：直达 /dsh 时直接进标签页（不推历史）
 // ===== 插件健康 =====
 let pkTarget = null, pkTimer = null;
@@ -2944,20 +3115,20 @@ $('btnEkUpdate').onclick = async () => {
     const npm = p.npm, gt = p.gitee;
     if(npm && npm.blocked){ toast('引擎最新版 ' + npm.latest + ' 被 node 门槛拦下：' + npm.blocked); return; }
     if(npm && npm.upgrade_pending && npm.target){
-      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\n面板 boot_log 实时围观。继续？')) return;
       location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
       toast('已交给 APP：引擎升级进行中（boot_log 围观）');
       return;
     }
     if(gt && gt.available){
-      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\n面板 boot_log 实时围观。继续？')) return;
       location.href = 'aiyayi://env-upgrade?source=gitee';
       toast('已交给 APP：整包升级进行中（boot_log 围观）');
       return;
     }
     const ev = p.env_version;
     if(!ev || !ev.deploy_pending){ toast('当前无待部署资产：先「检查更新」，或等 APP 升级后再查'); return; }
-    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\n面板 boot_log 实时围观。继续？')) return;
     location.href = ev.deep_link || 'aiyayi://env-upgrade';
     toast('已交给 APP：重解包进行中（boot_log 围观）');
     return;
@@ -2983,7 +3154,7 @@ $('btnEhCheck').onclick = () => ehRefresh();
 ehRefresh();
 $('btnRefresh').onclick = () => refreshLog();
 $('autoRefresh').onchange = (e) => { refreshLog(); };
-setInterval(() => { if ($('autoRefresh').checked) refresh(); }, 3000);
+setInterval(() => { if ($('autoRefresh') && $('autoRefresh').checked) refresh(); }, 3000);   // vc19：console 摘出期间 autoRefresh 不在 DOM，判空
 $('hintClose').onclick = () => { $('pwaHint').remove(); try{localStorage.setItem('pwaHintClosed','1');}catch(_){}};
 try{ if (localStorage.getItem('pwaHintClosed') === '1') $('pwaHint').remove(); }catch(_){}
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(()=>{}); }
@@ -3004,7 +3175,7 @@ function vc58RescueRender(){
     btn.disabled = true;
     card.appendChild(btn); card.appendChild(note);
     btn.onclick = async () => {
-      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\\n继续？')) return;
+      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\n继续？')) return;
       location.href = 'aiyayi://engine-rollback';
       toast('已交给 APP：快修还原进行中（boot_log 围观）');
     };
@@ -3094,7 +3265,13 @@ class LauncherHandler(BaseHTTPRequestHandler):
         cfg = load_config()
         page = PAGE_TEMPLATE
         page = page.replace("__THEME_COLOR__", THEME_COLOR)
-        page = page.replace("__VERSION__", LAUNCHER_VERSION)
+        # vc20：部署时间戳（进程启动时脚本 mtime）——孤儿面板/资产重铺排查的显式证据，
+        # 控制台页脚可见「svc 起于 + 文件铺于」，装机重开 APP 后旧值=孤儿占口，新值=重铺生效。
+        try:
+            _dep_stamp = _t.strftime("%m-%d %H:%M", _t.localtime(os.path.getmtime(__file__)))
+        except Exception:
+            _dep_stamp = "?"
+        page = page.replace("__VERSION__", LAUNCHER_VERSION + " · svc " + _svc_start_stamp() + " · 铺 " + _dep_stamp)
         page = page.replace("__PORT__", str(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])))
         if SELF_MODE:
             page = page.replace("__FOOTER_EXTRA__",

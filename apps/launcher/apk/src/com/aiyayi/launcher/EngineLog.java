@@ -13,7 +13,7 @@ import java.io.FileOutputStream;
  * 值纪律：token/credentials 值绝不写日志（拉起日志里 token 行以 mask 形态出现）。
  */
 public final class EngineLog {
-    private static final String NAME = "engine-boot-selftest.log";   // selftest 变体：与生产错开
+    private static final String NAME = "engine-boot.log";   // 生产变体名保持
 
     private EngineLog() {}
 
@@ -40,6 +40,18 @@ public final class EngineLog {
                 if (rf.length() > 512 * 1024) rf.delete();
                 FileOutputStream ro = new FileOutputStream(rf, true);
                 try { ro.write(data); } finally { ro.close(); }
+            }
+        } catch (Throwable ignore) {}
+        // vc22 A 回补（生产口径）：用户存储日志（/sdcard/1/dsh/logs/aiyayi-launcher/yyyymmdd.log，
+        // 按天滚动）——壳进程直接写 /sdcard 路径；写前 mkdirs，失败静默（多通道兜底）。
+        try {
+            java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("yyyyMMdd",
+                    java.util.Locale.US);
+            File dir = new File("/sdcard/1/dsh/logs/aiyayi-launcher");
+            if (dir.isDirectory() || dir.mkdirs()) {
+                File f = new File(dir, "shell-" + df.format(new java.util.Date()) + ".log");
+                FileOutputStream so = new FileOutputStream(f, true);
+                try { so.write(data); } finally { so.close(); }
             }
         } catch (Throwable ignore) {}
         // vc49 ③：EngineLog→jsonl 全量镜像（filesDir engine-boot.log adb 读不到，

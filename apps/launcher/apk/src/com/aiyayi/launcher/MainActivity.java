@@ -129,6 +129,111 @@ public class MainActivity extends Activity {
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
 
+    // ---- vc61（2026-12-06）：壳层下拉刷新（观察式，零新依赖，不引 androidx）----
+    // 手势全程旁观（dispatchTouchEvent 只读不消费、不注入），WebView 滚动行为零劫持：
+    // 未到顶的下拉照常滚页面；到顶（scrollY==0，含内容不足一屏）继续下拉超阈值才 reload。
+    // 插页/自举页在前台时（ContentView 首子非本壳 root）DOWN 即不武装，只伺服面板层；
+    // 触发条件还要 mWebView 真挂在前台层（换层约定的 getParent 摘挂天然兼容，永不越层触发）。
+    private static final int PULL_REFRESH_DP = 80;   // 触发阈值（SwipeRefresh 默认 64dp，取稳一点）
+    private static final int PULL_CANCEL_DP = 16;    // 触发前上滑取消余量
+    private float mPullStartY = 0f;
+    private int mPullPointerId = -1;
+    private boolean mPullArmed = false;              // DOWN 时壳在前台且页面在顶 → 本轮有资格
+    private boolean mPullConsumed = false;           // 本轮已触发（防重复 reload）
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        trackPullRefresh(ev);
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private void trackPullRefresh(android.view.MotionEvent ev) {
+        try {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN: {
+                    // vc19/vc23：对话视图（/dsh）下拉完全不武装——聊天 iframe 内部滚动全交
+                    // 页面自己；只在标签页视图（根路径）武装。vc23 取证：SPA pushState 后
+                    // WebView.getUrl() 会同步 /dsh；武装判据再加页面就绪态（mLoadedOnce）——
+                    // 面板 HTML 未加载完时钩子必不存在，武装了也只能回落 reload（=假触发源）。
+                    String du = null;
+                    try { du = mWebView == null ? null : mWebView.getUrl(); } catch (Throwable ignore) {}
+                    mPullArmed = mWebView != null && panelShellInFront() && mLoadedOnce
+                            && (du == null || !du.contains("/dsh"))
+                            && mWebView.getScrollY() <= 0;
+                    mPullStartY = ev.getY();
+                    mPullPointerId = ev.getPointerId(0);
+                    mPullConsumed = false;
+                    if (mPullArmed) {
+                        EngineLog.append(this, "[pull] armed url=" + du
+                                + " scrollY=" + mWebView.getScrollY());   // vc23 取证线
+                    }
+                    break;
+                }
+                case android.view.MotionEvent.ACTION_MOVE: {
+                    if (mPullConsumed || !mPullArmed || mWebView == null) break;
+                    int pi = ev.findPointerIndex(mPullPointerId);
+                    if (pi < 0) break;
+                    float dy = ev.getY(pi) - mPullStartY;
+                    float dens = getResources().getDisplayMetrics().density;
+                    if (dy > PULL_REFRESH_DP * dens && mWebView.getScrollY() <= 0) {
+                        mPullConsumed = true;
+                        EngineLog.append(this, "[pull] 触发阈值 dy=" + (int) dy);   // vc23 取证线
+                        // vc19：武装时必非 /dsh（DOWN 已判否）——标签页视图走钩子只刷标签，
+                        // 引擎页等无钩子页面静默回落整页 reload。
+                        mWebView.evaluateJavascript(
+                                "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
+                                new android.webkit.ValueCallback<String>() {
+                            @Override public void onReceiveValue(String v) {
+                                if ("true".contains(String.valueOf(v))) {
+                                    toast("标签页已刷新");
+                                } else if (mWebView != null) {
+                                    EngineLog.append(MainActivity.this,
+                                            "[pull] 钩子未命中，回落 reload v=" + v);   // vc23 取证线
+                                    toast("刷新中…");
+                                    mWebView.reload();
+                                }
+                            }
+                        });
+                    } else if (dy < -PULL_CANCEL_DP * dens) {
+                        mPullArmed = false; // 上滑取消，本轮手势作废（不重武装）
+                    }
+                    break;
+                }
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    mPullArmed = false;
+                    mPullConsumed = false;
+                    mPullPointerId = -1;
+                    break;
+                default:
+                    break;
+            }
+        } catch (Throwable t) {
+            // 手势观察绝不影响触摸链路
+        }
+    }
+
+
+    /** 面板壳层是否在前台：ContentView 首子 ViewGroup 里挂着 mWebView（插页/自举页=LinearLayout 整体换层，判否）。 */
+    private boolean panelShellInFront() {
+        android.view.ViewGroup content = findViewById(android.R.id.content);
+        if (content == null || content.getChildCount() == 0 || mWebView == null) return false;
+        android.view.View top = content.getChildAt(0);
+        return top instanceof android.view.ViewGroup
+                && ((android.view.ViewGroup) top).indexOfChild(mWebView) >= 0;
+    }
+
+    /** vc18：当前是否停在对话视图（PWA SPA 路由 /dsh，聊天 iframe 所在页）——
+     *  下拉刷新作用域判据：/dsh 走标签页钩子（聊天不陪绑），其余视图整页 reload。 */
+    private boolean inDshView() {
+        try {
+            String u = mWebView.getUrl();
+            return u != null && u.contains("/dsh");
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @Override
     @SuppressLint("SetJavaScriptEnabled")
     protected void onCreate(Bundle savedInstanceState) {
@@ -208,6 +313,14 @@ public class MainActivity extends Activity {
                             handleEngineNpmUpgradeLink(u);
                         } else if ("engine-rollback".equals(act)) { // vc58 ④：快修还原（vc57 挂死现场）
                             handleEngineRollbackLink();
+                        } else if ("open-external".equals(act)) { // vc30 回补：外开/复制
+                            if ("1".equals(u.getQueryParameter("copy"))) {
+                                String cu = decodeExternalUrl(u.getQueryParameter("u"));
+                                if (cu == null || cu.isEmpty()) toast("复制失败：URL 无法解析");
+                                else copyExternalUrl(cu);
+                            } else {
+                                handleOpenExternal(u);
+                            }
                         }
                         return true; // 未知 aiyayi:// 一律吃掉：绝不交给外部浏览器/不触发加载
                     }
@@ -445,6 +558,13 @@ public class MainActivity extends Activity {
             else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
             else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
+            else if ("open-external".equals(act)) { // vc30 回补：外开/复制
+                if ("1".equals(u.getQueryParameter("copy"))) {
+                    String cu = decodeExternalUrl(u.getQueryParameter("u"));
+                    if (cu == null || cu.isEmpty()) toast("复制失败：URL 无法解析");
+                    else copyExternalUrl(cu);
+                } else handleOpenExternal(u);
+            }
             // 其余 host（account/read/adb/migrate）走既有 Activity 入口，不在此重复分发
         } catch (Throwable t) {
             EngineLog.append(this, "[deep-link] 处理异常: " + t.getClass().getSimpleName());
@@ -462,6 +582,7 @@ public class MainActivity extends Activity {
         if ("env-upgrade".equals(host)) return "env-upgrade";
         if ("engine-npm-upgrade".equals(host)) return "engine-npm-upgrade"; // vc56 ①
         if ("engine-rollback".equals(host)) return "engine-rollback"; // vc58 ④：快修还原通道
+        if ("open-external".equals(host)) return "open-external"; // vc30 回补：长按标签外开/复制
         return null;
     }
 
@@ -1103,7 +1224,48 @@ public class MainActivity extends Activity {
     private static final int FORENSICS_LINE_MS = 120_000;
     private volatile boolean forensicsDone = false;
 
+    private void guideBatteryExemption() {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            String pkg = getPackageName();
+            if (pm != null && pm.isIgnoringBatteryOptimizations(pkg)) return;   // 已豁免
+            android.content.SharedPreferences p = getSharedPreferences("test", MODE_PRIVATE);
+            if (p.getBoolean("battExemptDeclined", false)) return;              // 拒绝过不再打扰
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("防冻结设置")
+                    .setMessage("环境修复期间需要后台运行不被系统冻结。\n下一步请在系统页允许「娅伊自测」忽略电池优化（一次设置，长期有效）。")
+                    .setPositiveButton("去设置", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            try {
+                                startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                            } catch (Throwable t) {
+                                EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                        + t.getClass().getSimpleName());
+                            }
+                        }
+                    })
+                    .setNegativeButton("暂不", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            getSharedPreferences("test", MODE_PRIVATE)
+                                    .edit().putBoolean("battExemptDeclined", true).apply();
+                        }
+                    })
+                    .show();
+        } catch (Throwable t) {
+            EngineLog.append(this, "[batt-exempt] 引导失败: " + t.getClass().getSimpleName());
+        }
+    }
+
     private void doRelaunch(final Button go, final TextView st) {
+        // vc32 回补：修复语义探活+防冻伞+电池豁免（对齐 selftest vc21/32；端口生产 3090/3091）
+        try {
+            Intent fgs = new Intent(this, BootGuardService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(fgs);
+            else startService(fgs);
+        } catch (Throwable t) {
+            EngineLog.append(this, "[bootguard] 点火失败(不挡修复链): " + t.getClass().getSimpleName());
+        }
+        guideBatteryExemption();
         go.setEnabled(false);
         st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
         BootLogFeed.resetSession();
@@ -1959,6 +2121,107 @@ public class MainActivity extends Activity {
         if (mWebView != null && mWebView.canGoBack()) mWebView.goBack();
         else super.onBackPressed();
     }
+
+
+    /** vc20：长按标签外开——取 aiyayi://open-external?u=<encoded> 的 URL，Chrome 优先打开；
+     *  诊断用途：李浩在 Chrome 地址栏人肉核对端口/路径（iframe 里的页面到底来自谁）。 */
+    /** vc26：外开诊断链闭环——剪贴板永远拿得到完整带 token URL（浏览器地址栏被前端洗掉
+     *  是正常行为，见 vc25 取证）。PhoneBridgeServer.setPrimaryClip 同款写法。 */
+    private void copyExternalUrl(String url) {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) { toast("剪贴板不可用"); return; }
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("aiyayi", url));
+            toast("已复制完整 URL");
+        } catch (Throwable t) {
+            EngineLog.append(this, "[copy-url] 失败: " + t.getClass().getSimpleName());
+            toast("复制失败");
+        }
+    }
+
+    /** vc23 ①：外开 URL 断点取证（李浩实测：弹框 URL 带 token，Chrome 地址栏没带）。
+     *  编码链已验保真（encodeURIComponent→Uri.getQueryParameter 无损），弹框与外开是同一
+     *  变量；断点在 Chrome 侧——DSH 引擎前端登录消费 token 后把地址栏洗成干净路径，或旧
+     *  token 撞 401 被洗。壳侧能做的：①EngineLog 留真凭（Toast 值=Intent 值同源可比对）；
+     *  ②HTTP 预检 token 活性，401/403=token 已换代如实报，不把死链丢给 Chrome。 */
+    /** vc23 ①：外开 URL 断点取证（李浩实测：弹框 URL 带 token，Chrome 地址栏没带）。
+     *  vc27：u= 参数改 base64url 直传（PWA 侧 btoa+urlsafe 替换）——明文 URL 经
+     *  WebView/Uri 双层解析存在变形嫌疑（李浩 17:51：Intent 直跳异常、复制粘贴正常），
+     *  b64url 字符集零转义零歧义；兼容旧明文形态（含 :// 即视为明文渐进过渡）。 */
+    private static String decodeExternalUrl(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        if (raw.contains("://")) return raw;   // 旧明文形态直通
+        try {
+            byte[] b = android.util.Base64.decode(
+                    raw.replace('-', '+').replace('_', '/'),
+                    android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+            String s = new String(b, "UTF-8");
+            return s.contains("://") ? s : null;   // 解出的必须像 URL，否则视为坏参数
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void handleOpenExternal(android.net.Uri u) {
+        String target = decodeExternalUrl(u.getQueryParameter("u"));   // vc27：b64url 解码
+        if (target == null || target.isEmpty()) { toast("外开失败：URL 为空或无法解析"); return; }
+        final String url = target;
+        EngineLog.append(this, "[open-external] Intent URL(与弹框同源): " + url);
+        // token 活性预检（有 token 才检；无 token 的面板页直开）。
+        // vc25 取证定案（李浩 17:23 误报疑案根修）：vc24 的 HttpURLConnection 自动跟随
+        // 303 重定向——引擎对带 token GET 回 303+Set-Cookie(dsh-auth)，跟随请求不带
+        // cookie（无 CookieManager）→ 跟随响应 401 → 被误判「token 已失效」。
+        // 实测铁证：303 Location=./ + Set-Cookie dsh-auth → 手动带 cookie 跟随 = 200。
+        // 修法=禁止自动跟随（setInstanceFollowRedirects(false)）只判首响应：
+        // 2xx/3xx=token 活（303 是有效铁证）；401/403 才是真失效；超时=无法验证放行。
+        if (url.contains("token=")) {
+            final String furl = url;
+            new Thread(new Runnable() { @Override public void run() {
+                int code = -1;
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL(furl).openConnection();
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(5000);
+                    c.setInstanceFollowRedirects(false);   // vc25：303 是 token 有效铁证，绝不跟随
+                    code = c.getResponseCode();
+                    c.disconnect();
+                } catch (Throwable ignore) {}
+                final int fcode = code;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (fcode == 401 || fcode == 403) {
+                        toast("token 已失效：回壳内点一下该标签（拿新地址）再长按外开");
+                    } else {
+                        // 2xx/3xx（303=有效）/无法验证（超时抖动）都放行：诊断工具不替用户做主
+                        toast(furl);   // 长 Toast 展示完整 URL（人眼可核，与 EngineLog 同值）
+                        // vc28 ②（李浩 18:06 定案）：两步 Intent——Chrome 首请求若直开面板
+                        // 首页 /，token 的 Set-Cookie 还没种上（303 登录流时序）；先静默开
+                        // /?token=…（303→种 dsh-auth cookie），300ms 后再开 /（cookie 已在
+                        // →200 直出）。用户视角只见最后一屏。无 token URL 直开不走两步。
+                        String plain = furl.split("\\?", 2)[0];   // 去 query 的面板首页
+                        if (fcode == 303 && plain.startsWith("http://127.0.0.1:3092")) {
+                            openExternally(MainActivity.this, furl);   // 第一步：种 cookie
+                            new Thread(new Runnable() { @Override public void run() {
+                                try { Thread.sleep(300); } catch (InterruptedException ie) { return; }
+                                runOnUiThread(new Runnable() { @Override public void run() {
+                                    openExternally(MainActivity.this, plain);   // 第二步：cookie 已在
+                                } });
+                            } }, "aiyayi-open-ext-step2").start();
+                        } else {
+                            openExternally(MainActivity.this, furl);
+                        }
+                    }
+                } });
+            } }, "aiyayi-open-ext-check").start();
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override public void run() { toast(url); }
+        });
+        openExternally(this, url);
+    }
+
 
     @Override
     protected void onDestroy() {
