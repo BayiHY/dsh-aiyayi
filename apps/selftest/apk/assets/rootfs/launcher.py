@@ -3161,12 +3161,15 @@ async function tabLongPressMenu(t, btn){
   }
   if (!url) { toast('该标签暂无可外开地址'); return; }
   if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
-  // vc26：菜单双项——确定=外开，取消里再问一次=复制链接（原生 confirm 只有两键，
-  // 用两段式：先问外开，点了取消再问复制，两个都取消=什么都不做）。
+  // vc27：u= 参数改 base64url 直传（b64url 字符集 -_A-Za-z0-9 零转义需求）——URL 明文经
+  // WebView/Uri 双层解析存在变形嫌疑（李浩 17:51 实测：Intent 直跳异常、复制粘贴正常），
+  // base64 编解码两端各自一次、字符集零歧义，绕开全部解码陷阱。壳侧 URL_SAFE|NO_PADDING 解。
+  const b64u = btoa(unescape(encodeURIComponent(url)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const goOpen = confirm('在外部浏览器打开？\n' + t.name + '\n' + url);
-  if (goOpen) { location.href = 'aiyayi://open-external?u=' + encodeURIComponent(url); return; }
+  if (goOpen) { location.href = 'aiyayi://open-external?u=' + b64u; return; }
   const goCopy = confirm('不外开。要复制完整链接吗？\n' + url);
-  if (goCopy) location.href = 'aiyayi://open-external?u=' + encodeURIComponent(url) + '&copy=1';
+  if (goCopy) location.href = 'aiyayi://open-external?u=' + b64u + '&copy=1';
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;

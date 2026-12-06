@@ -318,8 +318,8 @@ public class MainActivity extends Activity {
                             handleEngineRollbackLink();
                         } else if ("open-external".equals(act)) { // vc20：长按标签→外部浏览器打开
                             if ("1".equals(u.getQueryParameter("copy"))) {   // vc26：复制链接分支
-                                String cu = u.getQueryParameter("u");
-                                if (cu == null || cu.isEmpty()) toast("复制失败：URL 为空");
+                                String cu = decodeExternalUrl(u.getQueryParameter("u"));   // vc27
+                                if (cu == null || cu.isEmpty()) toast("复制失败：URL 无法解析");
                                 else copyExternalUrl(cu);
                             } else {
                                 handleOpenExternal(u);
@@ -568,8 +568,8 @@ public class MainActivity extends Activity {
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
             else if ("open-external".equals(act)) { // vc20：外开（vc26 复制分支）
                 if ("1".equals(u.getQueryParameter("copy"))) {
-                    String cu = u.getQueryParameter("u");
-                    if (cu == null || cu.isEmpty()) toast("复制失败：URL 为空");
+                    String cu = decodeExternalUrl(u.getQueryParameter("u"));   // vc27
+                    if (cu == null || cu.isEmpty()) toast("复制失败：URL 无法解析");
                     else copyExternalUrl(cu);
                 } else handleOpenExternal(u);
             }
@@ -2179,9 +2179,27 @@ public class MainActivity extends Activity {
      *  变量；断点在 Chrome 侧——DSH 引擎前端登录消费 token 后把地址栏洗成干净路径，或旧
      *  token 撞 401 被洗。壳侧能做的：①EngineLog 留真凭（Toast 值=Intent 值同源可比对）；
      *  ②HTTP 预检 token 活性，401/403=token 已换代如实报，不把死链丢给 Chrome。 */
+    /** vc23 ①：外开 URL 断点取证（李浩实测：弹框 URL 带 token，Chrome 地址栏没带）。
+     *  vc27：u= 参数改 base64url 直传（PWA 侧 btoa+urlsafe 替换）——明文 URL 经
+     *  WebView/Uri 双层解析存在变形嫌疑（李浩 17:51：Intent 直跳异常、复制粘贴正常），
+     *  b64url 字符集零转义零歧义；兼容旧明文形态（含 :// 即视为明文渐进过渡）。 */
+    private static String decodeExternalUrl(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        if (raw.contains("://")) return raw;   // 旧明文形态直通
+        try {
+            byte[] b = android.util.Base64.decode(
+                    raw.replace('-', '+').replace('_', '/'),
+                    android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+            String s = new String(b, "UTF-8");
+            return s.contains("://") ? s : null;   // 解出的必须像 URL，否则视为坏参数
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private void handleOpenExternal(android.net.Uri u) {
-        String target = u.getQueryParameter("u");
-        if (target == null || target.isEmpty()) { toast("外开失败：URL 为空"); return; }
+        String target = decodeExternalUrl(u.getQueryParameter("u"));   // vc27：b64url 解码
+        if (target == null || target.isEmpty()) { toast("外开失败：URL 为空或无法解析"); return; }
         final String url = target;
         EngineLog.append(this, "[open-external] Intent URL(与弹框同源): " + url);
         // token 活性预检（有 token 才检；无 token 的面板页直开）。
