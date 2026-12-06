@@ -2475,6 +2475,10 @@ footer .legacy{color:#5b6472;font-size:10px;text-decoration:underline}
 .rh-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #3a4a5f;background:#1a2230;color:#e8eaed;font-size:14px;margin-bottom:8px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 body.view-dsh{max-width:none;padding:8px}
 body.view-dsh #viewConsole{display:none}
+/* vc30 ②（追一天终局修）：对话视图下 body 直接子元素里除 #viewDsh 外一律不渲染——
+   不依赖 JS 摘挂时序/状态记忆/实机路径差异，纯 CSS 封死全部可能（含未来新增区块）。
+   #tabMenu 浮层菜单单列豁免。 */
+body.view-dsh > :not(#viewDsh):not(#tabMenu){display:none!important}
 body.view-console #viewDsh{display:none}
 #viewDsh{display:flex;flex-direction:column;height:calc(100vh - 16px)}
 .dshbar{display:flex;align-items:center;gap:2px;min-height:36px}

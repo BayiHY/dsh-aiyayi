@@ -2762,6 +2762,10 @@ footer .legacy{color:#5b6472;font-size:10px;text-decoration:underline}
 .rh-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #3a4a5f;background:#1a2230;color:#e8eaed;font-size:14px;margin-bottom:8px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 body.view-dsh{max-width:none;padding:8px}
 body.view-dsh #viewConsole{display:none!important}
+/* vc30 ②（追一天终局修）：对话视图下 body 直接子元素里除 #viewDsh 外一律不渲染——
+   不依赖 JS 摘挂时序/状态记忆/实机路径差异，纯 CSS 封死全部可能（含未来新增区块）。
+   #tabMenu 浮层菜单单列豁免（z-index 98 的长按菜单不受影响，它 position:fixed 在 body 下）。 */
+body.view-dsh > :not(#viewDsh):not(#tabMenu){display:none!important}
 body.view-console #viewDsh{display:none!important}
 /* vc15 钉⑥：hidden 属性失效兜底——#viewDsh 的 display:flex 会压过 [hidden] 的 UA 样式，
    脚本早死/状态偏移时两视图叠显（2026-12-03 23:05 聊天页下半部叠管理页实况）。 */
