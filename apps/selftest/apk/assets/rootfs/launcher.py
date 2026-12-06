@@ -2889,6 +2889,8 @@ async function jfetch(url, opts){
 }
 async function refresh(){
   try{
+    // vc19：对话视图已把 #viewConsole 摘出 DOM——内部节点 getElementById 落空，静默跳过渲染
+    if ($('autoRefresh') == null) return;
     const s = await jfetch('/api/status');
     const inst = s.instance || {};
     const running = inst.running === true;
@@ -2944,6 +2946,8 @@ async function refresh(){
 }
 async function refreshLog(){
   try{
+    // vc19：console 摘出期间 log/logMeta 不在文档流，静默跳过（回控制台后 refresh 会补渲染）
+    if ($('log') == null || $('logMeta') == null) return;
     const j = await jfetch('/api/logs?n=100');
     const t = j.lines || [];
     $('log').textContent = t.length ? t.join('\\n') : '（日志为空）';
@@ -3013,11 +3017,28 @@ $('btnDsh').onclick = async (e) => {
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
 };
 // ===== SPA 视图路由（/ 控制台 · /dsh 标签页）=====
+// vc19（2026-12-06 李浩点破"别研究怎么遮住"）：对话视图激活时把 #viewConsole 从渲染里
+// 整个移除（removeChild 摘出 DOM 流，回控制台时原位插回）——CSS 类切换/hidden 属性
+// 在实机WebView 仍出现过残留，结构移除后文档流里 console 零节点，无内容可滚出。
+// 摘挂引用保存在模块级，避免重复摘挂与引用丢失。
+let __vcConsoleNode = null;
 function showView(v){
   document.body.className = 'view-' + v;   // 单一路径设 body 类：进入任一视图时另一视图的类必被清除
   $('viewDsh').hidden = v !== 'dsh';
-  $('viewConsole').hidden = v === 'dsh';
-  $('viewConsole').toggleAttribute('hidden', v === 'dsh');   // 双保险：hidden 属性兜底互斥
+  const vc = $('viewConsole');
+  if (v === 'dsh') {
+    if (vc && vc.parentNode) { __vcConsoleNode = vc; vc.parentNode.removeChild(vc); }   // 结构移除
+  } else {
+    if (!vc && __vcConsoleNode) {
+      const vd = $('viewDsh');
+      (vd && vd.parentNode) ? vd.parentNode.insertBefore(__vcConsoleNode, vd.nextSibling)
+                            : document.body.appendChild(__vcConsoleNode);               // 原位插回
+      __vcConsoleNode = null;
+    } else if (vc) {
+      vc.hidden = false;
+      vc.removeAttribute('hidden');
+    }
+  }
   window.scrollTo(0, 0);
 }
 function navigate(v, push){
@@ -3299,7 +3320,7 @@ $('btnEhCheck').onclick = () => ehRefresh();
 ehRefresh();
 $('btnRefresh').onclick = () => refreshLog();
 $('autoRefresh').onchange = (e) => { refreshLog(); };
-setInterval(() => { if ($('autoRefresh').checked) refresh(); }, 3000);
+setInterval(() => { if ($('autoRefresh') && $('autoRefresh').checked) refresh(); }, 3000);   // vc19：console 摘出期间 autoRefresh 不在 DOM，判空
 // vc15 钉②：hintClose 一次点击即收起——旧实现在「两连 body」畸形 DOM 下
 // getElementById('pwaHint') 命中前一个 body 里的孤儿节点，.remove() 落空（事件冒泡的
 // onclick 不受影响、按钮照响，但界面不动 =「两连点不消」）。现在三保险：

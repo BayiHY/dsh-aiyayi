@@ -151,7 +151,11 @@ public class MainActivity extends Activity {
         try {
             switch (ev.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN: {
-                    mPullArmed = mWebView != null && panelShellInFront() && mWebView.getScrollY() <= 0;
+                    // vc19 修订（李浩 vc18 实机反馈）：对话视图（/dsh）下拉**完全不武装**——
+                    // 聊天 iframe 的内部滚动全交给页面自己，壳层任何动作都不做；只在标签页
+                    // 视图（根路径）武装。原 scrollY<=0 判据保留（根路径内容不足一屏也算顶）。
+                    mPullArmed = mWebView != null && panelShellInFront() && !inDshView()
+                            && mWebView.getScrollY() <= 0;
                     mPullStartY = ev.getY();
                     mPullPointerId = ev.getPointerId(0);
                     mPullConsumed = false;
@@ -165,25 +169,20 @@ public class MainActivity extends Activity {
                     float dens = getResources().getDisplayMetrics().density;
                     if (dy > PULL_REFRESH_DP * dens && mWebView.getScrollY() <= 0) {
                         mPullConsumed = true;
-                        if (inDshView()) {
-                            // vc18 追加（李浩 12:58 反馈）：对话视图下拉只刷标签页，聊天
-                            // iframe 不陪绑——面板钩子 window.__yiyiRefreshTabs()（launcher.py
-                            // vc18+ 提供；旧版页面无钩子时静默回落整页 reload，行为不劣化）。
-                            final String u = String.valueOf(mWebView.getUrl());
-                            mWebView.evaluateJavascript(
-                                    "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
-                                    new android.webkit.ValueCallback<String>() {
-                                @Override public void onReceiveValue(String v) {
-                                    if (!"true".contains(String.valueOf(v))) {
-                                        if (mWebView != null) mWebView.reload();
-                                    }
+                        // vc19：武装时必非 /dsh（DOWN 已判否）——标签页视图走钩子只刷标签，
+                        // 引擎页等无钩子页面静默回落整页 reload。
+                        mWebView.evaluateJavascript(
+                                "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
+                                new android.webkit.ValueCallback<String>() {
+                            @Override public void onReceiveValue(String v) {
+                                if ("true".contains(String.valueOf(v))) {
+                                    toast("标签页已刷新");
+                                } else if (mWebView != null) {
+                                    toast("刷新中…");
+                                    mWebView.reload();
                                 }
-                            });
-                            toast("标签页已刷新");
-                        } else {
-                            toast("刷新中…");
-                            mWebView.reload(); // reload 保持当前 URL
-                        }
+                            }
+                        });
                     } else if (dy < -PULL_CANCEL_DP * dens) {
                         mPullArmed = false; // 上滑取消，本轮手势作废（不重武装）
                     }
