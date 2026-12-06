@@ -2760,19 +2760,34 @@ function showView(v){
   $('viewDsh').hidden = v !== 'dsh';
   const vc = $('viewConsole');
   if (v === 'dsh') {
-    if (vc && vc.parentNode) { __vcConsoleNode = vc; vc.parentNode.removeChild(vc); }   // 结构移除
+    // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
+    // 已摘则 vc 为 null 直接跳过），不再依赖"上次插回了没有"的状态记忆；
+    // 同时叠加 visibility:hidden+height:0+overflow:hidden 内联兜底——就算未来某条路径
+    // 把节点弄回文档流，也零占位零渲染（双保险，插回逻辑只恢复可见性）。
+    if (vc && vc.parentNode) { __vcConsoleNode = vc; vc.parentNode.removeChild(vc); }
   } else {
     if (!vc && __vcConsoleNode) {
       const vd = $('viewDsh');
       (vd && vd.parentNode) ? vd.parentNode.insertBefore(__vcConsoleNode, vd.nextSibling)
                             : document.body.appendChild(__vcConsoleNode);               // 原位插回
       __vcConsoleNode = null;
+      __vcSetHidden(vc0());
     } else if (vc) {
       vc.hidden = false;
       vc.removeAttribute('hidden');
+      __vcSetHidden(vc);
     }
   }
   window.scrollTo(0, 0);
+}
+function vc0(){ return document.getElementById('viewConsole'); }
+function __vcSetHidden(el){   // vc29 ③：console 可见性统一出口（display 由 body 类+hidden 管，内联只管"若在流里也看不见"）
+  if (!el) return;
+  if (document.body.classList.contains('view-dsh')) {
+    el.style.visibility = 'hidden'; el.style.height = '0'; el.style.overflow = 'hidden';
+  } else {
+    el.style.visibility = ''; el.style.height = ''; el.style.overflow = '';
+  }
 }
 function navigate(v, push){
   showView(v);
@@ -2891,6 +2906,9 @@ if (typeof window.__yiyiRefreshTabs !== 'function') {
     || (__yiyiTabsBusy = tabsInit().finally(() => { __yiyiTabsBusy = null; }));
 }
 rhLoad();
+// vc29 ③：初始路由也过一遍可见性兜底（body 初始类=view-console，正常走不到 dsh 分支，
+// 但壳层 deep link 直达 /dsh 时 ensure 兜底生效）。
+__vcSetHidden(document.getElementById('viewConsole'));
 showView(location.pathname === '/dsh' ? 'dsh' : 'console');   // 初始路由：直达 /dsh 时直接进标签页（不推历史）
 // ===== 插件健康 =====
 let pkTarget = null, pkTimer = null;
