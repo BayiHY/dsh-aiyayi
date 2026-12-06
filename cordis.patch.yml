@@ -317,6 +317,19 @@
               resurrection: true
               # proactive 显式写 true：与代码新默认对齐，引擎重启加载后生效。
               proactive: true
+          # 思考档自动调节（1.29.0 未发布，默认关）：本体会话收到真实用户消息
+          # 时做轻分类——纯闲聊/寒暄轮自动降 low（省 token、回复快），带工具
+          # 调用/派活/排障/长任务特征回 high。只动 reasoningEffort 一个参数
+          # （provider/model 保持会话现状）；时机=agent/inbox/inserted（消息
+          # 入箱、claim 之前，select 的 pending 投影本轮 prep 即生效）。护栏：
+          # 用户手选过档位/模型的会话永久让位（model/selection 事件流 +
+          # 本地形账区分插件写入与用户手选）；Auto/浮动别名模型查不到 efforts
+          # 一律跳过；同会话连续同档不重复 select。分类是保守启发式——宁可
+          # 漏调不可误调，拿不准就不动。开关关=不挂任何监听、零行为。
+          - id: aiyayi-effort-auto
+            name: 'dsh-aiyayi/effort-auto'
+            config:
+              enabled: false
           # 压缩前沉淀（1.5.37）：在 dsh-compaction-basic 动手压缩前，把值得沉淀的
           # 知识先落盘（docs/ 经验文档 + 记忆 + 索引），让压缩只清流水。时机A=接近
           # 阈值自动触发（pre-step 量 token，ratio×threshold）；时机B=本体用
