@@ -2158,11 +2158,12 @@ public class MainActivity extends Activity {
         final String url = target;
         EngineLog.append(this, "[open-external] Intent URL(与弹框同源): " + url);
         // token 活性预检（有 token 才检；无 token 的面板页直开）。
-        // vc24 取证修订（李浩 16:30 实测「token 已换代」疑案）：账本 token 对引擎 HEAD/API
-        // 均 401 秒回=token 真失效（壳内页面靠已建立 session cookie 活着，不依赖 URL token）；
-        // Toast 判定正确。但 GET /?token 大响应存在瞬抖挂死形态（实测 3s/12s 超时后自行恢复），
-        // 1.5s 超时会把"响应慢"误判成"拒绝"——超时放宽 5s，挂死样本超时算"无法验证"放行，
-        // 只有明确 401/403 才拦截。
+        // vc25 取证定案（李浩 17:23 误报疑案根修）：vc24 的 HttpURLConnection 自动跟随
+        // 303 重定向——引擎对带 token GET 回 303+Set-Cookie(dsh-auth)，跟随请求不带
+        // cookie（无 CookieManager）→ 跟随响应 401 → 被误判「token 已失效」。
+        // 实测铁证：303 Location=./ + Set-Cookie dsh-auth → 手动带 cookie 跟随 = 200。
+        // 修法=禁止自动跟随（setInstanceFollowRedirects(false)）只判首响应：
+        // 2xx/3xx=token 活（303 是有效铁证）；401/403 才是真失效；超时=无法验证放行。
         if (url.contains("token=")) {
             final String furl = url;
             new Thread(new Runnable() { @Override public void run() {
@@ -2172,6 +2173,7 @@ public class MainActivity extends Activity {
                             new java.net.URL(furl).openConnection();
                     c.setConnectTimeout(3000);
                     c.setReadTimeout(5000);
+                    c.setInstanceFollowRedirects(false);   // vc25：303 是 token 有效铁证，绝不跟随
                     code = c.getResponseCode();
                     c.disconnect();
                 } catch (Throwable ignore) {}
@@ -2180,7 +2182,7 @@ public class MainActivity extends Activity {
                     if (fcode == 401 || fcode == 403) {
                         toast("token 已失效：回壳内点一下该标签（拿新地址）再长按外开");
                     } else {
-                        // 200 或无法验证（超时/网络抖动）都放行：外开是诊断工具，别替用户做主
+                        // 2xx/3xx（303=有效）/无法验证（超时抖动）都放行：诊断工具不替用户做主
                         toast(furl);   // 长 Toast 展示完整 URL（人眼可核，与 EngineLog 同值）
                         openExternally(MainActivity.this, furl);
                     }
