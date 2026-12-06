@@ -635,6 +635,15 @@ public class MainActivity extends Activity {
                 return;
             }
             if (EngineManager.isRunning()) return; // 拉起中：不重复点火
+            // vc21 ②：深链拉起链同样顶防冻结伞（面板页点的启动也走这）
+            try {
+                Intent fgs = new Intent(MainActivity.this, BootGuardService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(fgs);
+                else startService(fgs);
+            } catch (Throwable t) {
+                EngineLog.append(MainActivity.this, "[bootguard] 深链点火失败(不挡拉起链): "
+                        + t.getClass().getSimpleName());
+            }
             EngineLog.append(MainActivity.this, "[engine-start] 深链触发拉起链（面板控制页引导出口）");
             BootLogFeed.resetSession();
             BootLogFeed.stage("拉起流程开始（面板控制页「启动实例」深链）");
@@ -1120,7 +1129,7 @@ public class MainActivity extends Activity {
         page.addView(msg);
 
         final Button go = new Button(this);
-        go.setText("拉起环境");
+        go.setText("修复环境");   // vc21（李浩 14:52 点名）：拉起→修复语义（环境异常时一键修复）
         go.setTextColor(Color.WHITE);
         go.setTextSize(15);
         go.setPadding(0, dp(12), 0, dp(12));
@@ -1184,7 +1193,7 @@ public class MainActivity extends Activity {
                 // 拉起按钮=第一个 Button（构建顺序：go 在 back 前）
                 for (int i = 0; i < pg.getChildCount(); i++) {
                     android.view.View c = pg.getChildAt(i);
-                    if (c instanceof Button && "拉起环境".equals(((Button) c).getText().toString())) {
+                    if (c instanceof Button && "修复环境".equals(((Button) c).getText().toString())) {
                         c.performClick();
                         return;
                     }
@@ -1204,7 +1213,57 @@ public class MainActivity extends Activity {
     private static final int FORENSICS_LINE_MS = 120_000;
     private volatile boolean forensicsDone = false;
 
+    /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
+     *  跳系统 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权页，用户点一次即永久豁免；
+     *  已豁免或拒绝后不再打扰（prefs 记忆）。 */
+    private void guideBatteryExemption() {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            String pkg = getPackageName();
+            if (pm != null && pm.isIgnoringBatteryOptimizations(pkg)) return;   // 已豁免
+            android.content.SharedPreferences p = getSharedPreferences("test", MODE_PRIVATE);
+            if (p.getBoolean("battExemptDeclined", false)) return;              // 拒绝过不再打扰
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("防冻结设置")
+                    .setMessage("环境修复期间需要后台运行不被系统冻结。\n下一步请在系统页允许「娅伊自测」忽略电池优化（一次设置，长期有效）。")
+                    .setPositiveButton("去设置", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            try {
+                                startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                            } catch (Throwable t) {
+                                EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                        + t.getClass().getSimpleName());
+                            }
+                        }
+                    })
+                    .setNegativeButton("暂不", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            getSharedPreferences("test", MODE_PRIVATE)
+                                    .edit().putBoolean("battExemptDeclined", true).apply();
+                        }
+                    })
+                    .show();
+        } catch (Throwable t) {
+            EngineLog.append(this, "[batt-exempt] 引导失败: " + t.getClass().getSimpleName());
+        }
+    }
+
     private void doRelaunch(final Button go, final TextView st) {
+        // vc21 ①：修复语义——先探活，环境其实活着（竞态恢复/误判）就不重跑启动链直接进面板
+        if (engineUp()) {
+            toast("环境已在运行，直接进面板");
+            switchToPanelAfterBoot(go);
+            return;
+        }
+        // vc21 ②：启动期防冻结 FGS——修复/拉起链全程顶伞，双探活通过自收（180s 兜底）
+        try {
+            Intent fgs = new Intent(this, BootGuardService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(fgs);
+            else startService(fgs);
+        } catch (Throwable t) {
+            EngineLog.append(this, "[bootguard] 点火失败(不挡修复链): " + t.getClass().getSimpleName());
+        }
+        guideBatteryExemption();   // vc21 ②：HyperOS 冻结豁免引导（一次即可）
         go.setEnabled(false);
         st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
         BootLogFeed.resetSession();
@@ -1546,7 +1605,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         bootBtn = new Button(this);
-        bootBtn.setText("拉起环境");
+        bootBtn.setText("修复环境");   // vc21：与插页按钮同口径（拉起→修复语义）
         bootBtn.setEnabled(false);
         bootBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { startBootstrap(); }

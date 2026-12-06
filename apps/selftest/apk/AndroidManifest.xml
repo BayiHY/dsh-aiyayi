@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.aiyayi.yayiselftest"
-    android:versionCode="20"
-    android:versionName="0.2.8-alpha">
+    android:versionCode="21"
+    android:versionName="0.2.9-alpha">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
 
@@ -71,6 +71,15 @@
             android:foregroundServiceType="specialUse|dataSync">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="用户授权的无线调试通道：维持本机 ADB 连接并提供工具接口"/>
+        </service>
+
+        <!-- vc21 ②：启动期防冻结 FGS（one-shot）——环境修复/拉起链全程顶伞，
+             3092/3093 双探活通过即收回（stopForeground），180s 超时自停兜底。 -->
+        <service android:name=".BootGuardService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|dataSync">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="环境修复/拉起期间的前台服务伞：防止系统冻结启动链"/>
         </service>
 
         <!-- 开机恢复（一次性，非周期）：BOOT_COMPLETED + MY_PACKAGE_REPLACED -->
