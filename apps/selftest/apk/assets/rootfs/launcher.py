@@ -776,6 +776,43 @@ def pgrp_members(pgid):
     return [p for p in read_proc_pids() if proc_pgrp(p) == pgid]
 
 
+# vc32 ②：引擎重启一键端点状态机（幂等保护+防半死态）。
+_RESTART_LOCK = threading.Lock()
+_RESTART_STATE = {"busy": False, "ts": 0, "last": ""}
+
+def api_engine_restart(self=None):
+    """vc32 ②：POST /api/engine/restart——串 stop（按 runtime.pid 账本，红线复检同
+    api_stop）→ 探死 → 深链 engine-start 交 APP 拉起（vc53 拆分边界：面板永不 spawn
+    引擎，"起"的一步仍由 EngineManager 权威链做）→ 探活回报。幂等：重启中拒绝重复
+    触发（_RESTART_STATE.busy，120s 兜底自清防卡死）；APP 不在前台时深链走系统分发。"""
+    with _RESTART_LOCK:
+        if _RESTART_STATE["busy"]:
+            return {"ok": False, "busy": True,
+                    "error": "重启进行中（%d 秒前触发），拒绝重复触发" % int(time.time() - _RESTART_STATE["ts"])}
+        _RESTART_STATE["busy"] = True
+        _RESTART_STATE["ts"] = time.time()
+    try:
+        stop_res = api_stop(self)
+        # 探死：最多 8s 等 TCP 落（引擎真死才算 stop 完成半程）
+        dead = False
+        for _ in range(16):
+            if not _tcp_alive(SELF_ENGINE_PORT, 0.8):
+                dead = True
+                break
+            time.sleep(0.5)
+        _RESTART_STATE["last"] = ("stop=%s dead=%s" % (
+            stop_res.get("ok", "?") if isinstance(stop_res, dict) else "?", dead))
+        if not dead:
+            return {"ok": False, "restart_state": _RESTART_STATE,
+                    "error": "stop 后 3092 仍监听（可能 pid 账本失准）——不强行拉起，请走 APP 修复环境"}
+        # "起"交 APP：深链（壳内被拦截直走 EngineManager.start；浏览器走系统分发 intent-filter）
+        return {"ok": True, "self_mode": True, "restart_state": _RESTART_STATE,
+                "deep_link": "aiyayi://engine-start",
+                "message": "引擎已停（探死确认）——已交 APP 拉起（aiyayi://engine-start）；"
+                           "拉起完成由 APP 探活（BootGuard 3092/3093 双通自收伞）。"}
+    finally:
+        _RESTART_STATE["busy"] = False   # 深链已交出，端点职责终止（拉起态归 APP）
+
 def api_stop(self=None):
     if SELF_MODE:
         # vc45 ①：启停权交还——按 runtime.pid 账本停自家引擎（SIGTERM 整组→等 3s→SIGKILL）。
@@ -929,6 +966,69 @@ def plugin_dev_info():
     return dev
 
 
+# vc32 ③：引擎半死（lost-wakeup）侦测状态机——TCP 通但 HTTP 超时连续 N 次→判半死。
+# 今天 18:08 复现形态：3092 TCP UP、HTTP 全超时（>3 次×8s）——看门狗只探 3093 面板层，
+# 引擎半死它看不见。这里挂进 api_status 的探活路径（控制页每 3s 轮询一次天然驱动）。
+_HALFDEAD = {"n": 0, "fired_at": 0}
+_HALFDEAD_N = 3          # 连续 3 次（控制页 3s 轮询≈9s 内判定）
+_HALFDEAD_COOLDOWN = 120  # 触发后 120s 冷却（深链已交 APP，别连环触发）
+
+def _engine_http_probe():
+    """HTTP 层探 3092（区别于 _tcp_alive）：带超时 GET，任何 HTTP 应答（含 401/303）=活；
+    TCP 通但 read 超时=半死形态主信号。返回 'ok' | 'halfdead' | 'down' | 'off'。"""
+    if not _tcp_alive(SELF_ENGINE_PORT, 1.0):
+        return "down" if not _engine_pid_alive() else "down"
+    try:
+        import http.client as _hc
+        _c = _hc.HTTPConnection("127.0.0.1", SELF_ENGINE_PORT, timeout=3.5)
+        _c.request("GET", "/")
+        _r = _c.getresponse()
+        _r.read()
+        _c.close()
+        return "ok"   # 任何状态码（401/303/200）都=HTTP 栈活
+    except Exception:
+        return "halfdead"   # TCP 通但 HTTP 无应答
+
+def _engine_pid_alive():
+    try:
+        return pid_alive(int(open(SELF_RUNTIME_PID).read().strip()))
+    except Exception:
+        return False
+
+def engine_halfdead_check():
+    """进 api_status 调用：半死计数+触发判定。触发动作=EngineLog 留痕（写用户存储日志，
+    壳侧拉取显示）+ 深链引导字段带出（前端 location.href 跳修复）。冷却内不重复触发。"""
+    st = _engine_http_probe()
+    if st == "halfdead":
+        _HALFDEAD["n"] += 1
+    else:
+        _HALFDEAD["n"] = 0
+        return {"halfdead": False, "probe": st}
+    fired = False
+    if _HALFDEAD["n"] >= _HALFDEAD_N and (time.time() - _HALFDEAD["fired_at"]) > _HALFDEAD_COOLDOWN:
+        _HALFDEAD["fired_at"] = time.time()
+        fired = True
+        # 留痕：三路（boot_log 面板围观 + 用户存储日志 + 内存状态）
+        try:
+            BootLogFeed_ok = None
+            line = "[halfdead] 3092 半死判定（TCP通/HTTP超时×%d）——已交 APP 修复链（aiyayi://engine-start）" % _HALFDEAD["n"]
+            try:
+                with open("/sdcard/1/dsh/logs/yayiselftest/bootpanel-" + time.strftime("%Y%m%d") + ".log",
+                          "a", encoding="utf-8", errors="replace") as _f:
+                    _f.write("[" + time.strftime("%Y-%m-%d %H:%M:%S") + "] " + line + "\n")
+            except Exception:
+                pass
+            try:
+                with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as _f:
+                    _f.write("\n[launcher " + time.strftime("%Y-%m-%d %H:%M:%S") + "] " + line + "\n")
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return {"halfdead": _HALFDEAD["n"] >= _HALFDEAD_N, "n": _HALFDEAD["n"],
+            "fired": fired, "cooldown_left": max(0, int(_HALFDEAD_COOLDOWN - (time.time() - _HALFDEAD["fired_at"]))),
+            "probe": st, "deep_link": "aiyayi://engine-start" if fired else None}
+
 def api_status():
     reap_active()
     cfg = load_config()
@@ -945,6 +1045,7 @@ def api_status():
         },
         "instance": instance_status(),
         "engine_watch": engine_watch_info(cfg),
+        "engine_halfdead": engine_halfdead_check(),   # vc32 ③：半死侦测（TCP通/HTTP超时×3→自动修复链）
         "node_processes": list_node_processes(),
         "plugin_dev": plugin_dev_info(),   # selftest 裁决③：插件热挂载目录状态
         "protected_ports": sorted(PROTECTED_PORTS),
@@ -2854,6 +2955,7 @@ __MIG_TILE__
   <div class="status off" id="status">加载中…</div>
   <div class="actions">
     <button id="btnStart" class="btn primary">启动实例</button>
+    <button id="btnEngineRestart" class="btn" style="background:#2b3b52;color:#e8eaed">重启引擎</button>
     <button id="btnStop" class="btn danger">停止实例</button>
   </div>
   <div class="kv" id="kv"></div>
@@ -2946,6 +3048,9 @@ async function refresh(){
     // vc19：对话视图已把 #viewConsole 摘出 DOM——内部节点 getElementById 落空，静默跳过渲染
     if ($('autoRefresh') == null) return;
     const s = await jfetch('/api/status');
+    // vc32 ③：半死侦测触发——后台自动跳深链交 APP 修复（每 120s 冷却，状态机在端点侧）
+    const hd = s.engine_halfdead;
+    if (hd && hd.fired && hd.deep_link) { toast('引擎半死已侦测，自动交 APP 修复…'); location.href = hd.deep_link; }
     const inst = s.instance || {};
     const running = inst.running === true;
     $('port').textContent = inst.port ?? '—';
@@ -3052,6 +3157,21 @@ $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
   if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
+};
+// vc32 ①/②：重启引擎按钮（生产壳对齐件+一键端点）——POST /api/engine/restart（幂等+状态机），
+// 回执带 deep_link 时跳 APP 拉起链（vc53 边界："起"仍归 EngineManager）；按钮全程反馈态防重复点。
+$('btnEngineRestart').onclick = async () => {
+  const btn = $('btnEngineRestart');
+  const btnText = btn.textContent;
+  btn.disabled = true; btn.textContent = '重启中…（停→探死→交 APP 拉起）';
+  try{
+    const j = await jfetch('/api/engine/restart', {method:'POST'});
+    if (j.deep_link) { location.href = j.deep_link; toast('已停引擎，交 APP 拉起中…'); }
+    else toast(j.error || '重启回执异常（看按钮文案）');
+  }catch(e){ alert('重启失败：' + e.message); }
+  btn.textContent = btnText;
+  btn.disabled = false;
+  try { await refresh(); } catch(e) {}
 };
 $('btnDsh').onclick = async (e) => {
   e.preventDefault();
@@ -3777,6 +3897,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_start(self))
             elif path == "/api/stop":
                 self._send_json(api_stop(self))
+            elif path == "/api/engine/restart":
+                self._send_json(api_engine_restart(self))
             elif path == "/api/exec":
                 self._send_json(api_exec(self._read_body_json()))
             elif path == "/api/runtime_announce":
