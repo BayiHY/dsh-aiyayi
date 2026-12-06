@@ -317,7 +317,13 @@ public class MainActivity extends Activity {
                         } else if ("engine-rollback".equals(act)) { // vc58 ④：快修还原（vc57 挂死现场）
                             handleEngineRollbackLink();
                         } else if ("open-external".equals(act)) { // vc20：长按标签→外部浏览器打开
-                            handleOpenExternal(u);
+                            if ("1".equals(u.getQueryParameter("copy"))) {   // vc26：复制链接分支
+                                String cu = u.getQueryParameter("u");
+                                if (cu == null || cu.isEmpty()) toast("复制失败：URL 为空");
+                                else copyExternalUrl(cu);
+                            } else {
+                                handleOpenExternal(u);
+                            }
                         }
                         return true; // 未知 aiyayi:// 一律吃掉：绝不交给外部浏览器/不触发加载
                     }
@@ -560,7 +566,13 @@ public class MainActivity extends Activity {
             else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
             else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
-            else if ("open-external".equals(act)) handleOpenExternal(u); // vc20：外开
+            else if ("open-external".equals(act)) { // vc20：外开（vc26 复制分支）
+                if ("1".equals(u.getQueryParameter("copy"))) {
+                    String cu = u.getQueryParameter("u");
+                    if (cu == null || cu.isEmpty()) toast("复制失败：URL 为空");
+                    else copyExternalUrl(cu);
+                } else handleOpenExternal(u);
+            }
             // 其余 host（account/read/adb/migrate）走既有 Activity 入口，不在此重复分发
         } catch (Throwable t) {
             EngineLog.append(this, "[deep-link] 处理异常: " + t.getClass().getSimpleName());
@@ -2147,6 +2159,21 @@ public class MainActivity extends Activity {
 
     /** vc20：长按标签外开——取 aiyayi://open-external?u=<encoded> 的 URL，Chrome 优先打开；
      *  诊断用途：李浩在 Chrome 地址栏人肉核对端口/路径（iframe 里的页面到底来自谁）。 */
+    /** vc26：外开诊断链闭环——剪贴板永远拿得到完整带 token URL（浏览器地址栏被前端洗掉
+     *  是正常行为，见 vc25 取证）。PhoneBridgeServer.setPrimaryClip 同款写法。 */
+    private void copyExternalUrl(String url) {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) { toast("剪贴板不可用"); return; }
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("aiyayi", url));
+            toast("已复制完整 URL");
+        } catch (Throwable t) {
+            EngineLog.append(this, "[copy-url] 失败: " + t.getClass().getSimpleName());
+            toast("复制失败");
+        }
+    }
+
     /** vc23 ①：外开 URL 断点取证（李浩实测：弹框 URL 带 token，Chrome 地址栏没带）。
      *  编码链已验保真（encodeURIComponent→Uri.getQueryParameter 无损），弹框与外开是同一
      *  变量；断点在 Chrome 侧——DSH 引擎前端登录消费 token 后把地址栏洗成干净路径，或旧

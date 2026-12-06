@@ -2844,8 +2844,12 @@ async function tabLongPressMenu(t, btn){
   }
   if (!url) { toast('该标签暂无可外开地址'); return; }
   if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
-  const go = confirm('在外部浏览器打开？\n' + t.name + '\n' + url);
-  if (go) location.href = 'aiyayi://open-external?u=' + encodeURIComponent(url);
+  // vc26：菜单双项——确定=外开，取消里再问一次=复制链接（原生 confirm 只有两键，
+  // 用两段式：先问外开，点了取消再问复制，两个都取消=什么都不做）。
+  const goOpen = confirm('在外部浏览器打开？\n' + t.name + '\n' + url);
+  if (goOpen) { location.href = 'aiyayi://open-external?u=' + encodeURIComponent(url); return; }
+  const goCopy = confirm('不外开。要复制完整链接吗？\n' + url);
+  if (goCopy) location.href = 'aiyayi://open-external?u=' + encodeURIComponent(url) + '&copy=1';
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;
