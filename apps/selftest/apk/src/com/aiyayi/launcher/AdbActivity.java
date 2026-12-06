@@ -249,55 +249,80 @@ public class AdbActivity extends Activity {
         box.addView(addr);
         box.addView(code);
         box.addView(inlineErr);
+        // vc18（2026-12-06，李浩报"点配对窗口瞬间消失，成败无线索"）：秒关根因=结果写弹窗
+        // 后面主页的 adbPairMsg，弹窗本体点了 POSITIVE 槽即被框架自动 dismiss。重构=弹窗内
+        // 自建「配对」按钮（不走 POSITIVE 槽，框架永不自动关窗）+弹窗内结果行；成功回执才
+        // 自动关窗（Toast 轻提示），失败/超时留在弹窗显示原因、输入原样保留可改后重试。
+        final TextView pairResult = new TextView(this);
+        pairResult.setTextColor(SUB);
+        pairResult.setTextSize(11);
+        pairResult.setVisibility(View.GONE);
+        box.addView(pairResult);
+        final Button goBtn = new Button(this);
+        goBtn.setText("配对");
+        goBtn.setTextColor(Color.WHITE);
+        goBtn.setTextSize(13);
+        goBtn.setPadding(0, dp(10), 0, dp(10));
+        goBtn.setBackground(square(ACCENT, dp(6)));
+        box.addView(goBtn);
         // v0.5.4 靶心实修【lead 亲读屏+代码对照坐实】：dlg.setView(box) 从 v0.4.3 起就漏调
         // ——弹窗=create() 无 view=标题+按钮+空白区，输入框从未显示过（用户"没有输入码的
         // 地方"即此）。一行补上，两个 EditText 才真正进弹窗视图树。
         dlg.setView(box);
-        dlg.setButton(android.app.AlertDialog.BUTTON_POSITIVE, "配对",
-                new android.content.DialogInterface.OnClickListener() {
-                    @Override public void onClick(android.content.DialogInterface d, int w) {
-                        final String a = addr.getText().toString().trim();
-                        final String c = code.getText().toString().trim();
-                        // 空值/格式行内提示（v0.5.3：不再把空值甩给底层报"码不对"）
-                        if (c.isEmpty() || !c.matches("\\d{6}")) {
-                            inlineErr.setText("请输入 6 位数字配对码");
-                            inlineErr.setVisibility(View.VISIBLE);
-                            return;
-                        }
-                        if (a.isEmpty()) {
-                            inlineErr.setText("请填 IP:配对端口（无线调试弹窗里显示的地址）");
-                            inlineErr.setVisibility(View.VISIBLE);
-                            return;
-                        }
-                        String host = a;
-                        Integer port = null;
-                        if (a.contains(":")) {
-                            int i = a.lastIndexOf(':');
-                            try { port = Integer.valueOf(a.substring(i + 1)); } catch (Exception ig) {}
-                            host = a.substring(0, i);
-                        } else {
-                            inlineErr.setText("地址格式：IP:配对端口（两段都要填）");
-                            inlineErr.setVisibility(View.VISIBLE);
-                            return;
-                        }
-                        if (port == null || port <= 0) {
-                            inlineErr.setText("端口无效（配对端口与主端口不同，以弹窗显示为准）");
-                            inlineErr.setVisibility(View.VISIBLE);
-                            return;
-                        }
-                        inlineErr.setVisibility(View.GONE);
-                        pairInBackground(host, port, c);
-                    }
-                });
+        // vc18：「取消」走框架 NEGATIVE 槽（随时可点，等待期点它=取消等待关窗；后台配对
+        // 线程无从真停（TLS 流不可中断），但关窗即用户视角的取消，成功后 dismiss 为幂等空操作）。
         dlg.setButton(android.app.AlertDialog.BUTTON_NEGATIVE, "取消",
                 (android.content.DialogInterface.OnClickListener) null);
         dlg.show();
+        goBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                final String a = addr.getText().toString().trim();
+                final String c = code.getText().toString().trim();
+                // 空值/格式行内提示（v0.5.3：不再把空值甩给底层报"码不对"）
+                if (c.isEmpty() || !c.matches("\\d{6}")) {
+                    inlineErr.setText("请输入 6 位数字配对码");
+                    inlineErr.setVisibility(View.VISIBLE);
+                    return;
+                }
+                if (a.isEmpty()) {
+                    inlineErr.setText("请填 IP:配对端口（无线调试弹窗里显示的地址）");
+                    inlineErr.setVisibility(View.VISIBLE);
+                    return;
+                }
+                String host = a;
+                Integer port = null;
+                if (a.contains(":")) {
+                    int i = a.lastIndexOf(':');
+                    try { port = Integer.valueOf(a.substring(i + 1)); } catch (Exception ig) {}
+                    host = a.substring(0, i);
+                } else {
+                    inlineErr.setText("地址格式：IP:配对端口（两段都要填）");
+                    inlineErr.setVisibility(View.VISIBLE);
+                    return;
+                }
+                if (port == null || port <= 0) {
+                    inlineErr.setText("端口无效（配对端口与主端口不同，以弹窗显示为准）");
+                    inlineErr.setVisibility(View.VISIBLE);
+                    return;
+                }
+                inlineErr.setVisibility(View.GONE);
+                pairInBackground(host, port, c, dlg, goBtn, pairResult);
+            }
+        });
     }
 
-    private void pairInBackground(final String host, final Integer port, final String code) {
+    /** vc18：配对后台线程+弹窗 UI 状态驱动。成功回执→关窗+Toast；失败/超时→留在弹窗显示
+     *  原因（输入原样保留可改后重试）。底层 AdbManager.pair 自带 25s 守护超时（bytecode
+     *  案3：阻塞在无超时 socket 上，25s 判定按真机实测定，勿随意缩短）。 */
+    private void pairInBackground(final String host, final Integer port, final String code,
+                                  final android.app.AlertDialog dlg, final Button goBtn,
+                                  final TextView pairResult) {
         final AdbManager m = AdbKeepService.sharedAdb;
         if (m == null) { setPairMsg("服务未运行：稍候重试", false); return; }
-        setPairMsg("配对中…（25 秒内无响应会提示超时）", false);
+        // 等待态：按钮置灰+文案变化，防重复点（等待期可随时点「取消」关窗=用户视角取消）
+        goBtn.setEnabled(false);
+        goBtn.setText("配对中…");
+        setPairMsg("配对中…", false);
         new Thread(new Runnable() {
             @Override public void run() {
                 final boolean ok = m.pair(code, host, port);
@@ -305,21 +330,41 @@ public class AdbActivity extends Activity {
                     @Override public void run() {
                         if (ok) {
                             setPairMsg("配对成功，连接中…", false);
+                            try { android.widget.Toast.makeText(AdbActivity.this,
+                                    "配对成功", android.widget.Toast.LENGTH_SHORT).show(); } catch (Throwable ignore) {}
+                            if (dlg.isShowing()) dlg.dismiss(); // 明确成功回执才自动关窗
                             m.enable();
                             if (adbKeep5555 != null && adbKeep5555.isChecked()) {
                                 activateTcpip5555(m);
                             }
                             updateAdbCard();
                         } else {
-                            String why = m.pairFailReason == null ? "" : m.pairFailReason;
-                            if (why.contains("empty-code")) why = "配对码为空";
-                            else if (why.contains("bad-code-format")) why = "配对码须为 6 位数字";
-                            setPairMsg("配对失败：" + why, true);
+                            goBtn.setEnabled(true);   // 回到可点态：输入原样保留，改完直接重试
+                            goBtn.setText("重试配对");
+                            String shown = pairFailText(m.pairFailReason);
+                            pairResult.setTextColor(RED);
+                            pairResult.setText("配对失败：" + shown);
+                            pairResult.setVisibility(View.VISIBLE);
+                            setPairMsg("配对失败：" + shown, true);
                         }
                     }
                 });
             }
         }, "aiyayi-pair").start();
+    }
+
+    /** vc18：底层失败原因转人话（连不上/码错/超时三类起 + 底层原始串兜底）。 */
+    private static String pairFailText(String why) {
+        if (why == null) why = "";
+        if (why.contains("empty-code")) return "配对码为空";
+        if (why.contains("bad-code-format")) return "配对码须为 6 位数字";
+        if (why.contains("pairing-timeout")) return "连不上（超时 25 秒）：地址不可达或端口不对，核对 IP:配对端口与无线调试状态";
+        if (why.contains("pairingPortMissing")) return "连不上：未发现配对服务（无线调试没开或不在同一网络）";
+        if (why.contains("pairingFailed")) return "配对码不对或已过期（1 分钟有效，重取重试）";
+        if (why.contains("UnknownHostException") || why.contains("SocketTimeoutException")
+                || why.contains("ConnectException") || why.contains("IOException")
+                || why.contains("SSLException")) return "连不上（网络错误）：" + why;
+        return why.isEmpty() ? "配对失败（原因未知）" : why;
     }
 
     /** 一键连接：① 127.0.0.1:5555 回环（实测真通）→ ② mDNS/缓存自动链。

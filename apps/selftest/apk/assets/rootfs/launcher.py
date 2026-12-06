@@ -3093,6 +3093,14 @@ async function tabActivate(id){
     f.style.display = on ? '' : 'none';
   });
 }
+// vc18+（2026-12-06）：壳层下拉刷新钩子（selftest APK 观察式手势专用，网页直用无害）。
+// 语义=只重拉标签清单+重渲染（tabsInit 重取 /api/config 幂等），绝不触碰聊天 iframe
+// 池（IFRAMES 只增不改内容）与控制台视图；防并发=执行中重复调用复用同一进行中 Promise。
+if (typeof window.__yiyiRefreshTabs !== 'function') {
+  let __yiyiTabsBusy = null;
+  window.__yiyiRefreshTabs = () => __yiyiTabsBusy
+    || (__yiyiTabsBusy = tabsInit().finally(() => { __yiyiTabsBusy = null; }));
+}
 rhLoad();
 showView(location.pathname === '/dsh' ? 'dsh' : 'console');   // 初始路由：直达 /dsh 时直接进标签页（不推历史）
 // ===== 插件健康 =====

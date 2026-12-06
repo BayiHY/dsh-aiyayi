@@ -165,8 +165,25 @@ public class MainActivity extends Activity {
                     float dens = getResources().getDisplayMetrics().density;
                     if (dy > PULL_REFRESH_DP * dens && mWebView.getScrollY() <= 0) {
                         mPullConsumed = true;
-                        toast("刷新中…");
-                        mWebView.reload(); // reload 保持当前 URL
+                        if (inDshView()) {
+                            // vc18 追加（李浩 12:58 反馈）：对话视图下拉只刷标签页，聊天
+                            // iframe 不陪绑——面板钩子 window.__yiyiRefreshTabs()（launcher.py
+                            // vc18+ 提供；旧版页面无钩子时静默回落整页 reload，行为不劣化）。
+                            final String u = String.valueOf(mWebView.getUrl());
+                            mWebView.evaluateJavascript(
+                                    "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
+                                    new android.webkit.ValueCallback<String>() {
+                                @Override public void onReceiveValue(String v) {
+                                    if (!"true".contains(String.valueOf(v))) {
+                                        if (mWebView != null) mWebView.reload();
+                                    }
+                                }
+                            });
+                            toast("标签页已刷新");
+                        } else {
+                            toast("刷新中…");
+                            mWebView.reload(); // reload 保持当前 URL
+                        }
                     } else if (dy < -PULL_CANCEL_DP * dens) {
                         mPullArmed = false; // 上滑取消，本轮手势作废（不重武装）
                     }
@@ -193,6 +210,17 @@ public class MainActivity extends Activity {
         android.view.View top = content.getChildAt(0);
         return top instanceof android.view.ViewGroup
                 && ((android.view.ViewGroup) top).indexOfChild(mWebView) >= 0;
+    }
+
+    /** vc18：当前是否停在对话视图（PWA SPA 路由 /dsh，聊天 iframe 所在页）——
+     *  下拉刷新作用域判据：/dsh 走标签页钩子（聊天不陪绑），其余视图整页 reload。 */
+    private boolean inDshView() {
+        try {
+            String u = mWebView.getUrl();
+            return u != null && u.contains("/dsh");
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     @Override
