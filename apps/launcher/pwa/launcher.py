@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import time as _t   # vc20：模块级别名（页脚 svc/铺 标记用；既有函数内局部导入不受影响）
 import urllib.request
 import zlib
 from html import escape as html_escape
@@ -47,6 +48,9 @@ from urllib.parse import urlparse, parse_qs
 # ======================================================================
 
 LAUNCHER_VERSION = "0.1.0"
+_svc_start_dt = _t.localtime()   # vc20：进程启动时刻（页脚 svc 标记用）
+def _svc_start_stamp():
+    return _t.strftime("%m-%d %H:%M", _svc_start_dt)
 LAUNCHER_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(LAUNCHER_DIR, "config.json")
 PIDFILE_PATH = os.path.join(LAUNCHER_DIR, "instance.pid")
@@ -2817,10 +2821,31 @@ function tabRender(){
     b.className = 'tab'; b.dataset.id = t.id;
     b.textContent = t.name + (t.type === 'remote' && !t.same ? ' ↗' : '');
     b.onclick = () => tabActivate(t.id);
+    // vc20：长按标签→菜单（在外部浏览器打开/取消）。外开 URL=该 tab 的 t.url（面板页
+    // 自身即管理页无 token 需求；local tab 未激活时可能为 null，现取 /api/instance_url）。
+    // 诊断用途：Chrome 地址栏人肉核对端口/路径（iframe 页面来源争议时的人肉取证工具）。
+    let lpTimer = null;
+    const startLp = (ev) => { lpTimer = setTimeout(() => { lpTimer = null; tabLongPressMenu(t, b); }, 550); };
+    const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+    b.addEventListener('touchstart', startLp, {passive:true});
+    b.addEventListener('touchend', cancelLp);
+    b.addEventListener('touchmove', cancelLp);
+    b.addEventListener('touchcancel', cancelLp);
+    b.oncontextmenu = (ev) => { ev.preventDefault(); tabLongPressMenu(t, b); };   // 桌面右键等效
     bar.appendChild(b);
   });
   const cnt = $('rhCount');
   if(cnt) cnt.textContent = TABS.length > 1 ? ('已绑定 ' + (TABS.length - 1) + ' 台') : '';
+}
+async function tabLongPressMenu(t, btn){
+  let url = t.url;
+  if (!url && t.type === 'local') {
+    try{ const j = await jfetch('/api/instance_url'); url = j.url; t.url = j.url; }catch(e){}
+  }
+  if (!url) { toast('该标签暂无可外开地址'); return; }
+  if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
+  const go = confirm('在外部浏览器打开？\n' + t.name + '\n' + url);
+  if (go) location.href = 'aiyayi://open-external?u=' + encodeURIComponent(url);
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;
@@ -2832,6 +2857,9 @@ async function tabActivate(id){
   if(!IFRAMES[id]){
     const f = document.createElement('iframe');
     f.src = t.url; f.title = t.name; f.setAttribute('referrerpolicy', 'no-referrer');
+    // vc20：剪贴板权限委托——iframe 嵌套形态下 3090 聊天页代码块复制按钮无声失败，
+    // 顶层页面必须显式授权 clipboard-write/read（Chrome 直开正常/iframe 坏的根因）。
+    f.setAttribute('allow', 'clipboard-write; clipboard-read');
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
   }
   Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
@@ -3123,7 +3151,13 @@ class LauncherHandler(BaseHTTPRequestHandler):
         cfg = load_config()
         page = PAGE_TEMPLATE
         page = page.replace("__THEME_COLOR__", THEME_COLOR)
-        page = page.replace("__VERSION__", LAUNCHER_VERSION)
+        # vc20：部署时间戳（进程启动时脚本 mtime）——孤儿面板/资产重铺排查的显式证据，
+        # 控制台页脚可见「svc 起于 + 文件铺于」，装机重开 APP 后旧值=孤儿占口，新值=重铺生效。
+        try:
+            _dep_stamp = _t.strftime("%m-%d %H:%M", _t.localtime(os.path.getmtime(__file__)))
+        except Exception:
+            _dep_stamp = "?"
+        page = page.replace("__VERSION__", LAUNCHER_VERSION + " · svc " + _svc_start_stamp() + " · 铺 " + _dep_stamp)
         page = page.replace("__PORT__", str(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])))
         if SELF_MODE:
             page = page.replace("__FOOTER_EXTRA__",

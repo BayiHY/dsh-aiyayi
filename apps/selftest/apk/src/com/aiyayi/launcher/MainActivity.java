@@ -305,6 +305,8 @@ public class MainActivity extends Activity {
                             handleEngineNpmUpgradeLink(u);
                         } else if ("engine-rollback".equals(act)) { // vc58 ④：快修还原（vc57 挂死现场）
                             handleEngineRollbackLink();
+                        } else if ("open-external".equals(act)) { // vc20：长按标签→外部浏览器打开
+                            handleOpenExternal(u);
                         }
                         return true; // 未知 aiyayi:// 一律吃掉：绝不交给外部浏览器/不触发加载
                     }
@@ -542,6 +544,7 @@ public class MainActivity extends Activity {
             else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
             else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
+            else if ("open-external".equals(act)) handleOpenExternal(u); // vc20：外开
             // 其余 host（account/read/adb/migrate）走既有 Activity 入口，不在此重复分发
         } catch (Throwable t) {
             EngineLog.append(this, "[deep-link] 处理异常: " + t.getClass().getSimpleName());
@@ -559,6 +562,7 @@ public class MainActivity extends Activity {
         if ("env-upgrade".equals(host)) return "env-upgrade";
         if ("engine-npm-upgrade".equals(host)) return "engine-npm-upgrade"; // vc56 ①
         if ("engine-rollback".equals(host)) return "engine-rollback"; // vc58 ④：快修还原通道
+        if ("open-external".equals(host)) return "open-external"; // vc20：长按标签外开（Chrome 人肉取证）
         return null;
     }
 
@@ -2030,6 +2034,18 @@ public class MainActivity extends Activity {
                 });
             }
         }, "aiyayi-open-tts").start();
+    }
+
+    /** vc20：长按标签外开——取 aiyayi://open-external?u=<encoded> 的 URL，Chrome 优先打开；
+     *  诊断用途：李浩在 Chrome 地址栏人肉核对端口/路径（iframe 里的页面到底来自谁）。 */
+    private void handleOpenExternal(android.net.Uri u) {
+        String target = u.getQueryParameter("u");
+        if (target == null || target.isEmpty()) { toast("外开失败：URL 为空"); return; }
+        final String url = target;
+        runOnUiThread(new Runnable() {
+            @Override public void run() { toast(url); }   // 长 Toast 展示完整 URL（人眼可核）
+        });
+        openExternally(this, url);
     }
 
     /** Chrome 优先打开；没装 Chrome 去掉 setPackage 走系统选择器。 */
