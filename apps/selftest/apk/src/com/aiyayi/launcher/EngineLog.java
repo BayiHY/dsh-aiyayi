@@ -42,6 +42,19 @@ public final class EngineLog {
                 try { ro.write(data); } finally { ro.close(); }
             }
         } catch (Throwable ignore) {}
+        // vc22 A：用户存储日志（/sdcard/1/dsh/logs/yayiselftest/yyyymmdd.log，按天滚动）
+        // ——vc58 起存储已 bind，壳进程直接写 /sdcard 路径；写前 mkdirs，失败静默
+        // （多通道兜底设计，此处只是新增一路）。
+        try {
+            java.text.SimpleDateFormat df = new java.text.SimpleDateFormat("yyyyMMdd",
+                    java.util.Locale.US);
+            File dir = new File("/sdcard/1/dsh/logs/yayiselftest");
+            if (dir.isDirectory() || dir.mkdirs()) {
+                File f = new File(dir, "shell-" + df.format(new java.util.Date()) + ".log");
+                FileOutputStream so = new FileOutputStream(f, true);
+                try { so.write(data); } finally { so.close(); }
+            }
+        } catch (Throwable ignore) {}
         // vc49 ③：EngineLog→jsonl 全量镜像（filesDir engine-boot.log adb 读不到，
         // 23:28 案梯度数据流失教训——obs/消失/exitCode 等关键事件双写保险）。
         // vc49 ③：EngineLog→jsonl 全量镜像（防 filesDir 单点丢失；23:28 案梯度数据

@@ -560,6 +560,29 @@ def _self_instance_status():
 PANEL_PORT_FILE = LAUNCHER_DIR + "/panel-port.json"   # rootfs 内账本不变（rootfs 本身隔离）
 
 
+class _TeeWriter:
+    """vc22 A：双写器——子进程 stdout/stderr 同步进 instance.log 与 /sdcard 用户存储日志。
+    write 后 flush（实例日志要实时可读），sd 侧写失败静默（存储不可写不影响主账）。"""
+    def __init__(self, a, b):
+        self._a, self._b = a, b
+    def write(self, s):
+        try:
+            self._a.write(s); self._a.flush()
+        except Exception:
+            pass
+        try:
+            self._b.write(s); self._b.flush()
+        except Exception:
+            pass
+    def flush(self):
+        for f in (self._a, self._b):
+            try: f.flush()
+            except Exception: pass
+    def close(self):
+        for f in (self._a, self._b):
+            try: f.close()
+            except Exception: pass
+
 def panel_port_actual():
     """面板实际端口：panel-port.json 记账优先（随机回退时写入），无则 3081 首选。
     vc52 分层兜底：host 世界读不到本地记账时再试共享文件 /sdcard/1/dsh/panel-port.json
@@ -683,6 +706,17 @@ def api_start(self=None):
             log_fh = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
         except OSError as exc:
             return {"ok": False, "error": f"日志文件打不开: {exc}"}
+        # vc22 A：用户存储日志（/sdcard/1/dsh/logs/yayiselftest/bootpanel-yyyymmdd.log）
+        # ——rootfs 内直写 /sdcard（vc58 bind 已挂存储），tee 一路与 instance.log 同步；
+        # 失败静默（存储不可写不影响面板拉起主链）。受管实例 stdout/stderr 整流都进这里。
+        sd_fh = None
+        try:
+            _sd_dir = "/sdcard/1/dsh/logs/yayiselftest"
+            os.makedirs(_sd_dir, exist_ok=True)
+            sd_fh = open(os.path.join(_sd_dir, "bootpanel-" + time.strftime("%Y%m%d") + ".log"),
+                         "a", encoding="utf-8", errors="replace")
+        except Exception:
+            sd_fh = None
         try:
             # start_new_session：子进程独立成组，launcher 退出不连带杀实例；
             # 但 /api/stop 仍只按 pidfile 里的 pid 精确打击。
@@ -690,7 +724,7 @@ def api_start(self=None):
                 ["/bin/sh", "-c", cmd],
                 cwd=LAUNCHER_DIR,
                 stdin=subprocess.DEVNULL,
-                stdout=log_fh,
+                stdout=log_fh if sd_fh is None else _TeeWriter(log_fh, sd_fh),
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
                 env=build_env(cfg),
@@ -702,9 +736,18 @@ def api_start(self=None):
         try:
             log_fh.write(f"\n[launcher {stamp}] ===== 拉起受管实例 pid={proc.pid} port={port} cmd={cmd_trunc(cmd, 120)} =====\n")
             log_fh.flush()
+            if sd_fh is not None:
+                try:
+                    sd_fh.write(f"\n[launcher {stamp}] ===== 拉起受管实例 pid={proc.pid} port={port} cmd={cmd_trunc(cmd, 120)} =====\n")
+                    sd_fh.flush()
+                except Exception:
+                    pass
         except OSError:
             pass
         log_fh.close()
+        if sd_fh is not None:
+            try: sd_fh.close()
+            except Exception: pass
         rec = {"pid": proc.pid, "started_at": stamp, "started_ts": time.time(), "cmd": cmd, "port": port}
         with open(PIDFILE_PATH, "w", encoding="utf-8") as f:
             json.dump(rec, f, ensure_ascii=False, indent=2)
@@ -2667,7 +2710,10 @@ self.addEventListener('fetch', (event) => {
 });
 """
 
-PAGE_TEMPLATE = """<!doctype html>
+PAGE_TEMPLATE = r"""<!doctype html>
+<!-- vc22（2026-12-06）：raw string 前缀——vc20 confirm 里的 \n 在非 raw 三引号里被
+     Python 解释成真换行→served HTML JS SyntaxError→整个 script 块死（诊断定案
+     3093-frontjs-syntax-20261206.md）。模板内 \n 一律走 JS 字面量语义。 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -2909,7 +2955,7 @@ async function refresh(){
       const bl = await jfetch('/api/boot_log');
       const el = $('bootLog');
       if (bl.ok && bl.events.length){
-        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\\n');
+        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\n');
         $('bootLogCount').textContent = bl.count + ' 条';
         el.scrollTop = el.scrollHeight;
       }
@@ -2954,7 +3000,7 @@ async function refreshLog(){
     if ($('log') == null || $('logMeta') == null) return;
     const j = await jfetch('/api/logs?n=100');
     const t = j.lines || [];
-    $('log').textContent = t.length ? t.join('\\n') : '（日志为空）';
+    $('log').textContent = t.length ? t.join('\n') : '（日志为空）';
     $('logMeta').textContent = (j.returned ?? 0) + '/' + (j.total_lines ?? 0) + ' 行';
     $('log').scrollTop = $('log').scrollHeight;
   }catch(e){ $('logMeta').textContent = '加载失败：' + e.message; }
@@ -3000,7 +3046,7 @@ $('btnStart').onclick = async () => {
 };
 $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
-  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
+  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
 };
 $('btnDsh').onclick = async (e) => {
@@ -3309,20 +3355,20 @@ $('btnEkUpdate').onclick = async () => {
     const npm = p.npm, gt = p.gitee;
     if(npm && npm.blocked){ toast('引擎最新版 ' + npm.latest + ' 被 node 门槛拦下：' + npm.blocked); return; }
     if(npm && npm.upgrade_pending && npm.target){
-      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\n面板 boot_log 实时围观。继续？')) return;
       location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
       toast('已交给 APP：引擎升级进行中（boot_log 围观）');
       return;
     }
     if(gt && gt.available){
-      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\n面板 boot_log 实时围观。继续？')) return;
       location.href = 'aiyayi://env-upgrade?source=gitee';
       toast('已交给 APP：整包升级进行中（boot_log 围观）');
       return;
     }
     const ev = p.env_version;
     if(!ev || !ev.deploy_pending){ toast('当前无待部署资产：先「检查更新」，或等 APP 升级后再查'); return; }
-    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\n面板 boot_log 实时围观。继续？')) return;
     location.href = ev.deep_link || 'aiyayi://env-upgrade';
     toast('已交给 APP：重解包进行中（boot_log 围观）');
     return;
@@ -3384,7 +3430,7 @@ function vc58RescueRender(){
     btn.disabled = true;
     card.appendChild(btn); card.appendChild(note);
     btn.onclick = async () => {
-      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\\n继续？')) return;
+      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\n继续？')) return;
       location.href = 'aiyayi://engine-rollback';
       toast('已交给 APP：快修还原进行中（boot_log 围观）');
       // vc13 fix9：深链吞没兜底罩（对齐 engine-start 3s 重发形态，r11 第八件）——

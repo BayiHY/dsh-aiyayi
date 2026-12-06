@@ -2426,7 +2426,7 @@ self.addEventListener('fetch', (event) => {
 });
 """
 
-PAGE_TEMPLATE = """<!doctype html>
+PAGE_TEMPLATE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -2656,7 +2656,7 @@ async function refresh(){
       const bl = await jfetch('/api/boot_log');
       const el = $('bootLog');
       if (bl.ok && bl.events.length){
-        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\\n');
+        el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\n');
         $('bootLogCount').textContent = bl.count + ' 条';
         el.scrollTop = el.scrollHeight;
       }
@@ -2701,7 +2701,7 @@ async function refreshLog(){
     if ($('log') == null || $('logMeta') == null) return;
     const j = await jfetch('/api/logs?n=100');
     const t = j.lines || [];
-    $('log').textContent = t.length ? t.join('\\n') : '（日志为空）';
+    $('log').textContent = t.length ? t.join('\n') : '（日志为空）';
     $('logMeta').textContent = (j.returned ?? 0) + '/' + (j.total_lines ?? 0) + ' 行';
     $('log').scrollTop = $('log').scrollHeight;
   }catch(e){ $('logMeta').textContent = '加载失败：' + e.message; }
@@ -2730,7 +2730,7 @@ $('btnStart').onclick = async () => {
 };
 $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
-  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
+  if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
 };
 $('btnDsh').onclick = async (e) => {
@@ -3001,20 +3001,20 @@ $('btnEkUpdate').onclick = async () => {
     const npm = p.npm, gt = p.gitee;
     if(npm && npm.blocked){ toast('引擎最新版 ' + npm.latest + ' 被 node 门槛拦下：' + npm.blocked); return; }
     if(npm && npm.upgrade_pending && npm.target){
-      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\n面板 boot_log 实时围观。继续？')) return;
       location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
       toast('已交给 APP：引擎升级进行中（boot_log 围观）');
       return;
     }
     if(gt && gt.available){
-      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\n面板 boot_log 实时围观。继续？')) return;
       location.href = 'aiyayi://env-upgrade?source=gitee';
       toast('已交给 APP：整包升级进行中（boot_log 围观）');
       return;
     }
     const ev = p.env_version;
     if(!ev || !ev.deploy_pending){ toast('当前无待部署资产：先「检查更新」，或等 APP 升级后再查'); return; }
-    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\\n面板 boot_log 实时围观。继续？')) return;
+    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\n面板 boot_log 实时围观。继续？')) return;
     location.href = ev.deep_link || 'aiyayi://env-upgrade';
     toast('已交给 APP：重解包进行中（boot_log 围观）');
     return;
@@ -3061,7 +3061,7 @@ function vc58RescueRender(){
     btn.disabled = true;
     card.appendChild(btn); card.appendChild(note);
     btn.onclick = async () => {
-      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\\n继续？')) return;
+      if(!confirm('检测到 vc57 升级挂死现场（引擎包已被挪进备份）。\n将交给 APP：把 node_modules.vc56-backup 原子还原回 node_modules → 重拉引擎（回旧版 rc.1 起活）。\n继续？')) return;
       location.href = 'aiyayi://engine-rollback';
       toast('已交给 APP：快修还原进行中（boot_log 围观）');
     };

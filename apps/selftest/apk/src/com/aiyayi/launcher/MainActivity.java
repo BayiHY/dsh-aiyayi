@@ -1079,10 +1079,13 @@ public class MainActivity extends Activity {
         try {
             File f = new File(getFilesDir(),
                     "runtime/rootfs/root/workspace/aiyayi-launcher/config.json");
-            if (!f.isFile()) return false;
+            if (!f.isFile()) return true;   // vc22 B：默认开（文件都不在=无关闭意愿）
             String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
-            return new org.json.JSONObject(s).optBoolean("auto_relaunch", false);
-        } catch (Exception e) { return false; }
+            // vc22 B：默认开（opt-out）——环境死自动拉起默认生效，config 显式 false 才关。
+            // 选壳侧翻转而非 rootfs config 写入：一行改动且是权威单点（config 由 launcher
+            // 管理会被重写洗掉，壳侧擅自写入的键不稳定）。
+            return new org.json.JSONObject(s).optBoolean("auto_relaunch", true);
+        } catch (Exception e) { return true; }   // vc22 B：读失败同样按默认开
     }
 
     private boolean isFirstLaunchAfterInstall() {
