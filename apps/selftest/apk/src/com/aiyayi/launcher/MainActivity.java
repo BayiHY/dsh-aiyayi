@@ -151,14 +151,22 @@ public class MainActivity extends Activity {
         try {
             switch (ev.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN: {
-                    // vc19 修订（李浩 vc18 实机反馈）：对话视图（/dsh）下拉**完全不武装**——
-                    // 聊天 iframe 的内部滚动全交给页面自己，壳层任何动作都不做；只在标签页
-                    // 视图（根路径）武装。原 scrollY<=0 判据保留（根路径内容不足一屏也算顶）。
-                    mPullArmed = mWebView != null && panelShellInFront() && !inDshView()
+                    // vc19/vc23：对话视图（/dsh）下拉完全不武装——聊天 iframe 内部滚动全交
+                    // 页面自己；只在标签页视图（根路径）武装。vc23 取证：SPA pushState 后
+                    // WebView.getUrl() 会同步 /dsh；武装判据再加页面就绪态（mLoadedOnce）——
+                    // 面板 HTML 未加载完时钩子必不存在，武装了也只能回落 reload（=假触发源）。
+                    String du = null;
+                    try { du = mWebView == null ? null : mWebView.getUrl(); } catch (Throwable ignore) {}
+                    mPullArmed = mWebView != null && panelShellInFront() && mLoadedOnce
+                            && (du == null || !du.contains("/dsh"))
                             && mWebView.getScrollY() <= 0;
                     mPullStartY = ev.getY();
                     mPullPointerId = ev.getPointerId(0);
                     mPullConsumed = false;
+                    if (mPullArmed) {
+                        EngineLog.append(this, "[pull] armed url=" + du
+                                + " scrollY=" + mWebView.getScrollY());   // vc23 取证线
+                    }
                     break;
                 }
                 case android.view.MotionEvent.ACTION_MOVE: {
@@ -169,6 +177,7 @@ public class MainActivity extends Activity {
                     float dens = getResources().getDisplayMetrics().density;
                     if (dy > PULL_REFRESH_DP * dens && mWebView.getScrollY() <= 0) {
                         mPullConsumed = true;
+                        EngineLog.append(this, "[pull] 触发阈值 dy=" + (int) dy);   // vc23 取证线
                         // vc19：武装时必非 /dsh（DOWN 已判否）——标签页视图走钩子只刷标签，
                         // 引擎页等无钩子页面静默回落整页 reload。
                         mWebView.evaluateJavascript(
@@ -178,6 +187,8 @@ public class MainActivity extends Activity {
                                 if ("true".contains(String.valueOf(v))) {
                                     toast("标签页已刷新");
                                 } else if (mWebView != null) {
+                                    EngineLog.append(MainActivity.this,
+                                            "[pull] 钩子未命中，回落 reload v=" + v);   // vc23 取证线
                                     toast("刷新中…");
                                     mWebView.reload();
                                 }
@@ -325,6 +336,11 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (!mLoadedOnce && url != null && url.startsWith("http://127.0.0.1:")) mLoadedOnce = true;
+                // vc23 取证线：每次主文档加载完成记录 URL——刷新链/console 残留两病取证时
+                // 直接对照「当时 WebView 到底加载的是谁」（3093 新资产 or 别的口旧资产）。
+                if (url != null && url.startsWith("http://127.0.0.1:")) {
+                    EngineLog.append(MainActivity.this, "[page-finished] " + url);
+                }
             }
         });
 
@@ -1252,12 +1268,43 @@ public class MainActivity extends Activity {
     }
 
     private void doRelaunch(final Button go, final TextView st) {
-        // vc21 ①：修复语义——先探活，环境其实活着（竞态恢复/误判）就不重跑启动链直接进面板
-        if (engineUp()) {
+        // vc21 ①/vc23 ②：修复语义——先双口探活（3092 引擎 + 3093 面板），环境其实活着
+        //（竞态恢复/误判）就不重跑启动链直接进面板。vc22 后 JS 活了，"活"的口径必须
+        // 两个口都通——只查 3092 会漏"引擎活但面板死"的半死形态（vc19/20 两病形态）。
+        boolean engUp = engineUp();
+        boolean panUp = panelProbe();
+        EngineLog.append(this, "[relaunch] 修复探活: engine3092=" + engUp + " panel3093=" + panUp);
+        if (engUp && panUp) {
             toast("环境已在运行，直接进面板");
             switchToPanelAfterBoot(go);
             return;
         }
+        if (engUp && !panUp) {
+            // 引擎活、面板死：不重跑引擎启动链（免 30-60s），只重铺+重启面板（startPanel
+            // 全链含孤儿清场+部署件重写——幂等，vc53 c 注释坐实）。
+            toast("引擎在跑，修复面板中…");
+            BootLogFeed.stage("修复链：引擎 3092 活，仅修复面板（startPanel 全链）");
+            new Thread(new Runnable() { @Override public void run() {
+                try {
+                    boolean ok = EngineManager.startPanelForWatchdog(MainActivity.this,
+                            EngineManager.rootfsDir(MainActivity.this));
+                    EngineLog.append(MainActivity.this, "[relaunch] 面板单修: " + (ok ? "ok" : "fail"));
+                    final boolean fok = ok;
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (fok) switchToPanelAfterBoot(go);
+                        else { toast("面板修复未就绪，稍后重试"); go.setEnabled(true); }
+                    } });
+                } catch (final Exception e) {
+                    EngineLog.append(MainActivity.this, "[relaunch] 面板单修 FAILED: " + e.getMessage());
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        toast("面板修复失败：" + e.getMessage());
+                        go.setEnabled(true);
+                    } });
+                }
+            } }, "aiyayi-panel-fix").start();
+            return;
+        }
+        EngineLog.append(this, "[relaunch] 引擎未活，走全量修复链（含面板）");
         // vc21 ②：启动期防冻结 FGS——修复/拉起链全程顶伞，双探活通过自收（180s 兜底）
         try {
             Intent fgs = new Intent(this, BootGuardService.class);
@@ -2100,12 +2147,43 @@ public class MainActivity extends Activity {
 
     /** vc20：长按标签外开——取 aiyayi://open-external?u=<encoded> 的 URL，Chrome 优先打开；
      *  诊断用途：李浩在 Chrome 地址栏人肉核对端口/路径（iframe 里的页面到底来自谁）。 */
+    /** vc23 ①：外开 URL 断点取证（李浩实测：弹框 URL 带 token，Chrome 地址栏没带）。
+     *  编码链已验保真（encodeURIComponent→Uri.getQueryParameter 无损），弹框与外开是同一
+     *  变量；断点在 Chrome 侧——DSH 引擎前端登录消费 token 后把地址栏洗成干净路径，或旧
+     *  token 撞 401 被洗。壳侧能做的：①EngineLog 留真凭（Toast 值=Intent 值同源可比对）；
+     *  ②HTTP 预检 token 活性，401/403=token 已换代如实报，不把死链丢给 Chrome。 */
     private void handleOpenExternal(android.net.Uri u) {
         String target = u.getQueryParameter("u");
         if (target == null || target.isEmpty()) { toast("外开失败：URL 为空"); return; }
         final String url = target;
+        EngineLog.append(this, "[open-external] Intent URL(与弹框同源): " + url);
+        // token 活性预检（有 token 才检；无 token 的面板页直开）
+        if (url.contains("token=")) {
+            final String furl = url;
+            new Thread(new Runnable() { @Override public void run() {
+                int code = -1;
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL(furl).openConnection();
+                    c.setConnectTimeout(1500);
+                    c.setReadTimeout(1500);
+                    code = c.getResponseCode();
+                    c.disconnect();
+                } catch (Throwable ignore) {}
+                final int fcode = code;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (fcode == 401 || fcode == 403) {
+                        toast("外开中止：token 已换代（" + fcode + "），请先刷新标签页");
+                    } else {
+                        toast(furl);   // 长 Toast 展示完整 URL（人眼可核，与 EngineLog 同值）
+                        openExternally(MainActivity.this, furl);
+                    }
+                } });
+            } }, "aiyayi-open-ext-check").start();
+            return;
+        }
         runOnUiThread(new Runnable() {
-            @Override public void run() { toast(url); }   // 长 Toast 展示完整 URL（人眼可核）
+            @Override public void run() { toast(url); }
         });
         openExternally(this, url);
     }
