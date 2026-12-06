@@ -3175,27 +3175,49 @@ async function tabLongPressMenu(t, btn){
     try{ const j = await jfetch('/api/instance_url'); url = j.url; t.url = j.url; }catch(e){}
   }
   if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
-  // vc29（李浩 19:08 两项定案）三态菜单：
-  // ①复制（默认路径）——Intent 直跳 Chrome 的行为差异（Chrome 侧，客户端修不全）坐实，
-  //   外开默认改复制：完整 URL 进剪贴板+指引进浏览器粘贴。
-  // ②刷新页面——重载当前 tab 的 iframe：先现取 instance_url（token 换代自愈）再
-  //   f.src 重赋值（等效激活但保留当前激活态，比 location.reload 稳：顺带换新 token）。
-  // ③外开（次选）——仍走两段 confirm 确认后 aiyayi://open-external 深链（壳侧两步
-  //   Intent 种 cookie 保留）。取消到底=什么都不做。
+  // vc30（李浩 19:28 体验反馈）：三态级联 confirm 要连点取消、交互差——改**一次长按弹
+  // 自绘浮层菜单**（四项一次可见一次可选：复制/刷新/浏览器打开/关闭），点外处消失。
+  // 选页面内自绘而非壳侧 AlertDialog：链路短（不进深链就能刷新/关）、样式与暗色主题一致、
+  // 单实例（重复长按先拆旧层）。
+  tabMenuDismiss();
+  const ov = document.createElement('div');
+  ov.id = 'tabMenu';
+  ov.style.cssText = 'position:fixed;inset:0;z-index:98;background:rgba(0,0,0,.45)';
+  const menu = document.createElement('div');
+  menu.style.cssText = 'position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);' +
+    'background:#1a2230;border:1px solid #3a4a5f;border-radius:12px;min-width:230px;' +
+    'padding:6px;z-index:99;box-shadow:0 8px 30px rgba(0,0,0,.5)';
   const b64u = btoa(unescape(encodeURIComponent(url)))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const goCopy = confirm('复制完整链接？\n' + t.name + '\n' + url);
-  if (goCopy) { location.href = 'aiyayi://open-external?u=' + b64u + '&copy=1'; return; }
-  const goRefresh = confirm('不复制。刷新该标签页面？\n' + t.name);
-  if (goRefresh) {
+  const mk = (label, fn, accent) => {
+    const x = document.createElement('button');
+    x.textContent = label;
+    x.style.cssText = 'display:block;width:100%;text-align:left;padding:11px 14px;margin:2px 0;' +
+      'background:' + (accent ? '#2b3b52' : 'transparent') + ';border:none;border-radius:8px;' +
+      'color:#e8eaed;font-size:14px;cursor:pointer';
+    x.onclick = (ev) => { ev.stopPropagation(); tabMenuDismiss(); fn(); };
+    return x;
+  };
+  menu.appendChild(mk('📋 复制完整链接', () => {
+    location.href = 'aiyayi://open-external?u=' + b64u + '&copy=1';
+  }, true));
+  menu.appendChild(mk('🔄 刷新页面', async () => {
     if (t.type === 'local') { try{ const j = await jfetch('/api/instance_url'); t.url = j.url; }catch(e){} }
     const f = IFRAMES[t.id];
     if (f && t.url) { f.src = t.url; toast('已刷新：' + t.name); }
     else toast('该标签尚未激活过，点一下标签即可打开');
-    return;
-  }
-  const goOpen = confirm('也不刷新。要在浏览器打开吗？\n' + url);
-  if (goOpen) location.href = 'aiyayi://open-external?u=' + b64u;
+  }, false));
+  menu.appendChild(mk('🌐 浏览器打开', () => {
+    location.href = 'aiyayi://open-external?u=' + b64u;
+  }, false));
+  menu.appendChild(mk('✕ 关闭', () => {}, false));
+  ov.appendChild(menu);
+  ov.onclick = () => tabMenuDismiss();   // 点外处（遮罩）消失
+  document.body.appendChild(ov);
+}
+function tabMenuDismiss(){
+  const old = document.getElementById('tabMenu');
+  if (old) old.remove();
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;
