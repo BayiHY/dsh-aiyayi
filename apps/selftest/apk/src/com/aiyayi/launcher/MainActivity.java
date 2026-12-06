@@ -129,6 +129,72 @@ public class MainActivity extends Activity {
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
 
+    // ---- vc61（2026-12-06）：壳层下拉刷新（观察式，零新依赖，不引 androidx）----
+    // 手势全程旁观（dispatchTouchEvent 只读不消费、不注入），WebView 滚动行为零劫持：
+    // 未到顶的下拉照常滚页面；到顶（scrollY==0，含内容不足一屏）继续下拉超阈值才 reload。
+    // 插页/自举页在前台时（ContentView 首子非本壳 root）DOWN 即不武装，只伺服面板层；
+    // 触发条件还要 mWebView 真挂在前台层（换层约定的 getParent 摘挂天然兼容，永不越层触发）。
+    private static final int PULL_REFRESH_DP = 80;   // 触发阈值（SwipeRefresh 默认 64dp，取稳一点）
+    private static final int PULL_CANCEL_DP = 16;    // 触发前上滑取消余量
+    private float mPullStartY = 0f;
+    private int mPullPointerId = -1;
+    private boolean mPullArmed = false;              // DOWN 时壳在前台且页面在顶 → 本轮有资格
+    private boolean mPullConsumed = false;           // 本轮已触发（防重复 reload）
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        trackPullRefresh(ev);
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private void trackPullRefresh(android.view.MotionEvent ev) {
+        try {
+            switch (ev.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN: {
+                    mPullArmed = mWebView != null && panelShellInFront() && mWebView.getScrollY() <= 0;
+                    mPullStartY = ev.getY();
+                    mPullPointerId = ev.getPointerId(0);
+                    mPullConsumed = false;
+                    break;
+                }
+                case android.view.MotionEvent.ACTION_MOVE: {
+                    if (mPullConsumed || !mPullArmed || mWebView == null) break;
+                    int pi = ev.findPointerIndex(mPullPointerId);
+                    if (pi < 0) break;
+                    float dy = ev.getY(pi) - mPullStartY;
+                    float dens = getResources().getDisplayMetrics().density;
+                    if (dy > PULL_REFRESH_DP * dens && mWebView.getScrollY() <= 0) {
+                        mPullConsumed = true;
+                        toast("刷新中…");
+                        mWebView.reload(); // reload 保持当前 URL
+                    } else if (dy < -PULL_CANCEL_DP * dens) {
+                        mPullArmed = false; // 上滑取消，本轮手势作废（不重武装）
+                    }
+                    break;
+                }
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    mPullArmed = false;
+                    mPullConsumed = false;
+                    mPullPointerId = -1;
+                    break;
+                default:
+                    break;
+            }
+        } catch (Throwable t) {
+            // 手势观察绝不影响触摸链路
+        }
+    }
+
+    /** 面板壳层是否在前台：ContentView 首子 ViewGroup 里挂着 mWebView（插页/自举页=LinearLayout 整体换层，判否）。 */
+    private boolean panelShellInFront() {
+        android.view.ViewGroup content = findViewById(android.R.id.content);
+        if (content == null || content.getChildCount() == 0 || mWebView == null) return false;
+        android.view.View top = content.getChildAt(0);
+        return top instanceof android.view.ViewGroup
+                && ((android.view.ViewGroup) top).indexOfChild(mWebView) >= 0;
+    }
+
     @Override
     @SuppressLint("SetJavaScriptEnabled")
     protected void onCreate(Bundle savedInstanceState) {

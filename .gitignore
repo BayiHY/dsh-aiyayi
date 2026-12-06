@@ -2,3 +2,5 @@ node_modules/
 *.log
 /tmp/
 apps/launcher/apk/build/
+apps/selftest/apk/build/
+apps/selftest/build-mat/
