@@ -116,7 +116,7 @@ const cfgAll = mergeConfig({ sessionsDir: SESSIONS }) // 新口径沙盘：全�
 
 /* ---------- 1. mergeConfig ---------- */
 check('默认值齐全（2026-12-05 19:32 口径：0 门槛+maxListed 50）', mergeConfig().enabled === true && mergeConfig().idleHours === 0 && mergeConfig().tailTurns === 2 && mergeConfig().minTurns === 0 && mergeConfig().maxListed === 50 && mergeConfig().activeGuardMinutes === 30 && mergeConfig().proactiveIntervalMinutes === 3)
-check('CLOSURE_CRITERIA 与默认配置同步', CLOSURE_CRITERIA.minTurns === 0 && CLOSURE_CRITERIA.idleHours === 0 && CLOSURE_CRITERIA.criteriaVersion === 3)
+check('CLOSURE_CRITERIA 与默认配置同步', CLOSURE_CRITERIA.minTurns === 0 && CLOSURE_CRITERIA.idleHours === 0 && CLOSURE_CRITERIA.criteriaVersion === 4)
 check('presetNames 净化去空去重', JSON.stringify(mergeConfig({ presetNames: ['aiyayi', 'aiyayi', '', ' ']}).presetNames) === '["aiyayi"]')
 check('tailTurns 下限钳 1', mergeConfig({ tailTurns: 0 }).tailTurns === 1)
 check('minTurns 负数钳 0、小数取整', mergeConfig({ minTurns: -1 }).minTurns === 0 && mergeConfig({ minTurns: 2.7 }).minTurns === 2)
@@ -190,11 +190,12 @@ check('明文档案同样可扫', scanPlain?.preset === 'aiyayi' && scanPlain.tu
   )
 }
 
-check('坏档案返回 null', scanArchiveFile(join(tmp, 'no-such-file.zstd'), cfg) === null)
+check('坏档案返回错误对象（1.29.1 起不再静默吞，带 error 原因）', typeof scanArchiveFile(join(tmp, 'no-such-file.zstd'), cfg)?.error === 'string')
 {
   const bad = join(tmp, 'bad.zstd')
   writeFileSync(bad, Buffer.from('not zstd at all'))
-  check('伪 zstd 返回 null', scanArchiveFile(bad, cfg) === null)
+  const badScan = scanArchiveFile(bad, cfg)
+  check('伪 zstd 返回错误对象（1.29.1 起不再静默吞）', typeof badScan?.error === 'string' && badScan.error.includes('zstd'), JSON.stringify(badScan))
 }
 
 /* ---------- 3. listArchiveFiles ---------- */
@@ -461,7 +462,7 @@ check('短 id 无前缀也处理', shortSessionId('abcdef123456') === 'session-a
   const ledger = JSON.parse(readFileSync(ledgerPath, 'utf8'))
   check('账本含扫描缓存与注入去重', typeof ledger.scans === 'object' && typeof ledger.injected === 'object')
   check('缓存条目带 mtime/size（增量扫描依据）', Object.values(ledger.scans).every((s) => Number.isFinite(s.mtime) && Number.isFinite(s.size)))
-  check('缓存条目盖判据版本号与白名单指纹', Object.values(ledger.scans).every((s) => s.criteriaVersion === 3 && JSON.stringify(s.toolWhitelist) === '["remember","memory_organize","precompact_run"]'), JSON.stringify(Object.values(ledger.scans)[0]))
+  check('缓存条目盖判据版本号与白名单指纹', Object.values(ledger.scans).every((s) => s.criteriaVersion === 4 && JSON.stringify(s.toolWhitelist) === '["remember","memory_organize","precompact_run"]'), JSON.stringify(Object.values(ledger.scans)[0]))
 }
 
 /* ---------- 11. 判据版本闸：旧判据缓存作废重扫（4c11b793 旧账教训） ---------- */
@@ -481,11 +482,11 @@ check('短 id 无前缀也处理', shortSessionId('abcdef123456') === 'session-a
   check('旧版本缓存作废重扫：目标按新判据回到名单', suspectsAfterPoison.some((s) => s.sessionId === SUSPECT_OLD), JSON.stringify(suspectsAfterPoison.map((s) => s.sessionId)))
   // 重扫后账本被新版本条目覆写。
   const healed = JSON.parse(readFileSync(ledgerPath, 'utf8'))
-  check('中毒条目重扫后按新判据覆写（版本号+真落盘轮）', healed.scans[suspectKey].criteriaVersion === 3 && healed.scans[suspectKey].closureTurns.includes(1) && !healed.scans[suspectKey].closureTurns.includes(4), JSON.stringify(healed.scans[suspectKey]))
+  check('中毒条目重扫后按新判据覆写（版本号+真落盘轮）', healed.scans[suspectKey].criteriaVersion === 4 && healed.scans[suspectKey].closureTurns.includes(1) && !healed.scans[suspectKey].closureTurns.includes(4), JSON.stringify(healed.scans[suspectKey]))
   // ② 白名单指纹不符（版本同号）也作废——兜"只改工具名单不递版本"的人为失误。
   __resetForTest()
   const smeared = JSON.parse(readFileSync(ledgerPath, 'utf8'))
-  smeared.scans[suspectKey] = { ...smeared.scans[suspectKey], criteriaVersion: 3, toolWhitelist: ['remember', 'memory_organize'], closureTurns: [4] }
+  smeared.scans[suspectKey] = { ...smeared.scans[suspectKey], criteriaVersion: 4, toolWhitelist: ['remember', 'memory_organize'], closureTurns: [4] }
   writeFileSync(ledgerPath, JSON.stringify(smeared, null, 2) + '\n', 'utf8')
   __resetForTest({ reloadLedger: true })
   const suspectsAfterSmear = collectSuspects(self, cfgAll, NOW)
