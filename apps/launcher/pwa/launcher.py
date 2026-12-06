@@ -2842,17 +2842,28 @@ async function tabLongPressMenu(t, btn){
   if (!url && t.type === 'local') {
     try{ const j = await jfetch('/api/instance_url'); url = j.url; t.url = j.url; }catch(e){}
   }
-  if (!url) { toast('该标签暂无可外开地址'); return; }
   if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
-  // vc27：u= 参数改 base64url 直传（b64url 字符集 -_A-Za-z0-9 零转义需求）——URL 明文经
-  // WebView/Uri 双层解析存在变形嫌疑（李浩 17:51 实测：Intent 直跳异常、复制粘贴正常），
-  // base64 编解码两端各自一次、字符集零歧义，绕开全部解码陷阱。壳侧 URL_SAFE|NO_PADDING 解。
+  // vc29（李浩 19:08 两项定案）三态菜单：
+  // ①复制（默认路径）——Intent 直跳 Chrome 的行为差异（Chrome 侧，客户端修不全）坐实，
+  //   外开默认改复制：完整 URL 进剪贴板+指引进浏览器粘贴。
+  // ②刷新页面——重载当前 tab 的 iframe：先现取 instance_url（token 换代自愈）再
+  //   f.src 重赋值（等效激活但保留当前激活态，比 location.reload 稳：顺带换新 token）。
+  // ③外开（次选）——仍走两段 confirm 确认后 aiyayi://open-external 深链（壳侧两步
+  //   Intent 种 cookie 保留）。取消到底=什么都不做。
   const b64u = btoa(unescape(encodeURIComponent(url)))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const goOpen = confirm('在外部浏览器打开？\n' + t.name + '\n' + url);
-  if (goOpen) { location.href = 'aiyayi://open-external?u=' + b64u; return; }
-  const goCopy = confirm('不外开。要复制完整链接吗？\n' + url);
-  if (goCopy) location.href = 'aiyayi://open-external?u=' + b64u + '&copy=1';
+  const goCopy = confirm('复制完整链接？\n' + t.name + '\n' + url);
+  if (goCopy) { location.href = 'aiyayi://open-external?u=' + b64u + '&copy=1'; return; }
+  const goRefresh = confirm('不复制。刷新该标签页面？\n' + t.name);
+  if (goRefresh) {
+    if (t.type === 'local') { try{ const j = await jfetch('/api/instance_url'); t.url = j.url; }catch(e){} }
+    const f = IFRAMES[t.id];
+    if (f && t.url) { f.src = t.url; toast('已刷新：' + t.name); }
+    else toast('该标签尚未激活过，点一下标签即可打开');
+    return;
+  }
+  const goOpen = confirm('也不刷新。要在浏览器打开吗？\n' + url);
+  if (goOpen) location.href = 'aiyayi://open-external?u=' + b64u;
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;
