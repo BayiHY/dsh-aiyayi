@@ -2229,7 +2229,22 @@ public class MainActivity extends Activity {
                     } else {
                         // 2xx/3xx（303=有效）/无法验证（超时抖动）都放行：诊断工具不替用户做主
                         toast(furl);   // 长 Toast 展示完整 URL（人眼可核，与 EngineLog 同值）
-                        openExternally(MainActivity.this, furl);
+                        // vc28 ②（李浩 18:06 定案）：两步 Intent——Chrome 首请求若直开面板
+                        // 首页 /，token 的 Set-Cookie 还没种上（303 登录流时序）；先静默开
+                        // /?token=…（303→种 dsh-auth cookie），300ms 后再开 /（cookie 已在
+                        // →200 直出）。用户视角只见最后一屏。无 token URL 直开不走两步。
+                        String plain = furl.split("\\?", 2)[0];   // 去 query 的面板首页
+                        if (fcode == 303 && plain.startsWith("http://127.0.0.1:3092")) {
+                            openExternally(MainActivity.this, furl);   // 第一步：种 cookie
+                            new Thread(new Runnable() { @Override public void run() {
+                                try { Thread.sleep(300); } catch (InterruptedException ie) { return; }
+                                runOnUiThread(new Runnable() { @Override public void run() {
+                                    openExternally(MainActivity.this, plain);   // 第二步：cookie 已在
+                                } });
+                            } }, "aiyayi-open-ext-step2").start();
+                        } else {
+                            openExternally(MainActivity.this, furl);
+                        }
                     }
                 } });
             } }, "aiyayi-open-ext-check").start();
