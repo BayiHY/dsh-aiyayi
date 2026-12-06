@@ -2157,7 +2157,12 @@ public class MainActivity extends Activity {
         if (target == null || target.isEmpty()) { toast("外开失败：URL 为空"); return; }
         final String url = target;
         EngineLog.append(this, "[open-external] Intent URL(与弹框同源): " + url);
-        // token 活性预检（有 token 才检；无 token 的面板页直开）
+        // token 活性预检（有 token 才检；无 token 的面板页直开）。
+        // vc24 取证修订（李浩 16:30 实测「token 已换代」疑案）：账本 token 对引擎 HEAD/API
+        // 均 401 秒回=token 真失效（壳内页面靠已建立 session cookie 活着，不依赖 URL token）；
+        // Toast 判定正确。但 GET /?token 大响应存在瞬抖挂死形态（实测 3s/12s 超时后自行恢复），
+        // 1.5s 超时会把"响应慢"误判成"拒绝"——超时放宽 5s，挂死样本超时算"无法验证"放行，
+        // 只有明确 401/403 才拦截。
         if (url.contains("token=")) {
             final String furl = url;
             new Thread(new Runnable() { @Override public void run() {
@@ -2165,16 +2170,17 @@ public class MainActivity extends Activity {
                 try {
                     java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                             new java.net.URL(furl).openConnection();
-                    c.setConnectTimeout(1500);
-                    c.setReadTimeout(1500);
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(5000);
                     code = c.getResponseCode();
                     c.disconnect();
                 } catch (Throwable ignore) {}
                 final int fcode = code;
                 runOnUiThread(new Runnable() { @Override public void run() {
                     if (fcode == 401 || fcode == 403) {
-                        toast("外开中止：token 已换代（" + fcode + "），请先刷新标签页");
+                        toast("token 已失效：回壳内点一下该标签（拿新地址）再长按外开");
                     } else {
+                        // 200 或无法验证（超时/网络抖动）都放行：外开是诊断工具，别替用户做主
                         toast(furl);   // 长 Toast 展示完整 URL（人眼可核，与 EngineLog 同值）
                         openExternally(MainActivity.this, furl);
                     }
