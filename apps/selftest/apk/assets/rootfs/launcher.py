@@ -3079,6 +3079,9 @@ let __vcConsoleNode = null;
 function showView(v){
   document.body.className = 'view-' + v;   // 单一路径设 body 类：进入任一视图时另一视图的类必被清除
   $('viewDsh').hidden = v !== 'dsh';
+  // vc31 ②：进 dsh 顺手按特征摘管理卡片（幂等）；离开 dsh 全部恢复（控制台必须完整——红线）
+  if (v === 'dsh') __vcPurgeAdminCards(); else __vcRestoreAdminCards();
+  if (v === 'dsh') __vcPurgeAdminCards();
   const vc = $('viewConsole');
   if (v === 'dsh') {
     // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
@@ -3101,7 +3104,53 @@ function showView(v){
   }
   window.scrollTo(0, 0);
 }
-function vc0(){ return document.getElementById('viewConsole'); }
+// vc31 ②（李浩 19:34 拍板"按内容特征定位摘"+19:36 误伤红线修正）：
+// 【作用域红线】摘除器只对对话视图负责——只在 #viewDsh 容器内部扫描摘除，
+// #viewConsole 一根手指都不碰（原控制页卡片靠自己的显隐机制管理）；
+// 被摘元素的祖先链里若含 #viewConsole 一律跳过（防结构变化误伤）；
+// 离开对话视图时**恢复**（插回原位——控制台视图必须完整，验收项）。
+// 幂等可重复调；误伤防护=只认管理卡特征词（词表集中维护），聊天正文偶然提到不会命中
+// （卡片标题是 h2 专属结构，聊天文本不在 h2/卡片标题位）。
+const __VC_ADMIN_CARDS = [
+  'DSH引擎检查', 'dsh-aiyayi 检查', '环境检查', '实例日志', 'DeepSeek Harness 引擎实例', '绑定 Remote 账号'
+];
+const __vcPurged = [];   // vc31 ②：摘除登记簿（离开 dsh 恢复用：{node, parent, next}）
+function __vcPurgeAdminCards(){
+  const vd = document.getElementById('viewDsh');
+  if (!vd || document.body.classList.contains('view-console')) return;
+  const inConsole = (n) => {   // 祖先链含 #viewConsole → 过界，跳过
+    let p = n;
+    while (p) { if (p.id === 'viewConsole') return true; p = p.parentElement; }
+    return false;
+  };
+  let n = 0;
+  const all = vd.querySelectorAll('h2, summary');   // ①扫描起点=#viewDsh 根（不扫 body）
+  for (const el of all) {
+    const txt = (el.textContent || '').trim();
+    if (!__VC_ADMIN_CARDS.some(w => txt.indexOf(w) >= 0)) continue;
+    let node = el;
+    for (let i = 0; i < 6 && node && node !== vd; i++) {
+      if (node.classList && (node.classList.contains('card') || node.classList.contains('api') || node.tagName === 'DETAILS')) break;
+      node = node.parentElement;
+    }
+    const target = (node && node !== vd && node.parentElement) ? node : el;
+    if (inConsole(target)) continue;               // ②过界防护
+    if (target.style.display === 'none') continue; // 已摘过
+    __vcPurged.push({ node: target, parent: target.parentElement, next: target.nextSibling });
+    target.style.display = 'none';
+    n++;
+  }
+  if (n > 0) { try { toast('已隐藏 ' + n + ' 个管理卡片'); } catch (e) {} }
+}
+function __vcRestoreAdminCards(){   // vc31 ②：离开对话视图——全部恢复原位（控制台必须完整）
+  for (const rec of __vcPurged.splice(0)) {
+    try {
+      rec.node.style.display = '';
+      if (rec.parent && rec.next && rec.next.parentElement === rec.parent) rec.parent.insertBefore(rec.node, rec.next);
+      else if (rec.parent) rec.parent.appendChild(rec.node);
+    } catch (e) {}
+  }
+}
 function __vcSetHidden(el){   // vc29 ③：console 可见性统一出口（display 由 body 类+hidden 管，内联只管"若在流里也看不见"）
   if (!el) return;
   if (document.body.classList.contains('view-dsh')) {
@@ -3260,6 +3309,12 @@ rhLoad();
 // 但壳层 deep link 直达 /dsh 时 ensure 兜底生效）。
 __vcSetHidden(document.getElementById('viewConsole'));
 showView(location.pathname === '/dsh' ? 'dsh' : 'console');   // 初始路由：直达 /dsh 时直接进标签页（不推历史）
+// vc31 ②：进 dsh 后按内容特征摘管理卡片 + MutationObserver 防动态重渲（插件检查等
+// 区块是 JS 动态渲染的，轮询兜底 2s 一次兜住 observer 漏网）。
+if (location.pathname === '/dsh') __vcPurgeAdminCards();
+new MutationObserver(() => { if (document.body.classList.contains('view-dsh')) __vcPurgeAdminCards(); else __vcRestoreAdminCards(); })
+  .observe(document.body, { childList: true, subtree: true });
+setInterval(() => { if (document.body.classList.contains('view-dsh')) __vcPurgeAdminCards(); else __vcRestoreAdminCards(); }, 2000);
 // ===== 插件健康 =====
 let pkTarget = null, pkTimer = null;
 function pkRender(s){
