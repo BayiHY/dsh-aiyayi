@@ -3014,10 +3014,10 @@ $('btnDsh').onclick = async (e) => {
 };
 // ===== SPA 视图路由（/ 控制台 · /dsh 标签页）=====
 function showView(v){
-  document.body.classList.toggle('view-dsh', v === 'dsh');
-  document.body.classList.toggle('view-console', v !== 'dsh');
+  document.body.className = 'view-' + v;   // 单一路径设 body 类：进入任一视图时另一视图的类必被清除
   $('viewDsh').hidden = v !== 'dsh';
   $('viewConsole').hidden = v === 'dsh';
+  $('viewConsole').toggleAttribute('hidden', v === 'dsh');   // 双保险：hidden 属性兜底互斥
   window.scrollTo(0, 0);
 }
 function navigate(v, push){
