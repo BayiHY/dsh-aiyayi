@@ -271,7 +271,7 @@ function gitErr(g) {
 
 // ---------- 凭证解析（优先级：env → keys.env → profile.d → bashrc；只进内存） ----------
 const CRED_NAMES = ['GITEE_KEY', 'GITCODE_KEY'];
-const CRED_FILES = ['/root/.dsh/keys.env', '/etc/profile.d/aiyayi-keys.sh', '/etc/profile.d/aiyayi-gitcode.sh', '/root/.bashrc'];
+const CRED_FILES = ['/sdcard/1/dsh/secrets/keys.env', '/root/.dsh-launch/keys.env', '/root/.dsh/keys.env', '/etc/profile.d/aiyayi-keys.sh', '/etc/profile.d/aiyayi-gitcode.sh', '/root/.bashrc'];
 const CREDS = {};
 
 function extractVar(text, name) {
