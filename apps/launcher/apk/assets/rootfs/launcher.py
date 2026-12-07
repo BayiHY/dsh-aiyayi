@@ -704,6 +704,14 @@ def _engine_pid_from_ledger():
         return None
 
 
+def _engine_pid_alive():
+    """runtime.pid 账本 pid 活性（件C 半死态判定用）。"""
+    try:
+        return pid_alive(int(open(SELF_RUNTIME_PID).read().strip()))
+    except Exception:
+        return False
+
+
 def _restart_world_app():
     """本面板所属 APP 包名（深链显式组件用）：3093=selftest 壳，3091=生产面板。
     两个 APP 都注册 aiyayi:// scheme——隐式 intent 会弹系统解析器（抢屏红线），
@@ -1144,6 +1152,51 @@ class ApiError(Exception):
         self.status = status
 
 
+# ===== 件C（2026-12-07 重启反馈链修复）：引擎半死侦测（TCP 通但 HTTP 无响应）=====
+# 移植自 selftest 壳 vc32 ③（apps/selftest/apk/assets/rootfs/launcher.py L972-1047）：
+# 3090 挂起案（vc41 ③ 挂账）形态=TCP LISTEN 在但 HTTP 零应答（event loop 冻死）。
+# ★生产版口径：只检测+显性出口，绝不自动触发修复链（自动=无预警重启引擎，生产稳定优先）——
+# 回执带 deep_link 字段，前端出红色横幅+按钮，人工点了才跳 aiyayi://engine-start。
+_HALFDEAD = {"n": 0, "fired_at": 0}
+_HALFDEAD_N = 3           # 连续 3 次（控制页 3s 自动刷新≈9s 内判定；未勾选时手动刷新驱动）
+_HALFDEAD_COOLDOWN = 120  # 触发留痕后 120s 冷却（防 launcher 日志连环刷）
+
+def _engine_http_probe():
+    """HTTP 层探 3090（区别于 _tcp_alive）：带超时 GET，任何 HTTP 应答（含 401 门）=活；
+    TCP 通但 read 超时=半死形态主信号。返回 'ok' | 'halfdead' | 'down'。"""
+    if not _tcp_alive(SELF_ENGINE_PORT, 1.0):
+        return "down"
+    try:
+        import http.client as _hc
+        _c = _hc.HTTPConnection("127.0.0.1", SELF_ENGINE_PORT, timeout=3.5)
+        _c.request("GET", "/")
+        _r = _c.getresponse()
+        _r.read()
+        _c.close()
+        return "ok"   # 任何状态码（401/303/200）都=HTTP 栈活
+    except Exception:
+        return "halfdead"   # TCP 通但 HTTP 无应答
+
+def engine_halfdead_check():
+    """进 api_status 调用：半死计数+判定（只检测留痕，动作全在人工按钮）。"""
+    st = _engine_http_probe()
+    if st != "halfdead":
+        _HALFDEAD["n"] = 0
+        return {"halfdead": False, "n": 0, "probe": st, "deep_link": None}
+    _HALFDEAD["n"] += 1
+    fired = False
+    if _HALFDEAD["n"] >= _HALFDEAD_N and (time.time() - _HALFDEAD["fired_at"]) > _HALFDEAD_COOLDOWN:
+        _HALFDEAD["fired_at"] = time.time()
+        fired = True
+        try:   # 留痕：launcher 日志一行（launcher.out 里可 grep halfdead）
+            with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as _f:
+                _f.write("\n[launcher " + time.strftime("%Y-%m-%d %H:%M:%S") + "] [halfdead] 3090 半死判定（TCP通/HTTP超时x" + str(_HALFDEAD["n"]) + "）——出口=控制页「点此修复」按钮（aiyayi://engine-start）\n")
+        except Exception:
+            pass
+    return {"halfdead": _HALFDEAD["n"] >= _HALFDEAD_N, "n": _HALFDEAD["n"],
+            "fired": fired, "cooldown_left": max(0, int(_HALFDEAD_COOLDOWN - (time.time() - _HALFDEAD["fired_at"]))),
+            "probe": st, "deep_link": "aiyayi://engine-start"}
+
 def api_status():
     reap_active()
     cfg = load_config()
@@ -1160,6 +1213,7 @@ def api_status():
         },
         "instance": instance_status(),
         "engine_watch": engine_watch_info(cfg),
+        "engine_halfdead": engine_halfdead_check(),   # 件C：半死侦测（TCP通/HTTP超时×3→前端红色横幅，人工点按钮才走修复链）
         "node_processes": list_node_processes(),
         "protected_ports": sorted(PROTECTED_PORTS),
         "protected_ports_desc": PROTECTED_PORTS_DESC,
@@ -2809,6 +2863,10 @@ body.view-console #viewDsh{display:none}
   <button id="hintClose" aria-label="关闭提示">×</button>
 </div>
 
+<div id="hdBanner" style="display:none;background:#3a1215;border:1px solid #ff6b6b;color:#ffd9d9;border-radius:10px;padding:10px 12px;margin:0 0 12px">
+  <span style="font-size:13px">🚨 引擎半死（TCP 通但 HTTP 无响应）——聊天页会一直打不开。</span>
+  <button id="btnHdFix" style="margin-left:8px;background:#ff6b6b;border:none;color:#1a0505;border-radius:8px;padding:6px 12px;font-weight:600">点此修复</button>
+</div>
 <div class="card">
   <a class="btn dsh" id="btnDsh" href="#">进入 DSH →</a>
   <p class="note">进入全屏标签视图：每个标签一台设备的 DSH 界面（同机内嵌、跨机 ↗ 外开；标签随远程主机自动增删）。实例停止时置灰。</p>
@@ -2861,6 +2919,7 @@ __MIG_TILE__
     <button id="btnEngineRestart" class="btn" style="background:#2b3b52;color:#e8eaed;display:none">重启引擎</button>
     <button id="btnStop" class="btn danger">停止实例</button>
   </div>
+  <p class="note" id="rsNote" style="display:none"></p>
   <div class="kv" id="kv"></div>
   <div class="loghead" style="margin-top:10px"><span class="logmeta">自家环境拉起日志（APP 侧事件流）</span><span class="logmeta" id="bootLogCount"></span></div>
   <div class="log" id="bootLog" style="color:#33ff66;background:#0a0f0a;max-height:180px">（暂无事件——APP 内点「拉起环境」后此处实时围观）</div>
@@ -2952,6 +3011,7 @@ async function refresh(){
     // vc19：对话视图已把 #viewConsole 摘出 DOM——内部节点 getElementById 落空，静默跳过渲染
     if ($('autoRefresh') == null) return;
     const s = await jfetch('/api/status');
+    hdCheck(s);   // 件C：半死横幅（有则显示人工修复按钮）
     const inst = s.instance || {};
     const running = inst.running === true;
     // vc33：重启按钮显示逻辑（self 模式才显示；launcher 回执字段 launcher.self_mode 判）
@@ -3073,6 +3133,7 @@ async function rsPoll(){
       rsStopPoll();
       rsSetNote('✅ 引擎已重启' + (r.new_pid ? ('（新 pid=' + esc(String(r.new_pid)) + '）') : ''), false);
       toast('引擎重启完成');
+      dshIframeRefresh();   // 件B：DSH iframe 开着就换新 token 地址（不等下次手点 401）
       await refresh(); return;
     }
     if (r.phase === 'error'){
@@ -3089,6 +3150,18 @@ async function rsPoll(){
   }
 }
 function rsStopPoll(){ if (rsTimer) { clearTimeout(rsTimer); rsTimer = null; } }
+// 件A（2026-12-07 重启反馈链修复）：页面加载/刷新时恢复在途重启的轮询视图——
+// 重启是后台异步流程，页面刷新会丢掉轮询；这里读一次 state，phase 在途就接着轮。
+async function rsRestore(){
+  try{
+    const j = await jfetch('/api/engine/restart/state');
+    const r = (j && j.restart) || {};
+    if (r.phase === 'stopping' || r.phase === 'stopped' || r.phase === 'starting'){
+      rsSetNote('⏳ ' + esc(r.step || r.phase) + '…', false);
+      rsStopPoll(); rsTimer = setTimeout(rsPoll, 1200);
+    }
+  }catch(e){ /* state 接口异常时静默：常规 refresh 兜底 */ }
+}
 $('btnEngineRestart').onclick = async () => {
   $('btnEngineRestart').disabled = true;
   try{
@@ -3123,22 +3196,52 @@ async function ttsTileRefresh(){
   } catch(e){ el.textContent = 'edgeTTS 状态获取失败'; }
 }
 ttsTileRefresh();
-$('btnDsh').onclick = async (e) => {
-  e.preventDefault();
-  if (!instRunning) { toast('实例未运行：先「启动实例」再打开'); return; }   // 置灰拦截保留
+async function dshOpenLocal(quiet){
+  if (!instRunning) { if(!quiet) toast('实例未运行：先「启动实例」再打开'); return false; }   // 置灰拦截保留
   // vc37：自家环境活性现查（instance_url 默认分支已 3090 优先，runtime_alive 如实带出）
   let url = null, alive = null;
   try{
     const j = await jfetch('/api/instance_url');
     url = j.url; alive = j.runtime_alive;
-    if (alive === false) { toast('自家环境未拉起：先在 APP 点「拉起环境」（或等引擎就绪后再进）'); return; }
+    if (alive === false) { if(!quiet) toast('自家环境未拉起：先在 APP 点「拉起环境」（或等引擎就绪后再进）'); return false; }
     instRuntimeAlive = true;
     const loc = TABS.find(t => t.id === 'local');
     if (loc) { loc.url = url; loc.same = isSameMachine(url); }
-  }catch(e){ toast('实例地址获取失败：'+e.message); return; }
+  }catch(e){ if(!quiet) toast('实例地址获取失败：'+e.message); return false; }
   navigate('dsh');              // SPA 路由：进 DSH 页（iframe 池常驻不销毁）
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
+  return true;
+}
+$('btnDsh').onclick = async (e) => {
+  e.preventDefault();
+  await dshOpenLocal(false);
 };
+// 件B（2026-12-07 重启反馈链修复）：重启完成时 DSH 标签 iframe 里的旧 token 已失效，
+// 若「进入 DSH」视图正开着就用 /api/instance_url 现查新地址刷新 iframe src（按钮 onclick
+// 的现查逻辑抽成 dshOpenLocal/dshIframeRefresh 复用；静默失败不弹窗）。
+// iframe 池里 local 标签没建过=压根没开过 DSH 页，跳过。
+// 件C（2026-12-07）：半死态显性出口——api_status 带 engine_halfdead，红色横幅+人工按钮。
+// ★默认绝不自动跳深链：引擎重启只能人点（自动触发=无预警重启引擎，生产红线）。
+function hdCheck(s){
+  const banner = $('hdBanner'); if (!banner) return;
+  const hd = s && s.engine_halfdead;
+  const btn = $('btnHdFix');
+  if (hd && hd.halfdead){
+    banner.style.display = '';
+    if (btn && !btn.onclick) btn.onclick = () => { location.href = (hd.deep_link || 'aiyayi://engine-start'); };
+  } else {
+    banner.style.display = 'none';
+  }
+}
+async function dshIframeRefresh(){
+  try{
+    if ($('viewDsh').hidden) return;                  // 没开 DSH 视图就不用刷
+    const loc = TABS.find(t => t.id === 'local');
+    if (!loc || !IFRAMES[loc.id]) return;             // local 标签 iframe 未激活过
+    const j = await jfetch('/api/instance_url');
+    if (j && j.url){ loc.url = j.url; IFRAMES[loc.id].src = j.url; toast('DSH 页已换新地址（重启后 token 轮换）'); }
+  }catch(e){ /* 换地址失败不打扰：用户手点标签时 tabActivate 会现查 */ }
+}
 // ===== SPA 视图路由（/ 控制台 · /dsh 标签页）=====
 // vc19（2026-12-06 李浩点破"别研究怎么遮住"）：对话视图激活时把 #viewConsole 从渲染里
 // 整个移除（removeChild 摘出 DOM 流，回控制台时原位插回）——CSS 类切换/hidden 属性
@@ -3548,6 +3651,7 @@ vc58RescueRefresh();
 setTimeout(vc58RescueRefresh, 5000); // check 有 15s 外呼：回执未到时二次刷兜底
 
 refresh();
+rsRestore();   // 件A：页面加载时恢复在途重启的轮询视图
 </script>
 </body>
 </html>
@@ -3689,6 +3793,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_engine_status())
             elif path == "/api/engine/check":
                 self._send_json(api_engine_check())
+            elif path == "/api/engine/restart/state":
+                self._send_json(api_engine_restart_state())   # bug2 修复（2026-12-07）：GET 侧补注册（此前只挂 do_POST，前端 rsPoll GET 永远 404）
             elif path == "/api/env/health":
                 self._send_json(api_env_health())
             elif path == "/api/env/version":
