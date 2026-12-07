@@ -779,42 +779,287 @@ def pgrp_members(pgid):
     return [p for p in read_proc_pids() if proc_pgrp(p) == pgid]
 
 
-# vc32 ②：引擎重启一键端点状态机（幂等保护+防半死态）。
-_RESTART_LOCK = threading.Lock()
-_RESTART_STATE = {"busy": False, "ts": 0, "last": ""}
+# ======================================================================
+# 【2026-12-05 重启引擎工单 → vc39 异步化回移植】POST /api/engine/restart
+#   + GET /api/engine/restart/state（vc39：自测壳补齐，生产 vc62 架构的"修好的版"）
+# 设计要点（详版 /sdcard/1/dsh/tmp/restart-btn-recon.md）：
+#   · stop 腿=复用 api_stop SELF_MODE 分支（SIGTERM 整组→SIGKILL，cmdline 红线复检）；
+#   · start 腿=deep-link aiyayi://engine-start 交 APP EngineManager.start()（经
+#     adb 显式组件深链→PhoneBridgeServer 桥 open 兜底）。vc52 铁律：面板 proot 内
+#     spawn 引擎=ptrace 死锁，绝不做；引擎死期间 worker 线程独立存活把流程走完；
+#   · APP 侧幂等保障：EngineManager.start 自身孤儿接管/running 短路双保险，不会双拉；
+#   · 幂等保护：RESTART_LOCK 非阻塞 acquire，重复触发 409 "restart in progress"；
+#   · 失败可见：RESTART_STATE 阶段账本（phase=error 时带 error），前端轮询 state 展示，
+#     绝不永远转圈。
+#   · vc39 回移植避雷（李浩 21:36 定的两个生产实锤 bug）：①rsNote 节点与 rsSetNote
+#     成对保留（生产丢了节点=按钮永久灰零反馈）；②state 端点注册在 do_GET（生产
+#     只挂 do_POST=前端 GET 轮询永远 404）。
+# ======================================================================
 
-def api_engine_restart(self=None):
-    """vc32 ②：POST /api/engine/restart——串 stop（按 runtime.pid 账本，红线复检同
-    api_stop）→ 探死 → 深链 engine-start 交 APP 拉起（vc53 拆分边界：面板永不 spawn
-    引擎，"起"的一步仍由 EngineManager 权威链做）→ 探活回报。幂等：重启中拒绝重复
-    触发（_RESTART_STATE.busy，120s 兜底自清防卡死）；APP 不在前台时深链走系统分发。"""
-    with _RESTART_LOCK:
-        if _RESTART_STATE["busy"]:
-            return {"ok": False, "busy": True,
-                    "error": "重启进行中（%d 秒前触发），拒绝重复触发" % int(time.time() - _RESTART_STATE["ts"])}
-        _RESTART_STATE["busy"] = True
-        _RESTART_STATE["ts"] = time.time()
+RESTART_LOCK = threading.Lock()
+RESTART_STATE = {"phase": "idle", "step": "", "error": None,
+                 "old_pid": None, "new_pid": None, "ts": None,
+                 "started_ts": None, "finished_ts": None}
+RESTART_STOP_TIMEOUT = 15.0    # stop 腿探死最长时间（秒）
+RESTART_ALIVE_TIMEOUT = 150.0  # start 腿探活最长时间（秒，与 APP token 预算同数量级）
+
+ENGINE_START_DEEPLINK = "aiyayi://engine-start"
+
+
+def _restart_set(**kw):
+    RESTART_STATE.update(kw)
+    RESTART_STATE["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _tcp_refused(port):
+    """TCP 快探：connection refused/超时=False（死），connect 成功=True。1s 预算。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.0)
     try:
-        stop_res = api_stop(self)
-        # 探死：最多 8s 等 TCP 落（引擎真死才算 stop 完成半程）
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        try: s.close()
+        except OSError: pass
+
+
+def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0):
+    """HTTP 探活：任何 HTTP 应答（含 401）=活；拒连/超时=死。vc49 ② 口径
+    （TCP connect 在挂起态会被内核 backlog 代答=假活，HTTP 应答才算真活）。"""
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=timeout)
+        return True
+    except Exception as exc:
+        # HTTPError=收到应答（401 门在听）=活；URLError/timeout=死
+        import urllib.error
+        return isinstance(exc, urllib.error.HTTPError)
+
+
+def _engine_pid_from_ledger():
+    """runtime.pid 账本读 pid（不校验活性，仅记录用）。"""
+    try:
+        return int(open(SELF_RUNTIME_PID).read().strip())
+    except Exception:
+        return None
+
+
+def _restart_world_app():
+    """本面板所属 APP 包名（深链显式组件用）：3093=selftest 壳，3091=生产面板。
+    两个 APP 都注册 aiyayi:// scheme——隐式 intent 会弹系统解析器（抢屏红线），
+    start 腿必须显式组件路由。"""
+    try:
+        if int(SELF_PANEL_PORT) == 3093:
+            return "com.aiyayi.yayiselftest"
+    except Exception:
+        pass
+    return "com.aiyayi.launcher"
+
+
+def _adb_open_deeplink(url, app):
+    """start 腿主通道：adb shell am start 显式组件 + 深链 data。
+    依据：①adb 服务器与 adbd 走本机网络栈（proot 共享 127.0.0.1）；②同 rootfs
+    /root/.android/adbkey 已被 adbd 信任（adb5555 通道实测）；③显式组件 -n 不经
+    系统解析器（两 APP 同 scheme 的二义性雷区）。am start 会把 APP 带到前台——
+    重启语境可接受（用户刚在面板按了按钮，面板 WebView 就是该 APP 前台页）。"""
+    serial = "127.0.0.1:5555"
+    comp = app + "/.MainActivity"
+    last_err = ""
+    for attempt in range(3):
+        # ① 先确保 adb 服务器在（首次命令自动拉起；服务器活在本 proot 进程树，
+        #    引擎重启期间本面板 proot 存活=服务器存活）
+        subprocess.run(["adb", "start-server"], capture_output=True, timeout=15)
+        # ② 连接本机 adbd（幂等）
+        r = subprocess.run(["adb", "connect", serial], capture_output=True,
+                           text=True, timeout=15)
+        out = (r.stdout or "") + (r.stderr or "")
+        # ③ 显式组件 + VIEW + data：直达 MainActivity.handleDeepLinkIntent
+        cmd = ["adb", "-s", serial, "shell", "am", "start", "-n", comp,
+               "-a", "android.intent.action.VIEW", "-d", url]
+        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        out2 = (r2.stdout or "") + (r2.stderr or "")
+        if r2.returncode == 0 and "Error" not in out2 and "Exception" not in out2:
+            return True, "am start ok: " + out2.strip()[:120]
+        last_err = "rc=%s out=%s" % (r2.returncode, (out2 or out).strip()[:160])
+        # -s 失败（5555 未连/无线调试断）→ 退化为默认设备（单设备场景）
+        r3 = subprocess.run(["adb", "shell", "am", "start", "-n", comp,
+                             "-a", "android.intent.action.VIEW", "-d", url],
+                            capture_output=True, text=True, timeout=20)
+        out3 = (r3.stdout or "") + (r3.stderr or "")
+        if r3.returncode == 0 and "Error" not in out3 and "Exception" not in out3:
+            return True, "am start ok(默认设备): " + out3.strip()[:120]
+        last_err += " | 默认设备: " + out3.strip()[:160]
+        time.sleep(1.0)
+    return False, "adb am start 三试均败: " + last_err[:300]
+
+
+def _bridge_open_app(app):
+    """start 腿备通道：桥 open 动词按包名拉起（getLaunchIntentForPackage=显式
+    intent，不弹解析器）。注意：无深链 data→走 APP boot 链自动拉起（仅在装新版
+    后的一次性窗口或 auto_relaunch 开启时生效）——是兜底不是主力。"""
+    candidates = [
+        "/sdcard/Android/data/" + app + "/files/bridge.json",
+        "/sdcard/aiyayi-bridge/bridge.json",
+        "/sdcard/Download/DSH-Go/bridge.json",
+    ]
+    cfg = None
+    for p in candidates:
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                j = json.load(f) or {}
+            # 包名核验：bridge.json 可能是另一个 APP 写的（共享位翻烧饼），token 对上才算
+            if j.get("tcpPort") and j.get("token") and j.get("app") in (None, "", app):
+                cfg = j
+                break
+        except Exception:
+            continue
+    if not cfg:
+        return False, "bridge.json 不可得（无 tcpPort/token/包名不符）"
+    try:
+        s = socket.create_connection(("127.0.0.1", int(cfg["tcpPort"])), timeout=5.0)
+        s.settimeout(10.0)
+        s.sendall((json.dumps({"token": str(cfg["token"])}) + "\n").encode())
+        rep = s.recv(4096).decode("utf-8", "replace")
+        if '"ok":true' not in rep.replace(" ", ""):
+            try: s.close()
+            except OSError: pass
+            return False, "桥 hello 拒绝: " + rep[:120]
+        req = {"id": int(time.time() * 1000) % 1000000, "method": "tools/call",
+               "params": {"name": "open", "arguments": {"app": app}}}
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        s.settimeout(15.0)
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        try: s.close()
+        except OSError: pass
+        out = buf.decode("utf-8", "replace")
+        if '"ok":true' in out.replace(" ", ""):
+            return True, "bridge open(app) allowed"
+        return False, "bridge open 拒绝/无应答: " + out[:160]
+    except Exception as exc:
+        return False, "桥通道异常: " + f"{exc.__class__.__name__}: {exc}"[:140]
+
+
+def _restart_worker():
+    """重启主流程（后台线程，锁已持）：stop→探死→deep-link 交 APP→探活→状态落地。
+    任何失败 phase=error（可从 state 读到）；finally 必释放锁（否则二次重启永远 409）。"""
+    try:
+        # ---- ① stop 腿（复用 api_stop SELF_MODE 分支）----
+        old_pid = _engine_pid_from_ledger()
+        _restart_set(phase="stopping", step="停止引擎进程", error=None, old_pid=old_pid)
+        stop_res = api_stop()
+        # api_stop SELF_MODE：账与端口一致才 ok；"未运行"也是合法前置（幂等重启）
+        if not stop_res.get("ok"):
+            msg = str(stop_res.get("error", ""))
+            if "未运行" not in msg and "不在监听" not in msg:
+                raise RuntimeError("停引擎失败: " + msg)
+        # ---- ② 探死：pid 消失 + TCP 拒连（最长 RESTART_STOP_TIMEOUT）----
+        _restart_set(step="等待引擎进程退出")
+        deadline = time.time() + RESTART_STOP_TIMEOUT
         dead = False
-        for _ in range(16):
-            if not _tcp_alive(SELF_ENGINE_PORT, 0.8):
+        while time.time() < deadline:
+            pid_gone = (old_pid is None) or (not pid_alive(old_pid))
+            tcp_dead = not _tcp_refused(SELF_ENGINE_PORT)
+            if pid_gone and tcp_dead:
                 dead = True
                 break
-            time.sleep(0.5)
-        _RESTART_STATE["last"] = ("stop=%s dead=%s" % (
-            stop_res.get("ok", "?") if isinstance(stop_res, dict) else "?", dead))
+            time.sleep(0.3)
         if not dead:
-            return {"ok": False, "restart_state": _RESTART_STATE,
-                    "error": "stop 后 3092 仍监听（可能 pid 账本失准）——不强行拉起，请走 APP 修复环境"}
-        # "起"交 APP：深链（壳内被拦截直走 EngineManager.start；浏览器走系统分发 intent-filter）
-        return {"ok": True, "self_mode": True, "restart_state": _RESTART_STATE,
-                "deep_link": "aiyayi://engine-start",
-                "message": "引擎已停（探死确认）——已交 APP 拉起（aiyayi://engine-start）；"
-                           "拉起完成由 APP 探活（BootGuard 3092/3093 双通自收伞）。"}
+            raise RuntimeError(
+                f"引擎进程未在 {RESTART_STOP_TIMEOUT:.0f}s 内退出（pid={old_pid}，"
+                f"账={_engine_pid_from_ledger()}）——为防半死态已中止重启，请人工介入")
+        _restart_set(phase="stopped", step="引擎已停止，交 APP 拉起链")
+        # ---- ③ start 腿：交 APP 拉起链（vc52 铁律不 spawn；主通道 adb 显式组件深链，
+        #      备通道桥 open 按包名拉起；引擎死期间本线程独立存活把流程走完）----
+        app = _restart_world_app()
+        _restart_set(phase="starting", step="交 APP 拉起链（adb 显式组件深链）")
+        ok, detail = _adb_open_deeplink(ENGINE_START_DEEPLINK, app)
+        if not ok:
+            _restart_set(step="adb 通道失败，退化桥 open(app) 通道")
+            ok, detail2 = _bridge_open_app(app)
+            detail = detail + " || " + detail2
+        if not ok:
+            raise RuntimeError("start 腿失败（深链未送达 APP）: " + detail)
+        _restart_set(step="拉起链已触发（" + detail[:60] + "），等引擎探活")
+        # ---- ④ 探活：HTTP 应答恢复（最长 RESTART_ALIVE_TIMEOUT）----
+        deadline = time.time() + RESTART_ALIVE_TIMEOUT
+        alive = False
+        while time.time() < deadline:
+            if _engine_http_alive():
+                alive = True
+                break
+            time.sleep(2.0)
+        if not alive:
+            raise RuntimeError(
+                f"深链已送达但引擎 {RESTART_ALIVE_TIMEOUT:.0f}s 内未恢复 HTTP 应答"
+                "（启动失败：看 APP boot_log/engine-boot.log 取证）")
+        # ---- ⑤ 成功收尾：记账新 pid（等账本刷新再读，读不到不挡 ok）----
+        new_pid = None
+        for _ in range(20):
+            new_pid = _engine_pid_from_ledger()
+            if new_pid and new_pid != old_pid:
+                break
+            time.sleep(0.5)
+        _restart_set(phase="done", step="引擎已重启",
+                     new_pid=new_pid if new_pid != old_pid else None,
+                     finished_ts=time.time())
+    except Exception as exc:
+        _restart_set(phase="error", step="重启失败", error=str(exc)[:400],
+                     finished_ts=time.time())
     finally:
-        _RESTART_STATE["busy"] = False   # 深链已交出，端点职责终止（拉起态归 APP）
+        try:
+            RESTART_LOCK.release()
+        except Exception:
+            pass
+
+
+def api_engine_restart():
+    """POST /api/engine/restart：幂等重启自家引擎（仅 SELF_MODE）。
+    运行中重复触发→ApiError(409, "restart in progress ...")；不排队不重入。
+    引擎本来就不在=不拒绝，走"启动"语义（幂等）。"""
+    if not SELF_MODE:
+        return {"ok": False, "error": "restart 仅自家环境模式（3093）支持"}
+    # 幂等保护①：非阻塞抢锁，抢不到=有重启在途（worker 全程持锁）
+    if not RESTART_LOCK.acquire(blocking=False):
+        cur = dict(RESTART_STATE)
+        raise ApiError('restart in progress（phase=%s：%s）'
+                       % (cur.get("phase"), cur.get("step") or "进行中"), 409)
+    # 幂等保护②（防御性）：锁自由但 phase 残留在途值=上次 worker 异常残账，同样拒绝
+    cur = dict(RESTART_STATE)
+    if cur.get("phase") in ("stopping", "stopped", "starting"):
+        RESTART_LOCK.release()
+        raise ApiError('restart in progress（phase=%s：%s）'
+                       % (cur.get("phase"), cur.get("step") or "进行中"), 409)
+    try:
+        RESTART_STATE.clear()
+        RESTART_STATE.update({"phase": "stopping", "step": "开始重启流程", "error": None,
+                              "old_pid": None, "new_pid": None,
+                              "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                              "started_ts": time.time(), "finished_ts": None})
+        threading.Thread(target=_restart_worker, daemon=True).start()
+        return {"ok": True, "message": "重启流程已启动（stop→探死→交 APP 拉起→探活）",
+                "state": dict(RESTART_STATE)}
+    except Exception as exc:
+        try: RESTART_LOCK.release()
+        except Exception: pass
+        _restart_set(phase="error", error=f"重启启动失败: {exc}")
+        return {"ok": False, "error": f"重启启动失败: {exc}"}
+
+
+def api_engine_restart_state():
+    """GET /api/engine/restart/state：前端轮询用（phase/step/error/new_pid）。
+    vc39 回移植避雷②：本端点注册在 do_GET（生产 vc62 只挂 do_POST=GET 轮询永远 404 的
+    实锤 bug，不重蹈）。"""
+    s = dict(RESTART_STATE)
+    s["running"] = RESTART_STATE.get("phase") in ("stopping", "stopped", "starting")
+    s["engine_alive"] = _engine_http_alive(timeout=1.5) if SELF_MODE else None
+    return {"ok": True, "restart": s}
+
 
 def api_stop(self=None):
     if SELF_MODE:
@@ -2948,6 +3193,7 @@ body.view-console #viewDsh{display:none!important}
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">从生产面板导入数据快照</span>
   </a>
 __MIG_TILE__
+__HOTFIX_TILE__
 </div>
 <p class="note" style="margin:0 0 12px;font-size:11px;color:#666">__TILE_NOTE__</p>
 
@@ -2996,6 +3242,7 @@ __MIG_TILE__
     <button id="btnEngineRestart" class="btn" style="background:#2b3b52;color:#e8eaed">重启引擎</button>
     <button id="btnStop" class="btn danger">停止实例</button>
   </div>
+  <p class="note" id="rsNote" style="display:none"></p>
   <div class="kv" id="kv"></div>
   <div class="loghead" style="margin-top:10px"><span class="logmeta">自家环境拉起日志（APP 侧事件流）</span><span class="logmeta" id="bootLogCount"></span></div>
   <div class="log" id="bootLog" style="color:#33ff66;background:#0a0f0a;max-height:180px">（暂无事件——APP 内点「拉起环境」后此处实时围观）</div>
@@ -3097,8 +3344,12 @@ async function refresh(){
     $('port').textContent = inst.port ?? '—';
     $('status').textContent = running ? '● 运行中' : '○ 已停止';
     $('status').className = 'status ' + (running ? 'ok' : 'off');
-    $('btnStart').disabled = running;
-    $('btnStop').disabled = !running;
+    // vc39：重启在途时 refresh() 不抢按钮态（rsSyncButtons 全灰口径优先，防轮询间隙
+    // 自动 refresh 把按钮恢复成可点=绕过防连点）。
+    if (!rsActive) {
+      $('btnStart').disabled = running;
+      $('btnStop').disabled = !running;
+    }
     instRunning = running;
     // v0.5.7：自家环境拉起日志围观（APK BootLogFeed 的 jsonl 事件流）
     try{
@@ -3199,21 +3450,103 @@ $('btnStop').onclick = () => {
   if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
 };
-// vc32 ①/②：重启引擎按钮（生产壳对齐件+一键端点）——POST /api/engine/restart（幂等+状态机），
-// 回执带 deep_link 时跳 APP 拉起链（vc53 边界："起"仍归 EngineManager）；按钮全程反馈态防重复点。
+// vc39【2026-12-05 重启引擎工单 · 异步化回移植】：POST /api/engine/restart 启动后台
+// worker → GET /api/engine/restart/state 轮询（1.5s），三钮全置灰防连点；phase=error
+// 红字显示原因，绝不永远转圈。避雷（李浩 21:36 定）：①rsNote 节点与 rsSetNote 成对
+// 保留（生产丢节点=按钮永久灰零反馈）；②state 端点注册在 do_GET（生产只挂 POST=404）。
+let rsTimer = null;           // state 轮询定时器
+let rsActive = false;         // 重启在途标志（供 refresh() 同步置灰）
+function rsSetNote(html, isErr){
+  const el = $('rsNote');
+  if (!el) return;            // 节点缺失防御（生产 vc62 实锤 bug 的教训：宁可静默不抛）
+  if (!html) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.style.display = '';
+  el.style.color = isErr ? '#ff6b6b' : '';
+  el.innerHTML = html;
+}
+function rsSyncButtons(phase){
+  // phase 在途 → 全部置灰；否则恢复 refresh() 的常规置灰口径
+  rsActive = (phase === 'stopping' || phase === 'stopped' || phase === 'starting');
+  $('btnEngineRestart').disabled = rsActive;
+  $('btnStart').disabled = rsActive;
+  $('btnStop').disabled = rsActive;
+}
+async function rsPoll(){
+  try{
+    const j = await jfetch('/api/engine/restart/state');
+    const r = j.restart || {};
+    rsSyncButtons(r.phase);
+    if (r.phase === 'running' || r.phase === 'idle' || !r.phase){
+      // 无在途任务（轮询兜底）→ 停轮询恢复常规态
+      rsStopPoll(); rsSetNote(''); await refresh(); return;
+    }
+    if (r.phase === 'done'){
+      rsStopPoll();
+      rsSetNote('✅ 引擎已重启' + (r.new_pid ? ('（新 pid=' + esc(String(r.new_pid)) + '）') : ''), false);
+      toast('引擎重启完成');
+      // 体验件 b)：done 且「进入 DSH」iframe 开着 → /api/instance_url 现查新地址刷
+      // iframe src（token 每次拉起换代，不刷必失联）。
+      try {
+        const loc = TABS.find(t => t.id === 'local');
+        if (IFRAMES['local'] && loc) {
+          const u = await jfetch('/api/instance_url');
+          if (u.url && !u.token_stale) {
+            loc.url = u.url; loc.same = isSameMachine(u.url);
+            IFRAMES['local'].src = u.url;   // 池常驻 iframe 也要换代地址
+          }
+        }
+      } catch(e) { /* instance_url 现查失败不挡 done 收尾 */ }
+      await refresh(); return;
+    }
+    if (r.phase === 'error'){
+      rsStopPoll();
+      rsSetNote('❌ 启动失败：' + esc(r.error || r.step || '未知原因'), true);
+      await refresh(); return;
+    }
+    // 在途：显示 step
+    rsSetNote('⏳ ' + esc(r.step || r.phase) + '…', false);
+    rsTimer = setTimeout(rsPoll, 1500);
+  }catch(e){
+    // 轮询失败（面板自身重启中？）：不放弃，慢速重试
+    rsTimer = setTimeout(rsPoll, 3000);
+  }
+}
+function rsStopPoll(){ if (rsTimer) { clearTimeout(rsTimer); rsTimer = null; } }
+// 体验件 a)：页面加载/refresh() 时读一次 state——phase 在途就恢复在途视图（按钮置灰
+// +当前 step），刷新页面/换端不丢状态；error 态也如实显示（不自动重轮询，等用户动作）。
+async function rsRecover(){
+  try{
+    const st = await jfetch('/api/engine/restart/state');
+    const rp = (st.restart || {}).phase;
+    if (rp === 'stopping' || rp === 'stopped' || rp === 'starting'){
+      rsSyncButtons(rp);
+      rsSetNote('⏳ ' + esc((st.restart.step) || rp) + '…', false);
+      rsStopPoll(); rsTimer = setTimeout(rsPoll, 800);
+    } else if (rp === 'error'){
+      rsSetNote('❌ 上次重启失败：' + esc((st.restart.error) || ''), true);
+    }
+  }catch(e){ /* state 探测失败静默 */ }
+}
 $('btnEngineRestart').onclick = async () => {
   const btn = $('btnEngineRestart');
-  const btnText = btn.textContent;
-  btn.disabled = true; btn.textContent = '重启中…（停→探死→交 APP 拉起）';
+  btn.disabled = true;
   try{
     const j = await jfetch('/api/engine/restart', {method:'POST'});
-    if (j.deep_link) { location.href = j.deep_link; toast('已停引擎，交 APP 拉起中…'); }
-    else toast(j.error || '重启回执异常（看按钮文案）');
-  }catch(e){ alert('重启失败：' + e.message); }
-  btn.textContent = btnText;
-  btn.disabled = false;
-  try { await refresh(); } catch(e) {}
+    rsSetNote('⏳ ' + esc((j.state && j.state.step) || '开始重启流程') + '…', false);
+    rsActive = true; $('btnStart').disabled = true; $('btnStop').disabled = true;
+    rsStopPoll(); rsTimer = setTimeout(rsPoll, 1200);
+  }catch(e){
+    btn.disabled = false;
+    if (String(e.message||'').indexOf('restart in progress') >= 0){
+      toast('重启已在进行中（勿重复点击）');
+      rsActive = true; $('btnStart').disabled = true; $('btnStop').disabled = true;
+      rsStopPoll(); rsTimer = setTimeout(rsPoll, 800);
+    } else {
+      rsSetNote('❌ ' + esc(e.message || '重启请求失败'), true);
+    }
+  }
 };
+rsRecover();   // 进控制台先恢复在途态（体验件 a）
 // ===== edgeTTS 服务管理卡（2026-12-07 朗读磁贴改造：检测/修复/安装）=====
 let ttsShown = false;
 function ttsApply(j){
@@ -3905,6 +4238,15 @@ class LauncherHandler(BaseHTTPRequestHandler):
             # vc44 ③：迁移卡在自家页面整个隐藏（迁移=老世界→新世界单程票，SELF 世界无迁移需求；
             # 入口只保留在 APP 迁移页）
             page = page.replace("__MIG_TILE__", "")
+            # vc39：面板热修磁贴（SELF 专属）——run=1 一步触发：进 APP 迁移页热修区
+            # 自动跑「定位包→导入→重启面板」全链（aiyayi://panel-hotfix 由壳层接住；
+            # 浏览器打开时无动作）。非 SELF（生产壳面板）热修收敛自测壳，不渲染。
+            page = page.replace("__HOTFIX_TILE__",
+                '<a class="btn ghost quick-tile" id="btnHotfixTile" href="aiyayi://panel-hotfix?run=1" '
+                'style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">'
+                '<span style="font-size:17px;display:block">🩹 面板热修</span>'
+                '<span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">导入热修包·免重编 APK</span>'
+                '</a>')
             page = page.replace("__TILE_NOTE__", "四入口在 APP 内经原生层完成；浏览器打开时无动作。")
         else:
             page = page.replace("__FOOTER_EXTRA__",
@@ -3922,6 +4264,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
             '<span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">老实例配置一键搬家</span>'
             '</a>')
         page = page.replace("__TILE_NOTE__", "三入口在 APP 内经原生层完成；浏览器打开时无动作。")
+        # vc39：非 SELF（生产壳面板）热修收敛自测壳——磁贴不渲染，占位清空。
+        page = page.replace("__HOTFIX_TILE__", "")
         return page
 
     def _serve_icon(self, path):
@@ -3975,6 +4319,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_plugin_check())
             elif path == "/api/engine/status":
                 self._send_json(api_engine_status())
+            elif path == "/api/engine/restart/state":
+                self._send_json(api_engine_restart_state())
             elif path == "/api/engine/check":
                 self._send_json(api_engine_check())
             elif path == "/api/env/health":
@@ -4007,7 +4353,7 @@ class LauncherHandler(BaseHTTPRequestHandler):
             elif path == "/api/stop":
                 self._send_json(api_stop(self))
             elif path == "/api/engine/restart":
-                self._send_json(api_engine_restart(self))
+                self._send_json(api_engine_restart())
             elif path == "/api/tts/repair":
                 self._send_json(api_tts_repair(self._read_body_json()))
             elif path == "/api/tts/install":

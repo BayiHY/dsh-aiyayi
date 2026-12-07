@@ -128,6 +128,9 @@ public class MainActivity extends Activity {
     private WebView mWebView;
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
+    /** vc35：待补授权的 getUserMedia 请求（onPermissionRequest 触发系统 RECORD_AUDIO
+     *  弹窗时挂起；onRequestPermissionsResult 里授予后重新 grant，用毕置空）。 */
+    private android.webkit.PermissionRequest pendingMicRequest;
 
     // ---- vc61（2026-12-06）：壳层下拉刷新（观察式，零新依赖，不引 androidx）----
     // 手势全程旁观（dispatchTouchEvent 只读不消费、不注入），WebView 滚动行为零劫持：
@@ -262,7 +265,46 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        mWebView.setWebChromeClient(new android.webkit.WebChromeClient()); // v0.3.3 积压项：console/弹窗等 chrome 行为支持
+        // vc33 修：语音输入前置件——实现 onPermissionRequest（原为裸 WebChromeClient，
+        // 网页 getUserMedia({audio:true}) 的 RESOURCE_AUDIO_CAPTURE 请求默认被拒，
+        // 网页 voice-input 把失败标成「麦克风权限未开启」）。授权策略：RECORD_AUDIO
+        // 已授予 → 只 grant 音频捕获子集；未授予 → deny + 触发一次运行时授权请求
+        // （仅用户点语音这个意图明确时机弹系统弹窗；多次拒绝后系统自动静默降级，
+        // 不会重复骚扰），网页文案自带「去设置开权限」指引。
+        mWebView.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    try {
+                        // 只放行明确批准的子集：RESOURCE_AUDIO_CAPTURE（RECORD_AUDIO 已授予时）。
+                        boolean micOk = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                        java.util.ArrayList<String> ok = new java.util.ArrayList<>();
+                        boolean hasAudio = false;
+                        for (String r : request.getResources()) {
+                            if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) hasAudio = true;
+                            if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r) && micOk) ok.add(r);
+                        }
+                        if (!ok.isEmpty()) {
+                            request.grant(ok.toArray(new String[0]));
+                        } else {
+                            request.deny();
+                            if (!micOk && hasAudio) {
+                                // vc35：挂起本次请求——用户在系统弹窗点允许后由
+                                // onRequestPermissionsResult 重新 grant（原实现结果
+                                // 无人接，弹窗通过后 WebView 层授权永远不落）。
+                                try { pendingMicRequest = request; } catch (Throwable ignore) {}
+                                requestPermissions(
+                                        new String[]{android.Manifest.permission.RECORD_AUDIO}, 9001);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        EngineLog.append(MainActivity.this, "perm-req fail: " + t.getClass().getSimpleName());
+                        try { request.deny(); } catch (Throwable ignore) {}
+                    }
+                }});
+            }
+        }); // v0.3.3 积压项：console/弹窗等 chrome 行为支持；vc33 补 getUserMedia 捕获授权
         // v0.6.0-alpha：CDP 断言通道——WebContents 远程调试开关（prefs "test/cdp"，
         // 与勿扰屏开关同域；release 不默认开）。chrome devtools 经 localabstract
         // webview_<pid> socket 读副屏 WebView DOM+截图。
@@ -298,6 +340,15 @@ public class MainActivity extends Activity {
                         // selftest-adb 改造：迁移入口门禁——先经 launcher.py /api/adb5555/status
                         // 检测 5555 可达（后台线程，绝不堵 UI），通了才进页；不通弹引导框跳手机调试页。
                         gateMigrateByAdb5555();
+                        return true;
+                    }
+                    if ("panel-hotfix".equals(host)) { // vc39 面板热修：进迁移页（热修区在页内）
+                        // run=1 → 开页即跑导入（一步触发；与按钮同一条链，hotfixBusy 防重入）
+                        Intent hi = new Intent(MainActivity.this, MigrationActivity.class);
+                        if ("1".equals(u.getQueryParameter("run"))) {
+                            hi.putExtra("auto_run", "1");
+                        }
+                        startActivity(hi);
                         return true;
                     }
                     if ("selftest-tools".equals(host)) { // selftest v0.2：四区工具页（体检/练靶/扳机/沙盒）
@@ -566,6 +617,11 @@ public class MainActivity extends Activity {
             else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
             else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
+            else if ("panel-hotfix".equals(act)) { // vc39：面板热修（迁移页热修区，run=1 一步触发）
+                Intent hi = new Intent(this, MigrationActivity.class);
+                if ("1".equals(u.getQueryParameter("run"))) hi.putExtra("auto_run", "1");
+                startActivity(hi);
+            }
             else if ("open-external".equals(act)) { // vc20：外开（vc26 复制分支）
                 if ("1".equals(u.getQueryParameter("copy"))) {
                     String cu = decodeExternalUrl(u.getQueryParameter("u"));   // vc27
@@ -591,6 +647,7 @@ public class MainActivity extends Activity {
         if ("engine-npm-upgrade".equals(host)) return "engine-npm-upgrade"; // vc56 ①
         if ("engine-rollback".equals(host)) return "engine-rollback"; // vc58 ④：快修还原通道
         if ("open-external".equals(host)) return "open-external"; // vc20：长按标签外开（Chrome 人肉取证）
+        if ("panel-hotfix".equals(host)) return "panel-hotfix"; // vc39：面板热修（迁移页热修区）
         return null;
     }
 
@@ -2275,9 +2332,35 @@ public class MainActivity extends Activity {
         mWebView.saveState(outState);
     }
 
+    /** vc35：系统权限弹窗结果接收——RECORD_AUDIO 允许后对挂起的 getUserMedia 请求
+     *  重新 grant AUDIO_CAPTURE（onPermissionRequest 里 deny+requestPermissions 的
+     *  闭环后半段）。其余资源/拒绝路径维持 deny 不放行。 */
     @Override
-    public void onBackPressed() {
-        if (mWebView != null && mWebView.canGoBack()) mWebView.goBack();
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != 9001) return;
+        final android.webkit.PermissionRequest req = pendingMicRequest;
+        pendingMicRequest = null;
+        if (req == null) return;
+        boolean micGranted = false;
+        for (int i = 0; i < permissions.length; i++) {
+            if (android.Manifest.permission.RECORD_AUDIO.equals(permissions[i])
+                    && grantResults.length > i
+                    && grantResults[i] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                micGranted = true;
+            }
+        }
+        if (!micGranted) return; // 拒绝：维持 onPermissionRequest 的 deny，网页自行降级
+        runOnUiThread(new Runnable() { @Override public void run() {
+            try { req.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE}); }
+            catch (Throwable t) {
+                EngineLog.append(MainActivity.this, "perm-grant fail: " + t.getClass().getSimpleName());
+            }
+        }});
+    }
+
+    @Override
+    public void onBackPressed() {        if (mWebView != null && mWebView.canGoBack()) mWebView.goBack();
         else super.onBackPressed();
     }
 

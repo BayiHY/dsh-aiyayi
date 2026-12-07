@@ -36,6 +36,22 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
  *        dsh-home/<rel>   → filesDir/runtime/rootfs/root/.dsh-launch/<rel>
  *        overlay/etc/<abs> → filesDir/runtime/rootfs/etc/<abs>
  *        overlay/opt/<abs> → filesDir/runtime/rootfs/opt/<abs>
+ *        panel/<rel>      → 面板热修族（vc39，2026-12-07 面板热修常态化，李浩拍板）：
+ *          - panel/launcher.py → filesDir/panel/launcher.py（独立面板部署件，
+ *            EngineManager.startPanel 文件 bind 进 guest /root/workspace/aiyayi-launcher/
+ *            launcher.py——bind 挂点=宿主侧，故热修落 filesDir/panel/ 即刻对下次面板拉起生效）
+ *          - panel/icons/<n>   → filesDir/runtime/rootfs/home/aiyayi-launcher/icons/<n>
+ *            （PWA 图标运行位，launcher.py _serve_icon 从该目录取）
+ *          - 其余 panel/ 项（config.json/panel-ledger 等）拒收=未知 panel 布局段
+ *            （config.json 由壳层 writePanelConfig 每次拉起重写，热修包不该碰）。
+ *          panel/ 族安全语义（区别于 dsh-home 族的点）：
+ *          a) 幂等沿用同三态，但「首迁备份覆盖」不套用 panel/ 件——面板热修件是
+ *             活件，任何场景下被"包内旧版本倒灌"都是回归，故永远按再迁保护：
+ *             target-newer=拒绝（想强推=发新包，mtime 单调）；
+ *          b) apply 前目标件备份 <原名>.pre-hotfix-<ts>（同目录，一键回滚可用）；
+ *          c) 落位成功后写热修标记 filesDir/panel/.aiyayi-panel-hotfix——
+ *             EngineManager.startPanel 见此标记跳过 assets→panel/launcher.py 的
+ *             装机覆盖（否则面板重启链会把热修件冲回 APK 内置版本）。
  *   ④ 幂等（vc36 双模式）：标记文件 /root/.dsh-launch/.aiyayi-mig-applied 不存在=首迁——
  *      target-newer 件「备份后覆盖」（target 先复制为 <原路径>.pre-mig-bak-<ts> 留 rootfs
  *      内，再包内覆盖；模板解包 mtime 必然新于源，首迁场景拒=拒反）；标记存在=再迁——
@@ -66,6 +82,18 @@ public final class MigImporter {
     static final String APPLIED_FLAG = "runtime/rootfs/root/.dsh-launch/.aiyayi-mig-applied";
     static final String BAK_SUFFIX = ".pre-mig-bak";           // 备份件后缀：原名.pre-mig-bak-<ts>
 
+    // ==================== panel/ 热修族常量（vc39 面板热修常态化） ====================
+    /** 面板部署位（filesDir 相对）：独立面板 proot 的宿主侧 bind 源。 */
+    public static final String PANEL_DIR = "panel";
+    static final String PANEL_LAUNCHER = PANEL_DIR + "/launcher.py";
+    /** 面板热修标记（filesDir 相对）：startPanel 见此跳过 assets 覆盖（防重启链冲掉热修）。 */
+    static final String PANEL_HOTFIX_FLAG = PANEL_DIR + "/.aiyayi-panel-hotfix";
+    /** PWA 图标运行位（rootfs 内实体，guest 视图 /home/aiyayi-launcher/icons/）。 */
+    static final String PANEL_ICONS_GUEST = ROOTFS + "/home/aiyayi-launcher/icons";
+    static final String HOTFIX_BAK_SUFFIX = ".pre-hotfix";     // 热修备份后缀：原名.pre-hotfix-<ts>
+    /** 热修包识别前缀（locatePanelHotfixPack 按名找；与总迁移包 aiyayi-mig-pack- 分开）。 */
+    public static final String HOTFIX_PREFIX = "aiyayi-panel-hotfix-";
+
     /** 进度回调（worker 线程调；phase: transfer|verify|place|deps|done）。 */
     public interface Progress {
         void on(String phase, String detail, int donePct);
@@ -84,6 +112,9 @@ public final class MigImporter {
         public String firstOverwriteDetail = ""; // vc36 首迁备份覆盖清单（前 6 条）
         public String errorFiles = "";      // sha 不符等坏件（前 6 条）
         public boolean firstMigration;      // 本轮是否首迁模式
+        // ---- vc39 面板热修族结果（进结果黑匣子；UI 日志尾展示 panelLines）----
+        public String panelAppliedDetail = ""; // panel/ 落位清单（前 6 条）
+        public long panelApplied;              // panel/ 件落位数（含在 membersApplied 内）
     }
 
     private MigImporter() {}
@@ -107,6 +138,47 @@ public final class MigImporter {
         if (best == null) return null;
         return new File[]{best, new File(ext, best.getName().substring(0,
                 best.getName().length() - 7) + ".manifest.json")};
+    }
+
+    /** vc39：面板热修包定位（APP external dir 最新 aiyayi-panel-hotfix-*.tar.gz +
+     *  同名 .manifest.json 对）。@return [tar, manifest] 或 null。 */
+    public static File[] locatePanelHotfixPack(Context ctx) {
+        File ext = ctx.getExternalFilesDir(null);
+        if (ext == null) return null;
+        File best = null;
+        File[] files = ext.listFiles();
+        if (files == null) return null;
+        for (File f : files) {
+            String n = f.getName();
+            if (n.startsWith(HOTFIX_PREFIX) && n.endsWith(".tar.gz")) {
+                File m = new File(ext, n.substring(0, n.length() - 7) + ".manifest.json");
+                if (m.isFile() && (best == null || f.lastModified() > best.lastModified())) best = f;
+            }
+        }
+        if (best == null) return null;
+        return new File[]{best, new File(ext, best.getName().substring(0,
+                best.getName().length() - 7) + ".manifest.json")};
+    }
+
+    /** vc39：热修标记是否存在（startPanel 闸门读 + 触发口状态行读）。 */
+    public static boolean panelHotfixActive(Context ctx) {
+        return new File(ctx.getFilesDir(), PANEL_HOTFIX_FLAG).isFile();
+    }
+
+    /** vc39：清除热修标记 + 立即用 APK 内置 assets 回灌部署件（恢复官方版；
+     *  由触发口在 stopPanel 后、startPanel 前调用——先停面板再回灌，bind 释放后
+     *  文件可写。@return null=成功；否则错误描述。 */
+    public static String clearPanelHotfix(Context ctx) {
+        try {
+            File flag = new File(ctx.getFilesDir(), PANEL_HOTFIX_FLAG);
+            if (flag.isFile()) flag.delete();
+            File dst = new File(ctx.getFilesDir(), PANEL_LAUNCHER);
+            GuestSetup.copyAssetTo("rootfs/launcher.py", dst);
+            return null;
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : (": " + t.getMessage()));
+        }
     }
 
     /** HTTP 兜底：从 3081 面板拉包/manifest 落 external dir。name 空=先问 status 取最新包名。 */
@@ -236,6 +308,14 @@ public final class MigImporter {
             java.util.List<String> conflictsAll = new java.util.ArrayList<>();
             java.util.List<String> firstOverAll = new java.util.ArrayList<>();
             java.util.List<String> errsAll = new java.util.ArrayList<>();
+            // ---- vc39 panel/ 热修族：包成分盘点（纯 panel 包=跳过依赖钩子/首迁标记）----
+            boolean hasNonPanel = false;
+            for (String n : expect.keySet()) {
+                if (!n.startsWith(PANEL_DIR + "/")) { hasNonPanel = true; break; }
+            }
+            java.util.List<String> panelLines = new java.util.ArrayList<>();
+            java.util.List<String> panelLinesAll = new java.util.ArrayList<>();
+            final int[] panelAppliedCount = {0}; // vc39：panel/ 实际落位件数（备份动作不计）
             // ---- vc44 ⑥：host 插件补装（改 staging 副本，随 apply 落位）----
             String harnessNote = patchHarnessRemote(staging, "0.6.8");
             if (harnessNote != null && errsAll != null) errsAll.add("[harness] " + harnessNote);
@@ -249,6 +329,7 @@ public final class MigImporter {
                 File dst = mapTarget(filesDir, name);
                 if (dst == null) { errs.add(name + " (未知布局段)"); errsAll.add(name + " (未知布局段)"); done++; continue; }
                 try {
+                    boolean isPanel = name.startsWith(PANEL_DIR + "/");
                     String decision = decide(dst, src, ef);
                     if ("same".equals(decision)) {
                         r.membersSkippedSame++;
@@ -257,7 +338,10 @@ public final class MigImporter {
                         long srcM = ef.optLong("mtime_ns", 0) / 1_000_000L;
                         mtimeLines.add(name + " target_mtime=" + dstM + " src_mtime=" + srcM
                                 + " delta_ms=" + (dstM - srcM));
-                        if (first) {
+                        // vc39 panel/ 热修件不走首迁备份覆盖：面板活件任何场景被旧版本
+                        // 倒灌都是回归（装机自举期 panel/ 族也不该被总迁移包碰——
+                        // panel 件的"新"语义与 rootfs 模板解包 mtime 无关）。
+                        if (first && !isPanel) {
                             // vc36 首迁：备份后覆盖（模板解包时刻的 mtime 必然新于源，
                             // 首迁场景 target-newer 系统性误判——备份保底后用包内版本）
                             File bak = new File(dst.getParentFile(),
@@ -274,8 +358,24 @@ public final class MigImporter {
                             if (conflicts.size() < 6) conflicts.add(name);
                         }
                     } else {
+                        // vc39 panel/ 件 apply 前备份 <原名>.pre-hotfix-<ts>（一键回滚可用；
+                        // 备份随源 mode 落盘，失败不阻断——备份只是保险不是闸门）。
+                        if (isPanel && dst.isFile()) {
+                            try {
+                                File bak = new File(dst.getParentFile(),
+                                        dst.getName() + HOTFIX_BAK_SUFFIX + "-" + ts);
+                                copyFile(dst, bak);
+                                chmod(bak, (int) parseMode(ef.optString("mode", "644")));
+                                panelLinesAll.add("backup:" + bak.getName());
+                            } catch (Exception ignore) { }
+                        }
                         applyOne(dst, src, (int) parseMode(ef.optString("mode", "644")));
                         r.membersApplied++;
+                        if (isPanel) {
+                            panelAppliedCount[0]++;
+                            panelLinesAll.add(name);
+                            if (panelLines.size() < 6) panelLines.add(name);
+                        }
                     }
                 } catch (Exception e) {
                     String line = name + " (" + e.getMessage() + ")";
@@ -290,14 +390,18 @@ public final class MigImporter {
             r.conflictsDetail = join(conflicts);
             r.firstOverwriteDetail = join(firstOver);
             r.errorFiles = join(errs);
+            r.panelAppliedDetail = join(panelLines);
+            r.panelApplied = panelAppliedCount[0];
 
             // ---- vc36 结果落盘（APP external dir；失败静默不影响导入）----
             String pkgSha = "";
             try { pkgSha = MigImporter.sha256File(tar); } catch (Exception ignore) { }
-            writeResultFile(ctx, r, conflictsAll, firstOverAll, errsAll, mtimeLines, pkgSha);
+            writeResultFile(ctx, r, conflictsAll, firstOverAll, errsAll, mtimeLines,
+                    panelLinesAll, pkgSha);
 
             // ---- 首迁标记（成员落位成功后写；再迁模式幂等重写）----
-            try {
+            // vc39：纯 panel/ 热修包不动迁移首迁标记（语义=面板件更新，不是 guest 家当迁移）
+            if (hasNonPanel) try {
                 File fp = appliedFlag.getParentFile();
                 if (fp != null) fp.mkdirs();
                 java.io.FileOutputStream fo = new java.io.FileOutputStream(appliedFlag);
@@ -307,9 +411,23 @@ public final class MigImporter {
                 chmod(appliedFlag, 0644);
             } catch (Exception ignore) { /* 标记写失败不阻断（下次仍按首迁，安全侧） */ }
 
+            // ---- vc39：panel/ 件有落位 → 写热修标记（startPanel 见此跳过 assets 覆盖）----
+            if (!panelLinesAll.isEmpty()) try {
+                File hf = new File(filesDir, PANEL_HOTFIX_FLAG);
+                File hp = hf.getParentFile();
+                if (hp != null) hp.mkdirs();
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(hf);
+                fo.write(("panel-hotfix-at=" + ts + "\npackage=" + tar.getName() + "\n")
+                        .getBytes("UTF-8"));
+                fo.close();
+                chmod(hf, 0644);
+            } catch (Exception ignore) { /* 标记写失败不阻断：影响=下次面板拉起被 assets 回灌 */ }
+
             // ---- ⑥ 依赖安装标志位 + 守卫脚本（引擎下次拉起先 pnpm install）----
-            if (cb != null) cb.on("deps", "落依赖安装标志位", 92);
-            writeFlagAndHook(filesDir);
+            // vc39：纯 panel/ 热修包跳过依赖钩子（面板件不需要 pnpm；写 .mig-pending 会
+            // 让下次引擎拉起白跑一遍 install 链）。
+            if (cb != null) cb.on("deps", hasNonPanel ? "落依赖安装标志位" : "纯面板热修：跳过依赖钩子", 92);
+            if (hasNonPanel) writeFlagAndHook(filesDir);
 
             rmrf(staging); // 成功才清 staging；失败路径留存诊断
 
@@ -333,6 +451,7 @@ public final class MigImporter {
             writeResultFile(ctx, r, new java.util.ArrayList<String>(),
                     new java.util.ArrayList<String>(),
                     new java.util.ArrayList<String>(),
+                    new java.util.ArrayList<String>(),
                     new java.util.ArrayList<String>(), "");
             rmrfQuiet(staging);
             return r;
@@ -347,6 +466,20 @@ public final class MigImporter {
             return new File(filesDir, ROOTFS + "/etc/" + tarName.substring("overlay/etc/".length()));
         if (tarName.startsWith("overlay/opt/"))
             return new File(filesDir, ROOTFS + "/opt/" + tarName.substring("overlay/opt/".length()));
+        // ---- panel/ 热修族（vc39）：映射表写死、注释带 guest 视图路径 ----
+        if (tarName.startsWith(PANEL_DIR + "/")) {
+            // launcher.py：宿主侧部署件（bind 挂点），面板重启链 startPanel 直接消费
+            if (tarName.equals(PANEL_LAUNCHER))
+                return new File(filesDir, PANEL_LAUNCHER);
+            // icons/*：PWA 图标（guest 视图 /home/aiyayi-launcher/icons/<n>，_serve_icon 读取）
+            if (tarName.startsWith(PANEL_DIR + "/icons/")) {
+                String rel = tarName.substring((PANEL_DIR + "/icons/").length());
+                if (rel.isEmpty() || rel.contains("/"))
+                    return null; // panel/icons/ 根与更深子目录：不收（无此布局）
+                return new File(filesDir, PANEL_ICONS_GUEST + "/" + rel);
+            }
+            return null; // config.json/panel-ledger 等壳层自管件：拒收（见类头注释 c/a 项）
+        }
         return null;
     }
 
@@ -552,7 +685,8 @@ public final class MigImporter {
      */
     static void writeResultFile(Context ctx, Result r, java.util.List<String> conflictsAll,
                                 java.util.List<String> firstOverAll, java.util.List<String> errsAll,
-                                java.util.List<String> mtimeLines, String pkgSha) {
+                                java.util.List<String> mtimeLines,
+                                java.util.List<String> panelLinesAll, String pkgSha) {
         try {
             File ext = ctx.getExternalFilesDir(null);
             if (ext == null) return;
@@ -573,6 +707,7 @@ public final class MigImporter {
             doc.put("first_overwrite_all", firstOverAll);
             doc.put("errors_all", errsAll);
             doc.put("mtime_compare", mtimeLines);
+            doc.put("panel_all", panelLinesAll);   // vc39：panel/ 热修族全量动作（落位+备份）
             File out = new File(ext, "aiyayi-mig-result-" + System.currentTimeMillis() + ".json");
             FileOutputStream fo = new FileOutputStream(out);
             fo.write(Json.write(doc).getBytes("UTF-8"));

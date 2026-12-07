@@ -75,6 +75,10 @@ public class MigrationActivity extends Activity {
     private int selected = -1;
     private List<JSONObject> instances = new ArrayList<>();
     private boolean busy = false;
+    private boolean hotfixBusy = false;      // vc39 面板热修防重入（导入中再点拒绝）
+    private Button hotfixBtn;                // vc39 面板热修按钮
+    private Button hotfixRestoreBtn;         // vc39 恢复官方版按钮
+    private TextView hotfixStatus;           // vc39 热修状态行（对齐 TTS 磁贴：按钮+状态行+日志尾）
 
     private Handler ui;
     private String panelPort = String.valueOf(PortRegistry.LEGACY_PANEL_FALLBACK); // 自家面板优先（统一口径）
@@ -165,6 +169,43 @@ public class MigrationActivity extends Activity {
             @Override public void onClick(View v) { finish(); }
         });
         page.addView(back);
+
+        // ==================== vc39 面板热修区（2026-12-07 面板热修常态化，李浩拍板） ====================
+        // 对齐 TTS 磁贴先例（commit 0fad9a3）交互口径：按钮 + 状态行 + 日志尾。
+        // 主口=本页按钮；副口=aiyayi://panel-hotfix 深链（两口共用 runPanelHotfix 一条链）。
+        LinearLayout hotfixCard = new LinearLayout(this);
+        hotfixCard.setOrientation(LinearLayout.VERTICAL);
+        hotfixCard.setBackgroundColor(CARD);
+        int hp = dp(12);
+        hotfixCard.setPadding(hp, hp, hp, hp);
+        TextView hTitle = mkSub("面板热修（launcher.py / 图标 → 免重编 APK）");
+        hTitle.setTextColor(FG); hTitle.setTextSize(15); hTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        hotfixCard.addView(hTitle);
+        hotfixStatus = mkSub("");
+        hotfixCard.addView(hotfixStatus);
+        LinearLayout hotfixRow = new LinearLayout(this);
+        hotfixRow.setOrientation(LinearLayout.HORIZONTAL);
+        hotfixBtn = btn("面板热修（导入热修包）", ACCENT);
+        hotfixRestoreBtn = btn("恢复官方版", WARN);
+        hotfixBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onPanelHotfixClicked(); }
+        });
+        hotfixRestoreBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { onPanelHotfixRestoreClicked(); }
+        });
+        hotfixRow.addView(hotfixBtn, row(1f));
+        hotfixRow.addView(hotfixRestoreBtn, row(1f));
+        hotfixCard.addView(hotfixRow);
+        page.addView(hotfixCard);
+        refreshHotfixState();
+
+        // vc39：aiyayi://panel-hotfix?run=1 深链直达=开页即跑导入（控制页磁贴一步触发；
+        // 不带 run=1 只开页，用户手点——授权屏口径同迁移主链）
+        if ("1".equals(getIntent() == null ? null : getIntent().getStringExtra("auto_run"))) {
+            hotfixStatus.post(new Runnable() { @Override public void run() {
+                if (!hotfixBusy) runPanelHotfix();
+            }});
+        }
 
         setContentView(page);
         detect();
@@ -505,6 +546,203 @@ public class MigrationActivity extends Activity {
      * fix7：迁移入口分流——列表有选中实例走实例模式（照旧）；
      * 列表空/扫描挂死走**本地包模式**（授权屏文案注明，startMigration 分支导入）。
      */
+    // ==================== vc39 面板热修（主口=本页按钮，副口=aiyayi://panel-hotfix） ====================
+
+    /** 热修状态行刷新：包在位情况 + 标记态（对齐 TTS 磁贴状态行口径）。 */
+    private void refreshHotfixState() {
+        try {
+            File[] pack = MigImporter.locatePanelHotfixPack(this);
+            boolean active = MigImporter.panelHotfixActive(this);
+            String s;
+            if (pack != null) {
+                s = "热修包在位：" + pack[0].getName()
+                        + (active ? "（热修已生效中）" : "（待导入）");
+            } else {
+                s = "无热修包（放 aiyayi-panel-hotfix-*.tar.gz + .manifest.json 到 APP 目录）"
+                        + (active ? "｜热修已生效中" : "");
+            }
+            hotfixStatus.setText(s);
+            hotfixStatus.setTextColor(active ? GREEN : SUB);
+        } catch (Throwable t) {
+            hotfixStatus.setText("热修状态读取失败：" + t.getClass().getSimpleName());
+            hotfixStatus.setTextColor(RED);
+        }
+    }
+
+    private void onPanelHotfixClicked() {
+        if (hotfixBusy) { status("面板热修进行中，忽略重复点击", WARN); return; }
+        runPanelHotfix();
+    }
+
+    /** 深链入口（aiyayi://panel-hotfix）：MainActivity 冷启/热路由调。
+     *  APP 未在前台时：系统分发 intent 进 MainActivity（onCreate/onNewIntent 深链兜底），
+     *  由 MainActivity 分发；本方法只在前台路由命中时被调。 */
+    static void startForHotfix(android.content.Context ctx) {
+        android.content.Intent it = new android.content.Intent(ctx, MigrationActivity.class);
+        if (!(ctx instanceof android.app.Activity)) {
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        ctx.startActivity(it);
+    }
+
+    /** 热修主链（worker 线程）：定位包 → 授权确认 → MigImporter.importPack（panel/
+     *  族映射+全套安全语义） → 状态回报 → 停面板 → startPanel 重启（新 launcher.py
+     *  bind 生效；startPanel 内置热修闸门保住热修件不被 assets 回灌）。
+     *  防重入：hotfixBusy 原子闸（按钮与深链两口共用）。 */
+    private void runPanelHotfix() {
+        hotfixBusy = true;
+        hotfixBtn.setEnabled(false);
+        hotfixStatus.setText("热修：定位包…");
+        hotfixStatus.setTextColor(ACCENT);
+        final MigrationActivity self = this;
+        new Thread(new Runnable() { @Override public void run() {
+            boolean okFlag = false;
+            try {
+                final File[] pack = MigImporter.locatePanelHotfixPack(self);
+                ui.post(new Runnable() { @Override public void run() {
+                    if (pack == null) {
+                        hotfixStatus.setText("未找到热修包：需 aiyayi-panel-hotfix-*.tar.gz"
+                                + " + 同名 .manifest.json 在 APP external dir");
+                        hotfixStatus.setTextColor(RED);
+                    }
+                }});
+                if (pack == null) return;
+
+                org.json.JSONObject manifest =
+                        new org.json.JSONObject(new String(
+                                java.nio.file.Files.readAllBytes(pack[1].toPath()), "UTF-8"));
+                // panel/ 成分预览（授权屏口径：明示将改写哪些面板件）
+                java.util.List<String> panelNames = new ArrayList<>();
+                org.json.JSONArray farr = manifest.optJSONArray("files");
+                if (farr != null) for (int i = 0; i < farr.length(); i++) {
+                    String n = farr.getJSONObject(i).optString("tar", "");
+                    if (n.startsWith("panel/")) panelNames.add(n);
+                }
+                if (panelNames.isEmpty()) {
+                    ui.post(new Runnable() { @Override public void run() {
+                        hotfixStatus.setText("包内无 panel/ 成员（不是面板热修包，拒绝）");
+                        hotfixStatus.setTextColor(RED);
+                    }});
+                    return;
+                }
+                final String preview = "热修导入：" + panelNames.size() + " 件 → "
+                        + joinTail(panelNames);
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixStatus.setText(preview);
+                }});
+
+                // 导入（总包 sha256 + 逐成员 sha256 + staging + 幂等 + mode 全保留）
+                MigImporter.Progress cb = new MigImporter.Progress() {
+                    @Override public void on(String phase, String detail, int pct) {
+                        if ("place".equals(phase) || "verify".equals(phase)) {
+                            final String d = detail;
+                            ui.post(new Runnable() { @Override public void run() {
+                                hotfixStatus.setText("热修：" + d);
+                            }});
+                        }
+                    }
+                };
+                final MigImporter.Result r = MigImporter.importPack(self, pack[0], manifest, cb);
+                okFlag = r.ok && r.panelApplied > 0;
+                final String msg;
+                if (r.ok && r.panelApplied > 0) {
+                    msg = "热修落位 " + r.panelApplied + " 件 ✓ "
+                            + (r.panelAppliedDetail.isEmpty() ? "" : "（" + r.panelAppliedDetail + "）")
+                            + "——重启面板生效";
+                } else if (r.ok) {
+                    msg = "包无 panel/ 件落位（same/被拒计数见日志尾）";
+                } else {
+                    msg = "热修失败：" + r.error + (r.errorFiles.isEmpty() ? "" : "｜" + r.errorFiles);
+                }
+                final boolean logRed = !r.ok;
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixStatus.setText(msg);
+                    hotfixStatus.setTextColor(logRed ? RED : GREEN);
+                    log(msg, logRed ? RED : GREEN);
+                }});
+
+                // 成功 → 既有重启链生效（PanelWatchdog.restartPanel 同款：kill→startPanel，
+                // startPanel 热修闸门保住热修件）
+                if (okFlag) {
+                    ui.post(new Runnable() { @Override public void run() {
+                        hotfixStatus.setText("热修已落位，正在重启面板…");
+                    }});
+                    PanelWatchdog.restartPanel(self);
+                    ui.post(new Runnable() { @Override public void run() {
+                        hotfixStatus.setText("热修已落位 ✓ 面板已重启（新 launcher.py 生效；"
+                                + "「恢复官方版」可随时还原）");
+                        hotfixStatus.setTextColor(GREEN);
+                        refreshHotfixState();
+                    }});
+                }
+            } catch (Throwable t) {
+                final String em = "热修异常：" + t.getClass().getSimpleName()
+                        + (t.getMessage() == null ? "" : (": " + t.getMessage()));
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixStatus.setText(em);
+                    hotfixStatus.setTextColor(RED);
+                    log(em, RED);
+                }});
+            } finally {
+                hotfixBusy = false;
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixBtn.setEnabled(true);
+                    refreshHotfixState();
+                }});
+            }
+        }}).start();
+    }
+
+    private void onPanelHotfixRestoreClicked() {
+        if (hotfixBusy) { status("面板热修进行中，忽略重复点击", WARN); return; }
+        hotfixBusy = true;
+        hotfixBtn.setEnabled(false);
+        hotfixRestoreBtn.setEnabled(false);
+        final MigrationActivity self = this;
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixStatus.setText("恢复官方版：停面板 → assets 回灌 → 重启…");
+                    hotfixStatus.setTextColor(ACCENT);
+                }});
+                PanelWatchdog.killPanelProcs(); // 先停面板：bind 释放后部署件可写
+                final String err = MigImporter.clearPanelHotfix(self); // 清标记+回灌 assets
+                PanelWatchdog.restartPanel(self);                       // 再拉起（官方版生效）
+                final String msg = err == null
+                        ? "已恢复 APK 内置官方版面板 ✓"
+                        : "恢复失败：" + err + "（面板已重启；assets 将在下次拉起回灌）";
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixStatus.setText(msg);
+                    hotfixStatus.setTextColor(err == null ? GREEN : RED);
+                    log(msg, err == null ? GREEN : RED);
+                    refreshHotfixState();
+                }});
+            } catch (Throwable t) {
+                final String em = "恢复异常：" + t.getClass().getSimpleName();
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixStatus.setText(em); hotfixStatus.setTextColor(RED); log(em, RED);
+                }});
+            } finally {
+                hotfixBusy = false;
+                ui.post(new Runnable() { @Override public void run() {
+                    hotfixBtn.setEnabled(true);
+                    hotfixRestoreBtn.setEnabled(true);
+                }});
+            }
+        }}).start();
+    }
+
+    /** 面板热修预览用：前 3 件 + 省略。 */
+    private static String joinTail(List<String> names) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < names.size() && i < 3; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(names.get(i));
+        }
+        if (names.size() > 3) sb.append(" 等 ").append(names.size()).append(" 件");
+        return sb.toString();
+    }
+
     private void onMigrateClicked() {
         if (busy) return;
         if (selected >= 0 && selected < instances.size()) {

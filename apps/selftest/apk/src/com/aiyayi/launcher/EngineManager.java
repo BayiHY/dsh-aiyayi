@@ -872,7 +872,15 @@ public final class EngineManager {
             // 引擎 proot 内旧前缀链面板=自家 uid 且带 AY_SELF_MODE=1，一并清=分层收口）。
             reapOrphanPanelProcs(ctx);
             // ① 部署件落位（assets → <filesDir>/panel/，逐字对拷=装机即更新）
-            GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+            // vc39 面板热修闸门：标记在位=跳过 assets 覆盖 launcher.py（MigImporter panel/
+            // 族落位的热修件防被装机更新链冲回 APK 内置版本）；config.json 照常重写（壳层
+            // 自管件，热修包也不该碰它）。恢复官方版=MigImporter.clearPanelHotfix（清标记
+            // +回灌）或本闸门自行失效（用户清 APP 数据）。
+            if (MigImporter.panelHotfixActive(ctx)) {
+                BootLogFeed.ok("vc39 面板热修标记在位——跳过 assets 覆盖 launcher.py（热修件生效中）");
+            } else {
+                GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+            }
             writePanelConfig(new File(panelDir, "config.json"));
             String filesPath = filesDir.getAbsolutePath();
             String rootfsPath = rootfs.getAbsolutePath();
