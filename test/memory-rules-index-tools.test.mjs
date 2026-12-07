@@ -648,6 +648,149 @@ seed()
 }
 
 /* ================================================================== *
+ * 8c. PC1-5（2026-12-08 第三轮：接骨实战与瘦身分诊催生）
+ * ================================================================== */
+console.log('\n=== 8c. PC1 edit 批量 matches / PC2 hasDocs / PC3 check-docs / PC4 graft / PC5 留观到期 ===')
+
+/* PC1：edit 批量 matches */
+seed()
+{
+  const target = join(root, 'memories', '事情', '经验.md')
+  writeFileSync(target, [
+    '- [2026-12-08 00:50] 继续',
+    '- [2026-12-08 00:52] 收口，给你交总账：',
+    '- [2026-12-08 00:54] 占位',
+    '- [2026-12-08 00:56] 正常条目：不动它。',
+  ].join('\n'), 'utf8')
+  const before = read(target)
+  // 失配样本：一个片段不存在 → 整体不动
+  const aborted = await call({ action: 'edit', matches: ['继续', '收口，给你交总账：', '不存在的片段xyz'], content: '接上的正文：结论 A。' })
+  check('PC1 失配片段 → 整体中止一个字节不动', aborted.done === false && read(target) === before, JSON.stringify(aborted).slice(0, 200))
+  // 撞多条：核心有两条含"先跑测试"（CORE 夹具两条都不同——用重复条目造）
+  writeFileSync(target, [
+    '- [2026-12-08 00:50] 继续',
+    '- [2026-12-08 00:52] 继续',
+  ].join('\n'), 'utf8')
+  const ambiguous = await call({ action: 'edit', matches: ['继续'], content: '歧义正文。' })
+  check('PC1 撞多条 → 中止不猜', ambiguous.done === false && /命中 2 条/.test(ambiguous.detail), ambiguous.detail.slice(0, 200))
+  check('PC1 撞多条 → 文件没动', read(target) === '- [2026-12-08 00:50] 继续\n- [2026-12-08 00:52] 继续')
+  // 3 条同型 bare 一次修完
+  writeFileSync(target, [
+    '- [2026-12-08 00:50] 继续',
+    '- [2026-12-08 00:52] 收口，给你交总账：',
+    '- [2026-12-08 00:54] 占位',
+    '- [2026-12-08 00:56] 正常条目：不动它。',
+  ].join('\n'), 'utf8')
+  const batch = await call({ action: 'edit', matches: ['00:50] 继续', '交总账：', '占位'], content: '接上的正文：这是接骨后的完整结论。' })
+  check('PC1 批量 → done:true 且逐条报 3 条', batch.done === true && batch.detail.includes('3/3'), batch.detail.slice(0, 400))
+  const after = read(target)
+  check('PC1 批量 → 3 条全部换成新正文', after.split('\n').filter((line) => line.includes('接骨后的完整结论')).length === 3, after)
+  check('PC1 批量 → 正常条目没被碰', after.includes('正常条目：不动它。'), after)
+  check('PC1 批量 → 时间戳保留原值（3 条各归各）', after.includes('- [2026-12-08 00:50]') && after.includes('- [2026-12-08 00:52]') && after.includes('- [2026-12-08 00:54]'), after)
+  check('PC1 逐条报带 file/line/新旧摘要', /事情\/经验 第 \d+ 行/.test(batch.detail) && /旧：/.test(batch.detail) && /新：/.test(batch.detail), batch.detail)
+  // 互斥与参数校验
+  check('PC1 match+matches 同传 → 报错', await call({ action: 'edit', match: 'a', matches: ['b'], content: 'x' }).then(() => false, (e) => /互斥/.test(e.message)))
+  check('PC1 空数组 → 报错', await call({ action: 'edit', matches: [], content: 'x' }).then(() => false, (e) => /空数组/.test(e.message)))
+  checkShape('PC1 批量 edit 返回形状过宿主校验', batch)
+}
+
+/* PC2：check long 加 hasDocs 双胞胎判定 */
+seed()
+{
+  mkdirSync(join(root, 'docs'), { recursive: true })
+  writeFileSync(join(root, 'docs', '接骨双胞胎已有本尊.md'), '本尊在这。', 'utf8')
+  writeFileSync(join(root, 'memories', '事情', '经验.md'), [
+    `- [2026-12-08 01:00] 这条超长且有 docs 本尊（详见 docs/接骨双胞胎已有本尊.md）。${'细节内容。'.repeat(120)}`,
+    `- [2026-12-08 01:01] 这条超长但没有 docs 本尊（详见 docs/不存在的本尊.md）。${'细节内容。'.repeat(120)}`,
+  ].join('\n'), 'utf8')
+  const result = await call({ action: 'check', path: '事情/经验' })
+  const longs = result.suspects.filter((s) => s.kind === 'long')
+  check('PC2 两条 long 都报出', longs.length === 2, JSON.stringify(longs.map((s) => s.head)))
+  const withDocs = longs.find((s) => s.hasDocs === true)
+  const noDocs = longs.find((s) => s.hasDocs === false)
+  check('PC2 hasDocs:true（有本尊）与 hasDocs:false（无本尊）分对', withDocs !== undefined && noDocs !== undefined, JSON.stringify(longs.map((s) => ({ head: s.head, hasDocs: s.hasDocs }))))
+  check('PC2 hasDocs:false 排前面（先提炼再瘦身）', longs[0].hasDocs === false, JSON.stringify(longs.map((s) => s.hasDocs)))
+  check('PC2 docsRefs 带引用与验存结果', noDocs.docsRefs.some((r) => r.ref.includes('不存在的本尊') && r.exists === false) && withDocs.docsRefs.some((r) => r.exists === true), JSON.stringify(withDocs.docsRefs))
+  check('PC2 detail 带 hasDocs 说明与缺件标记', /hasDocs:false（无本尊，先提炼再瘦身）/.test(result.detail) && /hasDocs:true（有 docs 本尊/.test(result.detail) && /（缺件）/.test(result.detail), result.detail.slice(0, 400))
+  checkShape('PC2 check 返回形状过宿主校验', result)
+}
+
+/* PC3：check-docs 死链体检 */
+seed()
+{
+  mkdirSync(join(root, 'docs'), { recursive: true })
+  writeFileSync(join(root, 'docs', '活文档.md'), 'x', 'utf8')
+  writeFileSync(join(root, 'memories', '事情', '经验.md'), [
+    '- [2026-12-08 01:10] 结论 A（详见 docs/活文档.md）。',
+    '- [2026-12-08 01:11] 结论 B（详见 docs/死链文档.md；另见 docs/shared/hearts）。',
+  ].join('\n'), 'utf8')
+  mkdirSync(join(root, 'docs', 'shared'), { recursive: true })
+  writeFileSync(join(root, 'docs', 'shared', 'hearts'), 'x', 'utf8')
+  const result = await call({ action: 'check-docs', path: '事情/经验' })
+  check('PC3 死链被报出（✗ 死链文档.md）', result.deadRefs.some((d) => d.ref === 'docs/死链文档.md'), JSON.stringify(result.deadRefs))
+  check('PC3 活引用不误报', result.refs.filter((r) => r.exists).length === 2, JSON.stringify(result.refs.map((r) => ({ ref: r.ref, exists: r.exists }))))
+  check('PC3 refs 带两类根验存路径（resolvedPath 落在记忆根 docs）', result.refs.every((r) => !r.exists || r.resolvedPath.startsWith(root)), JSON.stringify(result.refs.map((r) => r.resolvedPath)))
+  check('PC3 detail 报总数与死链数', /共 3 处引用，死链 1 处/.test(result.detail), result.detail.slice(0, 200))
+  check('PC3 只报不修（档案逐字节没动）', read(join(root, 'memories', '事情', '经验.md')) === ['- [2026-12-08 01:10] 结论 A（详见 docs/活文档.md）。', '- [2026-12-08 01:11] 结论 B（详见 docs/死链文档.md；另见 docs/shared/hearts）。'].join('\n'))
+  checkShape('PC3 check-docs 返回形状过宿主校验', result)
+}
+
+/* PC4：graft 配对提议（零写入） */
+seed()
+{
+  const target = join(root, 'memories', '事情', '经验.md')
+  // 现档案：bare 头（头身分离的"头"——冒号截断形态，11-28 事故同款，头里带 docs 引用）
+  writeFileSync(target, [
+    '- [2026-12-08 00:50] 接骨样本收口，给你交总账（详见 docs/接骨样本.md）：',
+    '- [2026-12-08 01:00] 另一条完整条目。',
+  ].join('\n'), 'utf8')
+  // .bak：含同日同档案、带同 docs 引用的完整身段
+  writeFileSync(join(root, 'memories', '事情', '经验.md.bak-20261208-003000'), [
+    '- [2026-12-08 00:45] 接骨样本收口，给你交总账（详见 docs/接骨样本.md）：',
+    '- [2026-12-08 00:47] 接骨样本的完整正文段：这里有断掉的身体内容，包含关键数据 12 个文件全过校验（详见 docs/接骨样本.md）。',
+    '- [2026-12-08 00:55] 无关条目：别的文件的内容。',
+  ].join('\n'), 'utf8')
+  mkdirSync(join(root, 'docs'), { recursive: true })
+  writeFileSync(join(root, 'docs', '接骨样本.md'), 'x', 'utf8')
+  const allBefore = read(target) + read(join(root, 'memory.md')) + read(join(root, 'rules.md')) + read(join(root, 'index.md'))
+  const result = await call({ action: 'graft', path: '事情/经验' })
+  check('PC4 找到 bare 头', result.bareHeads.length === 1 && result.bareHeads[0].content.includes('交总账'), JSON.stringify(result.bareHeads))
+  check('PC4 出配对提议且置信度按分定级', Array.isArray(result.proposals) && result.proposals.length >= 1 && ['高', '中', '低'].includes(result.proposals[0].confidence), JSON.stringify(result.proposals.map((p) => ({ score: p.score, confidence: p.confidence }))))
+  const best = result.proposals[0]
+  check('PC4 提议带头行/身段/依据/docs 验证', best.head.line === 1 && typeof best.body.preview === 'string' && Array.isArray(best.reasons) && Array.isArray(best.docsCheck), JSON.stringify(best).slice(0, 300))
+  check('PC4 三重打分命中：同档案+同日+docs 指路对上', best.reasons.includes('同档案') && best.reasons.includes('同日') && best.reasons.some((r) => r.includes('docs 指路对上')), JSON.stringify(best.reasons))
+  check('PC4 graft 零写入（全部文件逐字节没动）', read(target) + read(join(root, 'memory.md')) + read(join(root, 'rules.md')) + read(join(root, 'index.md')) === allBefore)
+  checkShape('PC4 graft 返回形状过宿主校验', result)
+  const none = await call({ action: 'graft', path: '用户/口味' })
+  check('PC4 无 bare 头 → 明说无事可接', none.done === true && none.bareHeads.length === 0 && none.proposals.length === 0, none.detail)
+}
+
+/* PC5：check 留观/到期/复议扫描 */
+seed()
+{
+  const today = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`
+  const yesterday = new Date(today.getTime() - 86400000)
+  const yesterdayStr = `${yesterday.getFullYear()}-${pad(yesterday.getMonth() + 1)}-${pad(yesterday.getDate())}`
+  const tomorrow = new Date(today.getTime() + 86400000)
+  const tomorrowStr = `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`
+  writeFileSync(join(root, 'memories', '事情', '经验.md'), [
+    `- [2026-12-01 09:00] 这条留观到 ${yesterdayStr}，看成效。`,
+    `- [2026-12-01 09:05] 这条到期 ${todayStr} 复议，正好当天。`,
+    `- [2026-12-01 09:10] 这条留观到 ${tomorrowStr}，还没到期。`,
+    '- [2026-12-01 09:15] 普通条目没有日期标记。',
+  ].join('\n'), 'utf8')
+  const result = await call({ action: 'check', path: '事情/经验' })
+  check('PC5 昨天到期被列出', result.reviewDues.some((d) => d.date === yesterdayStr && d.keyword === '留观'), JSON.stringify(result.reviewDues))
+  check('PC5 当天到期（≤当天）被列出', result.reviewDues.some((d) => d.date === todayStr && d.keyword === '到期'), JSON.stringify(result.reviewDues))
+  check('PC5 明天到期不报', !result.reviewDues.some((d) => d.date === tomorrowStr), JSON.stringify(result.reviewDues.map((d) => d.date)))
+  check('PC5 普通条目不进清单（reviewDues 总数 2）', result.reviewDues.length === 2, JSON.stringify(result.reviewDues))
+  check('PC5 detail 带到期扫描提示与日期', result.detail.includes('⏰ 留观/到期/复议扫描') && result.detail.includes(todayStr), result.detail.split('\n').find((l) => l.includes('⏰')) ?? '')
+  checkShape('PC5 check 返回形状过宿主校验', result)
+}
+
+/* ================================================================== *
  * 9. 收尾
  * ================================================================== */
 console.log('\n=== 9. 收尾 ===')
