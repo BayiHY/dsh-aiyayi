@@ -219,7 +219,21 @@ console.log('\n=== 2. 有垃圾段落被清 ===')
 seed(DIRTY)
 const beforeHealth = fileHealth(DIRTY)
 const dirtyBefore = read(CATEGORY)
-const cleaned = await clean({ path: '事情/经验' })
+
+/* 2.0 PB1 预览闸门（2026-12-07 第二轮）：不传 confirm → 只出 willPurge 预览，一字不落盘。 */
+{
+  const preview = await clean({ path: '事情/经验' })
+  check('预览闸门 → done:false（没落刀）', preview.done === false, JSON.stringify(preview).slice(0, 200))
+  check('预览闸门 → willPurge 非空且带行区间/首末行/形态', Array.isArray(preview.willPurge) && preview.willPurge.length > 0 && preview.willPurge.every((seg) => Number.isInteger(seg.lineStart) && Number.isInteger(seg.lineEnd) && typeof seg.firstLine === 'string' && typeof seg.lastLine === 'string' && typeof seg.kind === 'string'), JSON.stringify(preview.willPurge))
+  check('预览闸门 → 段行数总和 == nonEntry（口径同源）', preview.willPurge.reduce((sum, seg) => sum + seg.lineCount, 0) === beforeHealth.nonEntry, `${preview.willPurge.reduce((sum, seg) => sum + seg.lineCount, 0)} vs nonEntry=${beforeHealth.nonEntry}`)
+  check('预览闸门 → 文件逐字节没动', read(CATEGORY) === DIRTY, 'file changed!')
+  check('预览闸门 → 不留备份', backups().length === 0, backups().join(','))
+  checkOutputShape('clean 预览', preview)
+  check('预览 detail 带亲读提示（confirm 才落刀）', /confirm/.test(preview.detail) && /亲读|读一遍/.test(preview.detail), preview.detail)
+}
+
+/* 2.1 confirm:true → 真清（原有断言链，行为不变）。 */
+const cleaned = await clean({ path: '事情/经验', confirm: true })
 const afterText = read(CATEGORY)
 const afterHealth = fileHealth(afterText)
 check('污染档案 → done:true 且 removedLines > 0', cleaned.done === true && cleaned.removedLines > 0, JSON.stringify(cleaned))

@@ -70,6 +70,7 @@ apply({
 
 const organize = tools.get('memory_organize')
 const call = (args) => organize.execute(args)
+const recallTool = tools.get('recall')
 
 const CORE = [
   '# 核心记忆',
@@ -509,6 +510,141 @@ seed()
   writeAtomically(rulesFile_(), '# 原子写测试\n')
   check('atomicWrite 内容落盘', read(rulesFile_()) === '# 原子写测试\n')
   check('atomicWrite 无 .tmp 残留', noTmpLeft(root), JSON.stringify(readdirSync(root).filter((n) => n.includes('.tmp-'))))
+}
+
+/* ================================================================== *
+ * 8b. PB2/PB4/PB5/PB3/PB6（2026-12-07 第二轮：memory_organize 补件）
+ * ================================================================== */
+console.log('\n=== 8b. PB2 read 行区间 / PB4 tree 折叠 / PB5 check 可疑条目 / PB3 baks 管家 / PB6 recall path= ===')
+
+/* PB2：read 行区间 */
+seed()
+{
+  // 造一个 138 行的大档案：条目 + 每条后跟续行
+  const big = []
+  for (let i = 1; i <= 30; i += 1) {
+    big.push(`- [2026-12-01 10:${String(i).padStart(2, '0')}] 条目${i}：这是第 ${i} 条的结论内容。`)
+    big.push(`  这是第 ${i} 条的续行说明，写满一行方便认行号。`)
+  }
+  big.push('这行是垃圾，用来验证区间能照见垃圾。')
+  writeFileSync(join(root, 'memories', '事情', '经验.md'), `${big.join('\n')}\n`, 'utf8')
+  const r1 = await call({ action: 'read', path: '事情/经验', range: '50-99' })
+  check('PB2 range="50-99" 返回区间内容', r1.done === true && r1.detail.includes('第 50~62 行'), r1.detail.slice(0, 120))
+  // 62 行档案：50=条目25续行、51=条目26、61=条目30、62=垃圾行
+  check('PB2 区间内是 50~62 行原文（含垃圾行，止于文件尾）', r1.detail.includes('条目26：') && r1.detail.includes('这行是垃圾') && r1.detail.includes('条目30：'), r1.detail.slice(0, 300))
+  const r1b = await call({ action: 'read', path: '事情/经验', range: '3-6' })
+  // 1=条目1、2=条目1续行、3=条目2、4=条目2续行、5=条目3、6=条目3续行
+  check('PB2 区间不含区间外内容（3~6 行 = 条目2~条目3，没有条目1/条目4）', r1b.detail.includes('条目2：') && r1b.detail.includes('条目3：') && !r1b.detail.includes('条目1：') && !r1b.detail.includes('条目4：'), r1b.detail.slice(0, 200))
+  check('PB2 健康度按全档统计（非区间）', r1.health.lines >= 61, JSON.stringify(r1.health.lines))
+  const r2 = await call({ action: 'read', path: '事情/经验', offset: 57, limit: 4 })
+  // 57=条目29、58=条目29续行、59=条目30、60=条目30续行
+  check('PB2 offset+limit 等价于 range（57 起 4 行：条目29~条目30）', r2.detail.includes('条目29：') && r2.detail.includes('条目30：') && !r2.detail.includes('条目28：'), r2.detail.slice(0, 200))
+  const r3 = await call({ action: 'read', path: '事情/经验', range: '500-520' })
+  check('PB2 区间越界 → 明说没内容返回', r3.done === true && r3.detail.includes('超出全文'), r3.detail.slice(0, 200))
+  const r4 = await call({ action: 'read', path: '事情/经验', range: '50-99', offset: 3 }).then(() => false, (e) => /互斥/.test(e.message))
+  check('PB2 range 与 offset 同传 → 报错', r4 === true)
+  const r5 = await call({ action: 'read', path: '事情/经验', range: 'abc' }).then(() => false, (e) => /range 格式/.test(e.message))
+  check('PB2 range 格式坏 → 报错', r5 === true)
+  const r6 = await call({ action: 'read', path: 'rules', range: '1-5' })
+  check('PB2 规则文件也支持区间读', r6.done === true && r6.detail.includes('第 1~5 行'), r6.detail.slice(0, 120))
+  checkShape('PB2 read 区间返回形状过宿主校验', r1)
+}
+
+/* PB4：tree only=warn + 一级分类折叠 */
+seed()
+{
+  // 一个干净档案 + 一个污染档案（首条目前塞 3 行垃圾触发污染预警）
+  writeFileSync(join(root, 'memories', '事情', '干净档案.md'), '- [2026-12-01 09:00] 干净条目。', 'utf8')
+  writeFileSync(join(root, 'memories', '用户', '污染档案.md'), ['垃圾行一', '垃圾行二', '垃圾行三', '- [2026-12-01 09:00] 真条目。'].join('\n'), 'utf8')
+  const full = await call({ action: 'tree' })
+  check('PB4 全量 tree 照旧列全部档案', full.detail.includes('干净档案') && full.detail.includes('污染档案'), full.detail.split('\n').slice(0, 10).join(' | '))
+  const warn = await call({ action: 'tree', only: 'warn' })
+  check('PB4 only=warn 只列预警档案（干净的不在 detail）', warn.detail.includes('污染档案') && !warn.detail.includes('干净档案'), warn.detail)
+  check('PB4 only=warn 一级分类折叠（组头带计数）', /用户（\d+ 个档案，\d+ 个预警）/.test(warn.detail), warn.detail)
+  check('PB4 only=warn treeGrouped 结构化分组齐全', Array.isArray(warn.treeGrouped) && warn.treeGrouped.every((g) => typeof g.group === 'string' && Array.isArray(g.paths) && Array.isArray(g.warned)), JSON.stringify(warn.treeGrouped))
+  const userGroup = warn.treeGrouped.find((g) => g.group === '用户')
+  check('PB4 treeGrouped.warned 指向预警档案', userGroup !== undefined && userGroup.warned.includes('用户/污染档案'), JSON.stringify(userGroup))
+  check('PB4 files 字段照给全量（结构化数据不省）', warn.files.length === full.files.length, `${warn.files.length} vs ${full.files.length}`)
+  checkShape('PB4 tree only=warn 返回形状过宿主校验', warn)
+  const bad = await call({ action: 'tree', only: 'foo' }).then(() => false, (e) => /only 只认/.test(e.message))
+  check('PB4 only 非 warn → 报错', bad === true)
+}
+
+/* PB5：check 可疑条目检测 */
+seed()
+{
+  const suspicious = [
+    '# 检查靶场',
+    '- [2026-12-02 09:00] 继续',
+    '- [2026-12-02 09:05] 全线收口，给你交总账：',
+    '- [2026-12-02 09:10] 让我理一下这个部署的细节，等等——端口对不上，我再想想，结论：应该用 3091。',
+    `- [2026-12-02 09:15] 这条故意写得超长用来触发超长判据。${'补充细节内容。'.repeat(80)}`,
+    '- [2026-12-02 09:20] 正常条目：改文件前先备份。',
+  ].join('\n')
+  writeFileSync(join(root, 'memories', '事情', '经验.md'), suspicious, 'utf8')
+  const result = await call({ action: 'check', path: '事情/经验' })
+  const kinds = result.suspects.map((s) => s.kind)
+  check('PB5 check 报出光杆条目"继续"', result.suspects.some((s) => s.kind === 'bare' && s.head === '继续'), JSON.stringify(result.suspects))
+  check('PB5 check 报出冒号截断条目', result.suspects.some((s) => s.kind === 'bare' && s.head.includes('交总账：')), JSON.stringify(result.suspects))
+  check('PB5 check 报出模型腔条目', kinds.includes('monologue'), JSON.stringify(kinds))
+  check('PB5 check 报出超长条目', kinds.includes('long'), JSON.stringify(kinds))
+  check('PB5 正常条目不报（零误伤）', !result.suspects.some((s) => s.head.includes('先备份')), JSON.stringify(result.suspects.map((s) => s.head)))
+  check('PB5 只报不删（原档案一字不动）', read(join(root, 'memories', '事情', '经验.md')) === suspicious)
+  check('PB5 check 结构化 suspects 带 file/line/note', result.suspects.every((s) => typeof s.file === 'string' && Number.isInteger(s.line) && typeof s.note === 'string'), JSON.stringify(result.suspects[0]))
+  checkShape('PB5 check 返回形状过宿主校验', result)
+  const coreCheck = await call({ action: 'check' })
+  check('PB5 缺省 path 扫核心+全库', Array.isArray(coreCheck.suspects), `count=${coreCheck.suspects.length}`)
+  const clean2 = await call({ action: 'check', path: '用户/口味' })
+  check('PB5 干净档案 → 0 嫌疑', clean2.suspects.length === 0, JSON.stringify(clean2.suspects))
+}
+
+/* PB3：baks 备份管家 */
+seed()
+{
+  const target = join(root, 'memories', '事情', '经验.md')
+  // 造 3 份备份（同目标）+ 1 份另一目标 + 1 个非备份文件（绝不能被 prune 碰）
+  writeFileSync(join(root, 'memories', '事情', '经验.md.bak-20261201-120000'), '旧一', 'utf8')
+  writeFileSync(join(root, 'memories', '事情', '经验.md.bak-20261202-130000'), '旧二', 'utf8')
+  writeFileSync(join(root, 'memories', '事情', '经验.md.bak-20261203-140000'), '最新', 'utf8')
+  writeFileSync(join(root, 'rules.md.bak-20261201-090000'), '规则旧备份', 'utf8')
+  writeFileSync(join(root, 'memories', '事情', '经验.md.bak-怪名字'), '形状不对', 'utf8')
+  const before = read(target)
+  const listed = await call({ action: 'baks' })
+  check('PB3 baks 列出全部形状合法的备份（怪名字不算）', listed.baks.length === 4, JSON.stringify(listed.baks.map((b) => b.name)))
+  check('PB3 baks 按目标分组（detail 里有组头）', listed.detail.includes('经验.md（3 份）') && listed.detail.includes('rules.md（1 份）'), listed.detail)
+  check('PB3 baks 不动任何文件', read(target) === before)
+  checkShape('PB3 baks 清单返回形状过宿主校验', listed)
+  const pruned = await call({ action: 'baks', prune: true })
+  check('PB3 prune 每目标只留最新（2 组 → 留 2 删 2）', pruned.pruned === 2, JSON.stringify(pruned.detail))
+  check('PB3 prune 留下的是最新的两份', existsSync(join(root, 'memories', '事情', '经验.md.bak-20261203-140000')) && existsSync(join(root, 'rules.md.bak-20261201-090000')))
+  check('PB3 prune 删掉旧的', !existsSync(join(root, 'memories', '事情', '经验.md.bak-20261201-120000')) && !existsSync(join(root, 'memories', '事情', '经验.md.bak-20261202-130000')))
+  check('PB3 形状不对的"伪备份"原样保留（绝不误伤）', existsSync(join(root, 'memories', '事情', '经验.md.bak-怪名字')))
+  check('PB3 正档原样未动', read(target) === before)
+  checkShape('PB3 baks prune 返回形状过宿主校验', pruned)
+}
+
+/* PB6：recall path= 范围过滤 */
+seed()
+{
+  writeFileSync(join(root, 'memories', '用户', '设备.md'), '- [2026-12-01 10:00] 设备条目：家里机跑汉化。', 'utf8')
+  // 核心 + 用户/设备 + 事情/经验 三个位置都埋同一关键词（条目必须带时间戳前缀，parseLine 才认）
+  writeFileSync(join(root, 'memory.md'), CORE.replace('先跑测试再发版，别凭感觉', '先跑测试再发版（汉化），别凭感觉'), 'utf8')
+  writeFileSync(join(root, 'memories', '事情', '经验.md'), '- [2026-12-01 10:05] 经验条目：汉化要先备份再动刀。', 'utf8')
+  const rAll = await __recall('汉化')
+  const rScoped = await __recall('汉化', '用户')
+  const rCore = await __recall('汉化', 'core')
+  check('PB6 缺省 path 全库搜（核心+分类都命中）', rAll.some((e) => e.where === '核心') && rAll.some((e) => e.where === '用户/设备') && rAll.some((e) => e.where === '事情/经验'), JSON.stringify(rAll.map((e) => e.where)))
+  check('PB6 path=用户 只回该子树（+核心），不捞别处', rScoped.every((e) => e.where === '核心' || e.where.startsWith('用户')) && rScoped.some((e) => e.where === '用户/设备'), JSON.stringify(rScoped.map((e) => e.where)))
+  check('PB6 path=core 只回核心', rCore.every((e) => e.where === '核心') && rCore.length > 0, JSON.stringify(rCore.map((e) => e.where)))
+  // '备份再动刀' 只埋在 事情/经验 —— path=用户（+核心）范围内零命中 → 空而不猜
+  const rNone = await __recall('备份再动刀', '用户')
+  check('PB6 范围内没命中 → 空而不猜（不回别的档案的条目）', rNone.length === 0, JSON.stringify(rNone.map((e) => e.where)))
+  const rStill = await __recall('备份再动刀')
+  check('PB6 对照：同关键词不带 path 全库能搜到', rStill.some((e) => e.where === '事情/经验'), JSON.stringify(rStill.map((e) => e.where)))
+  async function __recall(query, path) {
+    // recall 工具与 memory_organize 同一 ctx；这里直接经 tools 拿
+    return (await recallTool.execute(path === undefined ? { query } : { query, path })).entries
+  }
 }
 
 /* ================================================================== *

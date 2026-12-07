@@ -286,7 +286,7 @@ const richCtx = {
     },
   },
   get(name) {
-    if (name === 'tokenMeter') return { measure: (session) => ({ totalTokens: session.__tokens ?? 40000 }) }
+    if (name === 'tokenMeter') return { measure: (session) => ({ totalTokens: session.__tokens ?? 90000 }) }
     if (name === 'llm') return { resolveModelInfo: async () => ({ context: { contextWindow: 131072 }, defaultMaxTokens: 0 }) }
     return undefined
   },
@@ -295,7 +295,10 @@ const richCtx = {
 pc.apply(richCtx, cfg)
 check('8.0 rich ctx 注册出时机A pre-step 处理器', preStepHandlerA !== null)
 
-const stepSession = (entries, tokens = 40000) => {
+// 夹具 token 默认值（2026-12-07 PA 修订）：原 40000 低于触发线 0.7×98304≈68812，
+// 触发A在测试环境从未真正走到——9.1/9.2 的"docs 计数"全部空转（干净 HEAD 副本
+// 同样挂，属既有失败）。抬到 90000 让 threshold 判定真实生效，测试本意才成立。
+const stepSession = (entries, tokens = 90000) => {
   const session = makeFakeSession(entries)
   session.requestHeader = () => ({ config: { provider: 'p', model: 'm', maxTokens: 0 } })
   session.__tokens = tokens
@@ -345,8 +348,16 @@ const freshEntries = [
 ]
 await runStep(stepSession(freshEntries))
 check('9.2 有真实对话且 worth → 正常沉淀出文档', docsCount() === docsBefore9 + 2, `${docsBefore9} → ${docsCount()}`)
-const memoryFile9 = join(root, 'memories', '事情', '经验.md')
-check('9.2 记忆条目同步落盘（带 88 个文件的指针行）', existsSync(memoryFile9) && readFileSync(memoryFile9, 'utf8').includes('88 个文件'), memoryFile9)
+/* PA4（2026-12-07 第二轮）：auto（触发A）沉淀落草稿区——pending 登记条
+ * （事情/precompact待复核.md）带单行提炼+docs 指针，不再直落公共档案 事情/经验。
+ * （旧行为断言"经验.md 带 88 个文件"随 PA4 语义更新；干净 HEAD 副本同样挂旧断言
+ *   是因为夹具 token 低于触发线，触发A从未走过——两处夹具修正一并落档。） */
+const pendingFile9 = join(root, 'memories', '事情', 'precompact待复核.md')
+const expFile9 = join(root, 'memories', '事情', '经验.md')
+check('9.2 [PA4] auto 触发不再直落 事情/经验（§5 显式沉淀建的档案不被 auto 追加）', !existsSync(expFile9) || !readFileSync(expFile9, 'utf8').includes('88 个文件'), existsSync(expFile9) ? readFileSync(expFile9, 'utf8') : 'missing')
+check('9.2 [PA4] pending 登记条落盘且带 88 个文件的提炼指针', existsSync(pendingFile9) && readFileSync(pendingFile9, 'utf8').includes('88 个文件'), pendingFile9)
+check('9.2 [PA4] pending 登记条单行（PA2 单行化口径）', existsSync(pendingFile9) && readFileSync(pendingFile9, 'utf8').trim().split('\n').every((line) => /^- \[/.test(line)), readFileSync(pendingFile9, 'utf8'))
+check('9.2 [PA4] docs 草稿带 [草稿·待复核] 标记', existsSync(pendingFile9) && readdirSync(docsDir).some((f) => f.endsWith('.md') && readFileSync(join(docsDir, f), 'utf8').includes('[草稿·待复核]')), readdirSync(docsDir).join(','))
 
 /* ------------------------------------------------------------------ *
  * 10. 坑 #82：precompact_run 的 output.schema 必须与三路实际返回值一致
@@ -585,6 +596,110 @@ check('10.6 reason 声明在 properties 里但不在 required（宿主允许不�
 check('10.6 缺 reason 的返回值不产生 missing required 报错',
   hostValidateValue(outSchema, { settled: false, skipped: true, verdict: { worth: false, score: 0, reasons: ['无候选材料'] }, trigger: 'manual' }).length === 0,
   JSON.stringify(hostValidateValue(outSchema, { settled: false, skipped: true, verdict: { worth: false, score: 0, reasons: ['无候选材料'] }, trigger: 'manual' }).filter((v) => v.includes('reason'))))
+
+/* ================================================================== *
+ * 11. PA1-4（2026-12-07 第二轮：precompact 判据与污染验尸的代码级修复）
+ * ================================================================== */
+console.log('\n=== 11. PA1-4：思考链过滤 / 单行化 / verdict 去黑盒 / auto 草稿区 ===')
+
+/* PA1：独白检测本体 */
+check('11.1 [PA1] isMonologueText：让我开头 → 独白', pc.isMonologueText('让我理一下这个迁移任务的细节……结论：26 个文件。') === true)
+check('11.1 [PA1] isMonologueText：英文腔 Let me 开头 → 独白', pc.isMonologueText('Let me verify the manifest first. Conclusion: 26 files, 3.5s.') === true)
+check('11.1 [PA1] isMonologueText：【推断】×2 → 独白', pc.isMonologueText('【推断】A 是对的\n中间过程\n【强推断】B 是错的') === true)
+check('11.1 [PA1] isMonologueText：正常结论输出 → 不是独白', pc.isMonologueText('任务闭环：迁移完成，结论：内置盘优先，实测 3.5 秒。') === false)
+check('11.1 [PA1] isMonologueText：空串 → 不是独白', pc.isMonologueText('') === false)
+check('11.1 [PA1] isMonologueText：词表可覆盖（自定义腔）',
+  pc.isMonologueText('自定义腔调开头：巴拉巴拉', ['自定义腔调']) === true && pc.isMonologueText('让我随便说说', ['自定义腔调']) === false)
+
+/* PA1：collect 层过滤——独白 assistant 不进候选（12-06 污染的直接根因） */
+const mono = '让我理一下这个迁移任务的细节……等等——文件数对不上。我先核对 manifest，结论：应该是 26 个文件，实测 3.5 秒。'
+const userChat = makeFakeSession([
+  fakeEntry('user', '今天天气不错，随便聊聊。', 'user'),
+  fakeEntry('assistant', mono, 'assistant'),
+])
+const collected = pc.collectRecentContent(userChat, 12)
+check('11.2 [PA1] 独白 assistant 被拦在候选外', !collected.includes('让我理一下'), collected)
+check('11.2 [PA1] 真实 user 文本保留', collected.includes('今天天气不错'), collected)
+
+/* PA1：纯独白会话（无 user）→ 候选为空 → auto-probe skip（需求 §六-1 验收） */
+const monoOnly = makeFakeSession([fakeEntry('assistant', mono, 'assistant')])
+check('11.3 [PA1] 纯独白会话 collectRecentContent → 空串', pc.collectRecentContent(monoOnly, 12) === '')
+const probeMono = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, { trigger: 'A', session: monoOnly })
+check('11.3 [PA1] auto-probe 对纯独白会话 → skip 且说理由', probeMono.settled === false && probeMono.skipped === true && typeof probeMono.verdict?.reason === 'string' && probeMono.verdict.reason.length > 0, JSON.stringify(probeMono))
+check('11.3 [PA1] skip 时 verdict 带 topScores 摘要与候选计数（本体可复核窗口）', Array.isArray(probeMono.verdict?.topScores) && probeMono.verdict.candidates === 0, JSON.stringify(probeMono.verdict))
+
+/* PA1：词表覆盖路径（cfg.monologueOpeners） */
+const customCfg = pc.mergeConfig({ monologueOpeners: ['自定义腔调'] })
+check('11.4 [PA1] monologueOpeners 覆盖后拦得住自定义腔', pc.isMonologueText('自定义腔调开头：结论：26 个文件。', customCfg.monologueOpeners ?? undefined) === true)
+check('11.4 [PA1] 覆盖词表后默认腔不拦（词表整体替换）', pc.isMonologueText('让我随便说说', customCfg.monologueOpeners ?? undefined) === false)
+
+/* PA2：单行化 + 超长薄登记 */
+check('11.5 [PA2] singleLineContent 换行折叠为；', pc.singleLineContent('第一行\n第二行\n  第三行') === '第一行；第二行；第三行')
+const multilineContent = '结论：迁移目标要选内置盘。\n量化：探测实测 3.5 秒。\n备注：外置盘没插会不可达。'
+const settledMulti = pc.settle({ logger: { info: () => {} } }, cfg, { trigger: 'B', title: '多行沉淀单行化', content: multilineContent })
+const multiEntryLine = readFileSync(settledMulti.memoryFile, 'utf8').trim().split('\n').find((line) => line.includes('外置盘没插会不可达'))
+check('11.5 [PA2] memories 条目单行（换行折叠为；）', typeof multiEntryLine === 'string' && multiEntryLine.includes('；'), JSON.stringify(multiEntryLine))
+check('11.5 [PA2] docs 保留多行原貌', readFileSync(settledMulti.docPath, 'utf8').includes('量化：探测实测 3.5 秒。'), readFileSync(settledMulti.docPath, 'utf8').slice(-200))
+check('11.5 [PA2] 返回审计位 entryCollapsed=true', settledMulti.entryCollapsed === true, JSON.stringify(settledMulti))
+const longContent = `结论：这是一条超长沉淀，用来验证 600 字超限后条目位只落一句提炼加指路而不是全文塞进档案。${'补充说明的细节内容。'.repeat(60)}`
+check('11.5 [PA2] 夹具确实超 600 字', pc.singleLineContent(longContent).length > 600, pc.singleLineContent(longContent).length)
+const settledLong = pc.settle({ logger: { info: () => {} } }, cfg, { trigger: 'B', title: '超长沉淀薄登记', content: longContent })
+const longEntryLine = readFileSync(settledLong.memoryFile, 'utf8').trim().split('\n').pop()
+check('11.5 [PA2] 超长 content → 条目位薄登记（远短于全文且带指路）', longEntryLine.length < 300 && longEntryLine.includes('详见'), `len=${longEntryLine.length}`)
+check('11.5 [PA2] 超长 content → docs 落全文', readFileSync(settledLong.docPath, 'utf8').includes(longContent.slice(-20)), readFileSync(settledLong.docPath, 'utf8').slice(-80))
+check('11.5 [PA2] 超长薄登记返回 entryOverride=true', settledLong.entryOverride === true, JSON.stringify(settledLong))
+const longViaRun = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, { trigger: 'B', content: longContent, memoryPath: '事情/经验' })
+check('11.5 [PA2] runPrecompact 显式超长 → settled 且薄登记生效', longViaRun.settled === true && longViaRun.entryOverride === true, JSON.stringify(longViaRun).slice(0, 240))
+
+/* PA3：verdict 去黑盒（skip 也能复核） */
+const weak3 = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, { trigger: 'B', content: '今天聊了会儿天。' })
+check('11.6 [PA3] skip verdict 带 scanWindow/candidates/candidateChars', weak3.verdict?.scanWindow === cfg.scanTailMessages && Number.isInteger(weak3.verdict?.candidates) && Number.isInteger(weak3.verdict?.candidateChars), JSON.stringify(weak3.verdict))
+check('11.6 [PA3] skip verdict 带 topScores（最长 3 行摘要）', Array.isArray(weak3.verdict?.topScores) && weak3.verdict.topScores.length === 1 && weak3.verdict.topScores[0].includes('今天聊了会儿天'), JSON.stringify(weak3.verdict.topScores))
+check('11.6 [PA3] verdict.reason 一句话说清判分与理由', typeof weak3.verdict?.reason === 'string' && weak3.verdict.reason.includes('判分'), weak3.verdict?.reason)
+const worth3 = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, { trigger: 'B', content: '任务闭环：迁移完成，结论：内置盘优先，实测 3.5 秒。', memoryPath: '事情/经验' })
+check('11.6 [PA3] 沉淀路径 verdict 同样带窗口与理由', worth3.verdict?.scanWindow === cfg.scanTailMessages && typeof worth3.verdict?.reason === 'string' && worth3.verdict.reason.includes('≥2'), worth3.verdict?.reason)
+
+/* PA4：auto 草稿区 + confirm 转正（需求 §六-4 验收） */
+const draftSession = makeFakeSession([fakeEntry('user', '任务闭环：迁移完成，结论：内置盘优先，实测 3.5 秒。', 'user')])
+draftSession.requestHeader = () => ({ config: { provider: 'p', model: 'm', maxTokens: 0 } })
+const expFile11 = join(root, 'memories', '事情', '经验.md')
+const expBefore = existsSync(expFile11) ? readFileSync(expFile11, 'utf8') : null
+const autoDraft = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, { trigger: 'A', reason: '上下文接近阈值', session: draftSession })
+check('11.7 [PA4] auto → settled:true 且 draft:true', autoDraft.settled === true && autoDraft.draft === true, JSON.stringify(autoDraft).slice(0, 300))
+check('11.7 [PA4] pending 登记条在 事情/precompact待复核.md', typeof autoDraft.pendingPath === 'string' && autoDraft.pendingPath.endsWith(join('memories', '事情', 'precompact待复核.md')), autoDraft.pendingPath)
+check('11.7 [PA4] 草稿文档带 [草稿·待复核] 标记', readFileSync(autoDraft.docPath, 'utf8').includes('[草稿·待复核]'), autoDraft.docPath)
+check('11.7 [PA4] pending 登记条带 [待复核] 与 docs 指针', readFileSync(autoDraft.pendingPath, 'utf8').includes('[待复核]') && readFileSync(autoDraft.pendingPath, 'utf8').includes('docs/'), readFileSync(autoDraft.pendingPath, 'utf8'))
+check('11.7 [PA4] auto 不再直落正式档案 事情/经验', (existsSync(expFile11) ? readFileSync(expFile11, 'utf8') : null) === expBefore)
+check('11.7 [PA4] pending 登记条单行（PA2 口径联动）', readFileSync(autoDraft.pendingPath, 'utf8').trim().split('\n').every((line) => /^- \[/.test(line)), readFileSync(autoDraft.pendingPath, 'utf8'))
+
+/* PA4：confirm 转正——落正式档案 + pending 清条 */
+const confirmRes = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, {
+  action: 'confirm',
+  content: '任务闭环：迁移完成，结论：内置盘优先，实测 3.5 秒。',
+  memoryPath: '事情/经验',
+})
+check('11.8 [PA4] confirm → settled:true confirmed:true', confirmRes.settled === true && confirmRes.confirmed === true, JSON.stringify(confirmRes).slice(0, 300))
+check('11.8 [PA4] 转正落正式档案（事情/经验 出现该条）', existsSync(expFile11) && readFileSync(expFile11, 'utf8').includes('内置盘优先') && readFileSync(expFile11, 'utf8') !== expBefore)
+check('11.8 [PA4] 转正后对应 pending 登记条被清掉', readFileSync(autoDraft.pendingPath, 'utf8').includes('迁移完成') === false && readFileSync(autoDraft.pendingPath, 'utf8').includes('[待复核]'), readFileSync(autoDraft.pendingPath, 'utf8'))
+check('11.8 [PA4] 转正条目单行', readFileSync(expFile11, 'utf8').trim().split('\n').every((line) => /^- \[/.test(line) || line.startsWith('#') || line.startsWith('<!--')), readFileSync(expFile11, 'utf8'))
+
+/* PA4：force 直落不走草稿；autoDraft:false 关开关走 autoMemoryPath */
+const forceSession = makeFakeSession([fakeEntry('user', '任务闭环：force 直落验证，结论：A/B/C 三盘。实测 1.2 秒。', 'user')])
+const forceRes = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, cfg, { trigger: 'A', force: true, session: forceSession })
+check('11.9 [PA4] force+auto → 直落（draft 非真）', forceRes.settled === true && forceRes.draft !== true, JSON.stringify(forceRes).slice(0, 240))
+check('11.9 [PA4] force 直落进 autoMemoryPath（不碰公共档案）', forceRes.memoryLocation === '事情/precompact-auto', forceRes.memoryLocation)
+const noDraftCfg = pc.mergeConfig({ autoDraft: false })
+const noDraftRes = await pc.runPrecompact({ logger: { info: () => {}, warn: () => {} } }, noDraftCfg, { trigger: 'A', session: draftSession })
+check('11.9 [PA4] autoDraft:false → 直落 autoMemoryPath', noDraftRes.settled === true && noDraftRes.draft !== true && noDraftRes.memoryLocation === '事情/precompact-auto', JSON.stringify(noDraftRes).slice(0, 240))
+
+/* 输出面：draft/confirm 两路也要过宿主 output 校验（坑 #82 同款守门） */
+const toolDef11 = toolDefs.find((def) => def.name === 'precompact_run')
+const draftOut = await toolDef11.execute({ content: mono, force: true })
+check('11.10 [PA4] 工具层 force 显式 content 直落过宿主校验', hostValidateValue(outSchema, draftOut).length === 0, hostValidateValue(outSchema, draftOut).join('；') || JSON.stringify(draftOut).slice(0, 200))
+const confirmOut = await toolDef11.execute({ action: 'confirm', content: '任务闭环：迁移完成，结论：内置盘优先，实测 3.5 秒。', memoryPath: '事情/precompact-auto' })
+check('11.10 [PA4] 工具层 confirm 转正过宿主校验', hostValidateValue(outSchema, confirmOut).length === 0 && confirmOut.confirmed === true, hostValidateValue(outSchema, confirmOut).join('；') || 'confirmed')
+const verdictOut11 = hostValidateValue(outSchema.properties.verdict, weak3.verdict, 'value.verdict')
+check('11.10 [PA3] verdict 子对象（含 scanWindow/topScores/reason）过宿主校验', verdictOut11.length === 0, verdictOut11.join('；'))
 
 // 收尾清理
 process.on('exit', () => {
