@@ -88,23 +88,21 @@ const CLEAN = [
   '',
 ].join('\n')
 
-// 污染档案：条目 + 灌进来的整段垃圾（还夹着连续空行/行首空行）。
+// 污染档案：灌进来的整段垃圾（1.28.0 续行口径下，稳判垃圾的位置是首条目之前；
+// 条目间那行按新口径算疑似续行、clean 不再想删它——这正是口径修正要的效果）。
 const DIRTY = [
   '',
   '',
   '# 经验',
   '',
+  'This is a raw paragraph of prompt text with no entry prefix at all.',
+  '下面这几十行是 precompact 误注入进来的服务器说明，压根不是条目。',
+  '【你是谁】你是阿依娅伊（整段人格段被灌进来了）。',
   '- [2026-11-13 12:50] 外置盘没插时记忆不可达，先看 location.json。',
+  '  （这一行是上一条的正文续行，1.28.0 起按疑似续行豁免，clean 不再当垃圾删。）',
   '## MCP resource servers',
   '> 说明：这是经验沉淀档案。',
-  '下面这几十行是 precompact 误注入进来的服务器说明，压根不是条目。',
-  '',
-  '',
-  '',
-  '【你是谁】你是阿依娅伊（整段人格段被灌进来了）。',
   '- [2026-11-13 13:05] 发版前先跑一遍 node --test。',
-  'This is a raw paragraph of prompt text with no entry prefix at all.',
-  '',
   '---',
   '',
   '- [2026-11-13 14:20] 结论：先备份再改文件。',
@@ -238,6 +236,12 @@ check(
   /还剩 1 行命中注入指纹/.test(cleaned.detail) && /手动删掉那一行/.test(cleaned.detail),
   cleaned.detail,
 )
+check(
+  '1.28.0 续行口径：条目间的单行非条目按疑似续行豁免、clean 不删（11-28 误删 143 条续行的根堵上）',
+  afterText.includes('按疑似续行豁免') && beforeHealth.continuation === 1 && cleaned.removedLines === beforeHealth.nonEntry,
+  `removedLines=${cleaned.removedLines} nonEntry=${beforeHealth.nonEntry} continuation=${beforeHealth.continuation}`,
+)
+check('清理只动 garbage：continuation（疑似续行）不在删除清单里', cleaned.removedLines === beforeHealth.nonEntry, `removedLines=${cleaned.removedLines} nonEntry=${beforeHealth.nonEntry} continuation=${beforeHealth.continuation}`)
 check('条目行全部保留（3 条都在）', ['外置盘没插时记忆不可达', '发版前先跑一遍 node --test', '结论：先备份再改文件'].every((needle) => afterText.includes(needle)), afterText)
 check('条目数一条没少', afterHealth.entries === cleaned.beforeEntries && cleaned.afterEntries === 3, `${cleaned.beforeEntries} → ${cleaned.afterEntries}`)
 check('整段灌进来的正文垃圾都没了', !afterText.includes('下面这几十行是 precompact 误注入') && !afterText.includes('【你是谁】') && !afterText.includes('raw paragraph of prompt text'), afterText)

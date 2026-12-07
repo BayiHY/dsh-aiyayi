@@ -205,9 +205,18 @@ console.log('\n=== 0. schema 自检 ===')
 console.log('\n=== 1. rules-edit ===')
 seed()
 {
+  // 1.28.0 P1：replace（默认）不传 confirm 只返回预览，一个字节不落盘。
   const before = read(rulesFile_())
-  const result = await call({ action: 'rules-edit', match: '【证据准则】', content: '【证据准则】\n验证过的过期结论当场订正源头；新版加一句：追溯靠 git 历史。' })
-  check('rules-edit head 定位整段替换 done', result.done === true, JSON.stringify(result))
+  const preview = await call({ action: 'rules-edit', match: '【证据准则】', content: '【证据准则】\n验证过的过期结论当场订正源头；新版加一句：追溯靠 git 历史。' })
+  check('rules-edit replace 无 confirm → 预览不落盘（done:false）', preview.done === false && preview.detail.includes('整段替换') && preview.detail.includes('confirm'), JSON.stringify(preview.detail?.slice(0, 160)))
+  check('rules-edit 预览报出将被替换的行区间', preview.detail.includes('第 10~11 行') || /第 \d+~\d+ 行/.test(preview.detail ?? ''), preview.detail?.slice(0, 120))
+  check('rules-edit 预览报出原段全文（逐行 ｜ 前缀）', preview.detail.split('\n').some((l) => l.includes('｜ 【证据准则】')), preview.detail)
+  check('rules-edit 预览报出 bytesDelta', /bytesDelta 预估 [+-]?\d+ 字节/.test(preview.detail ?? ''), preview.detail)
+  check('rules-edit 预览阶段文件逐字节没动', read(rulesFile_()) === before, 'file changed during preview')
+  check('rules-edit 预览返回形状过宿主校验', validate(organize.output.schema, preview).length === 0, validate(organize.output.schema, preview).join('; '))
+  // confirm:true 才真写。
+  const result = await call({ action: 'rules-edit', match: '【证据准则】', content: '【证据准则】\n验证过的过期结论当场订正源头；新版加一句：追溯靠 git 历史。', confirm: true })
+  check('rules-edit head 定位整段替换 done（confirm:true）', result.done === true, JSON.stringify(result))
   const after = read(rulesFile_())
   check('rules-edit 只动了目标段（其余字节不变）', after.includes('【关系准则】\n关系不设收口：对任务收口是对的，对关系收口是错的。'), JSON.stringify(after.slice(0, 400)))
   check('rules-edit 新正文进了文件', after.includes('追溯靠 git 历史'))
@@ -218,6 +227,7 @@ seed()
   check('rules-edit 无 .tmp 残留', noTmpLeft(root), JSON.stringify(readdirSync(root).filter((n) => n.includes('.tmp-'))))
   check('rules-edit 返回形状过宿主校验', validate(organize.output.schema, result).length === 0, validate(organize.output.schema, result).join('; '))
 }
+
 
 // schema 头与头注释块不可误伤
 {
@@ -234,18 +244,37 @@ seed()
   const result = await call({ action: 'rules-edit', match: '【', content: 'x' })
   check('rules-edit 模糊命中多条列候选不动', result.done === false && result.ruleCandidates.length === 3, JSON.stringify(result.ruleCandidates?.length))
   check('rules-edit 多候选时文件没动', read(rulesFile_()) === raw)
-  const result2 = await call({ action: 'rules-edit', match: '【证据准则】', which: 1, content: '【证据准则】\n验证过的过期结论当场订正源头；which 版。' })
+  const result2 = await call({ action: 'rules-edit', match: '【证据准则】', which: 1, content: '【证据准则】\n验证过的过期结论当场订正源头；which 版。', confirm: true })
   check('rules-edit which 挑定后成功', result2.done === true, JSON.stringify(result2.detail?.slice(0, 80)))
 }
 
-// line 定位 + 无变化零动作
+// line 定位 + 无变化零动作（1.28.0：新正文=现正文零动作不需要 confirm，幂等无破坏）
 {
   const raw = read(rulesFile_())
   const paras = rulesParagraphs(raw)
   const target = paras.find((para) => para.first.startsWith('【证据准则】'))
   const same = await call({ action: 'rules-edit', line: target.start + 1, content: '【证据准则】\n验证过的过期结论当场订正源头；which 版。' })
-  check('rules-edit line 定位成功且新正文=现正文 → 零动作', same.done === true && same.bytesDelta === 0, JSON.stringify(same.detail?.slice(0, 100)))
+  check('rules-edit line 定位且新正文=现正文 → 零动作（免 confirm）', same.done === true && same.bytesDelta === 0, JSON.stringify(same.detail?.slice(0, 100)))
   check('rules-edit 零动作不留新 .bak（head 编辑 1 + which 编辑 1，零动作不新增）', bakCount(root) === 2, JSON.stringify(bakFiles(root)))
+}
+
+// 1.28.0 P1：append-after 在锚段后插新段，锚段逐字保留、其余段一字不动。
+// （独立 seed 放在本节末尾跑：不搅乱后面"候选 3 段/bak 计数"的既有断言。）
+{
+  seed()
+  const result = await call({ action: 'rules-edit', match: '【证据准则】', mode: 'append-after', content: '【溯源纪律】\n改过的结论要在源头留一句"改自什么、凭据是什么"，别只改说法。' })
+  check('rules-edit append-after done（不需要 confirm）', result.done === true, JSON.stringify(result.detail?.slice(0, 140)))
+  const after = read(rulesFile_())
+  check('rules-edit append-after 锚段逐字保留', after.includes('验证过的过期结论当场订正源头，不攒到收尾。'), after)
+  check('rules-edit append-after 新段在锚段之后', after.indexOf('【溯源纪律】') > after.indexOf('【证据准则】'), JSON.stringify({ neo: after.indexOf('【溯源纪律】'), anchor: after.indexOf('【证据准则】') }))
+  check('rules-edit append-after 相邻段（【闹钟归拢】）一字不动', after.includes('【闹钟归拢】（2026-11-27 李浩定）\n新建会话时把其他会话闹钟归拢到当前会话、清旧目标。'), after.slice(-200))
+  // insert-before：锚段前插。
+  const result2 = await call({ action: 'rules-edit', match: '【闹钟归拢】', mode: 'insert-before', content: '【段前插入测试】\n这一段应该出现在【闹钟归拢】之前。' })
+  check('rules-edit insert-before done', result2.done === true, JSON.stringify(result2.detail?.slice(0, 120)))
+  const after2 = read(rulesFile_())
+  check('rules-edit insert-before 新段在锚段之前', after2.indexOf('【段前插入测试】') < after2.indexOf('【闹钟归拢】') && after2.indexOf('【段前插入测试】') > after2.indexOf('【溯源纪律】'), JSON.stringify({ neo: after2.indexOf('【段前插入测试】'), anchor: after2.indexOf('【闹钟归拢】') }))
+  check('rules-edit insert-before 锚段原文逐字保留', after2.includes('【闹钟归拢】（2026-11-27 李浩定）\n新建会话时把其他会话闹钟归拢到当前会话、清旧目标。'), after2.slice(-260))
+  check('rules-edit 非法 mode 报错', await call({ action: 'rules-edit', match: '【证据准则】', mode: 'append', content: 'x' }).then(() => false, (e) => /mode 只认/.test(e.message)), 'expected mode error')
 }
 
 /* ================================================================== *
@@ -403,7 +432,45 @@ seed()
 /* ================================================================== *
  * 7. tree 体检触发
  * ================================================================== */
-console.log('\n=== 7. tree 体检 ===')
+console.log('\n=== 6b. move 批量与候选 ===')
+seed()
+{
+  // 撞多条 → 列候选（moveCandidates），一条不动。
+  __testing.appendCore('同分片段甲：先跑一次全量备份')
+  __testing.appendCore('同分片段甲：再跑一次全量备份')
+  const before = read(coreFile_())
+  const ambiguous = await call({ action: 'move', match: '同分片段甲', to: '事情/经验' })
+  check('move 撞多条 → done:false + moveCandidates 候选清单', ambiguous.done === false && Array.isArray(ambiguous.moveCandidates) && ambiguous.moveCandidates.length === 2, JSON.stringify(ambiguous.moveCandidates))
+  check('move 候选结构带档案/行号/时间戳/摘要（与 forget/edit 同口径）', ambiguous.moveCandidates.every((c) => typeof c.path === 'string' && Number.isInteger(c.line) && typeof c.time === 'string' && typeof c.preview === 'string'), JSON.stringify(ambiguous.moveCandidates))
+  check('move 撞多条时一条都没动', read(coreFile_()) === before, 'source changed on ambiguity')
+  checkShape('move 候选返回形状过宿主校验', ambiguous)
+  // which 挑定。
+  const picked = await call({ action: 'move', match: '同分片段甲', which: 2, to: '事情/经验' })
+  check('move which:2 挑中第 2 条', picked.done === true && read(coreFile_()).includes('先跑一次全量备份') && !read(coreFile_()).includes('再跑一次全量备份'), JSON.stringify(picked.detail))
+  check('move which 挑中的那条落到去向', read(join(root, 'memories', '事情', '经验.md')).includes('再跑一次全量备份'), read(join(root, 'memories', '事情', '经验.md')))
+  // matches 批量：双条一次搬两条。
+  seed()
+  __testing.appendCore('批量甲：要搬的第一条')
+  __testing.appendCore('批量乙：要搬的第二条')
+  const batch = await call({ action: 'move', matches: ['要搬的第一条', '要搬的第二条'], to: '用户/口味' })
+  check('move matches 双条批量 done', batch.done === true, JSON.stringify(batch.detail))
+  check('move 批量两条都从核心消失', !read(coreFile_()).includes('要搬的第一条') && !read(coreFile_()).includes('要搬的第二条'), read(coreFile_()))
+  check('move 批量两条都落到去向', read(join(root, 'memories', '用户', '口味.md')).includes('要搬的第一条') && read(join(root, 'memories', '用户', '口味.md')).includes('要搬的第二条'), read(join(root, 'memories', '用户', '口味.md')))
+  check('move 批量 detail 列出每条 preview', (batch.detail.match(/\n  \d\)/g) ?? []).length === 2, batch.detail)
+  // 原子性：一个片段扑空 → 整体不动。
+  __testing.appendCore('批量丙：这条会扑空')
+  const beforeAtomic = read(coreFile_())
+  const atomic = await call({ action: 'move', matches: ['要搬的第一条', '根本不存在的片段'], to: '用户/口味' })
+  check('move 批量任一片段扑空 → done:false 整体不动', atomic.done === false && atomic.detail.includes('一条都没动'), JSON.stringify(atomic.detail?.slice(0, 120)))
+  check('move 批量扑空后核心逐字节没动', read(coreFile_()) === beforeAtomic, 'file changed on failed batch')
+  // match 与 matches 互斥。
+  const mutex = await call({ action: 'move', match: 'x', matches: ['y'], to: '用户/口味' }).then(() => null, (e) => e)
+  check('move match 与 matches 同传 → 报错', mutex instanceof Error && /互斥/.test(mutex.message), String(mutex?.message))
+}
+
+/* ================================================================== *
+ * 7. tree 体检
+ * ================================================================== */
 seed()
 {
   const result = await call({ action: 'tree' })
@@ -417,6 +484,19 @@ seed()
   writeFileSync(rulesFile_(), big, 'utf8')
   const result = await call({ action: 'tree' })
   check('tree rules 超 8KB → ⚠ 体量预警', result.detail.includes('8KB') && result.detail.includes('rules.md 已'), result.detail.split('\n').find((l) => l.includes('rules.md 已')) ?? '')
+}
+{
+  // 1.28.0 P6：核心 top5 最长条目（topEntries），瘦身不用再全文 read。
+  seed()
+  __testing.appendCore('短条目甲')
+  __testing.appendCore('这条是刻意写得很长很长很长的条目，用来霸占 topEntries 第一名的位置，字节数必须冠绝全场才行')
+  const result = await call({ action: 'tree' })
+  const top = result.topEntries
+  check('tree 返回 topEntries（≤5 条，按字节数降序）', Array.isArray(top) && top.length >= 2 && top.length <= 5 && top.every((item, i) => i === 0 || top[i - 1].bytes >= item.bytes), JSON.stringify(top))
+  check('tree topEntries 结构带 time/head/bytes', top.every((item) => typeof item.time === 'string' && typeof item.head === 'string' && Number.isInteger(item.bytes)), JSON.stringify(top))
+  check('tree topEntries 第一名是最长那条', top[0].head.includes('这条是刻意写得很长很长很长') && top[0].bytes > top[top.length - 1].bytes, JSON.stringify(top[0]))
+  check('tree detail 报"核心最长"名单', result.detail.includes('核心最长'), result.detail.split('\n').find((l) => l.includes('核心最长')) ?? '')
+  checkShape('tree 返回形状过宿主校验', result)
 }
 
 /* ================================================================== *

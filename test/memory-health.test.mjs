@@ -62,12 +62,15 @@ const CLEAN = [
 ].join('\n')
 
 const DIRTY = [
-  '- [2026-11-13 12:50] 用户住在杭州，口味清淡。',
+  // 1.28.0 续行口径：条目行之后的非条目行按"疑似续行"豁免（真库 12-03 亲读坐实
+  // 那些全是多行条目的正文），能稳判垃圾的位置是**首条目之前**——garbage 兜底。
   '下面是 precompact 注入残留的一大段文字，压根不是条目行，它混在档案里。',
+  '第一段垃圾的第二行：与上一行连成段。',
+  '第一段垃圾的第三行：同样成段。',
+  '- [2026-11-13 12:50] 用户住在杭州，口味清淡。',
   '- [2026-11-13 13:05] 约定：每周日晚上一起复盘。',
-  '另一段垃圾：从会话摘要里掉下来的长句，没有时间戳，也没有条目前缀，应该被算作非条目。',
+  '这条后面的单行非条目按新口径算疑似续行（continuation），不进 nonEntry。',
   '- [2026-11-13 14:20] 结论：外置盘没插时记忆不可达。',
-  '第三段垃圾：批量注入留下的说明文字，同样不是条目行，混在中间。',
 ].join('\n')
 
 const GARBAGE_ONLY = [
@@ -77,13 +80,15 @@ const GARBAGE_ONLY = [
 ].join('\n')
 
 // 条目很少、文件被非条目文本撑大：正是 266KB 那次事故的形状。
+// 垃圾全放首条目之前（1.28.0 续行口径下条目间的非条目行会被豁免成疑似续行）。
 const PADDING = '这是一段被批量注入进来的垃圾文本，'.repeat(12)
 const HUGE = [
+  PADDING,
+  '（填充段第二行，连成大段垃圾）',
+  PADDING,
+  '（填充段第四行，连成大段垃圾）',
   '- [2026-11-13 12:50] 用户住在杭州，口味清淡。',
-  PADDING,
   '- [2026-11-13 13:05] 约定：每周日晚上一起复盘。',
-  PADDING,
-  PADDING,
 ].join('\n')
 
 /* ------------------------------------------------------------------ *
@@ -111,18 +116,19 @@ test('A2. 末尾换行不算一行（split 出来的空串要丢掉）', () => {
 /* ------------------------------------------------------------------ *
  * 2. 污染档案：占比按"非空行"算，出污染预警
  * ------------------------------------------------------------------ */
-test('B. 污染档案：3 条条目 + 3 行大段垃圾 → nonEntry=3、ratio=0.5、带污染预警', () => {
+test('B. 污染档案：首条目前 3 行垃圾 + 条目间 1 行疑似续行 → nonEntry=3、continuation=1、ratio=0.5、带污染预警', () => {
   const health = fileHealth(DIRTY)
-  assert.equal(health.lines, 6)
+  assert.equal(health.lines, 7)
   assert.equal(health.entries, 3, '垃圾行不该被当成条目')
-  assert.equal(health.nonEntry, 3, '非空、但解析不出条目的行 = 3')
+  assert.equal(health.nonEntry, 3, '首条目之前的非条目行 = 3（garbage 兜底：首条目前不算续行）')
+  assert.equal(health.continuation, 1, '条目间的单行非条目 = 疑似续行（1.28.0 新口径，不进分子分母）')
   assert.equal(health.ratio, 0.5, 'ratio = nonEntry / (entries + nonEntry) = 3/6')
-  assert.equal(health.bytes, 506)
   assert.equal(health.bytes, Buffer.byteLength(DIRTY, 'utf8'))
   assert.ok(health.warnings.length > 0, '有垃圾就必须预警')
   assert.match(health.warnings[0], /污染/, '预警要说清是"被污染了"')
   assert.match(health.warnings[0], /50%/, '预警要报出真实占比')
   assert.match(health.warnings[0], /3 行非条目 \/ 6 行内容/, '预警要报出分子分母（1.6.3 起分母叫"行内容"，因为结构行已被排除）')
+  assert.match(health.warnings[0], /另有 1 行疑似条目续行/, '续行另计，不冒充非条目（1.28.0）')
   assert.match(health.warnings[0], /标题、引用、分隔线、索引段已排除/, '预警要说清新口径（否则模型会把结构行重新当成垃圾）')
   assert.match(health.warnings[0], /阈值 30%/, '分类档案的阈值是 30%')
   assert.match(health.warnings.at(-1), /^建议：/, '最后一行是建议动作（先备份、再清垃圾、tree 复核）')
@@ -206,14 +212,12 @@ test('E2. 条目字节按 trim 后的行量：行首行尾空白不算进 avgEnt
 test('F. 膨胀档案：条目少、文件被撑大 → 触发第二条预警（阈值 5 倍）', () => {
   const health = fileHealth(HUGE)
   assert.equal(health.entries, 2)
-  assert.equal(health.nonEntry, 3)
-  assert.equal(health.ratio, 0.6, '垃圾行也拉高占比')
+  assert.equal(health.nonEntry, 4)
+  assert.equal(health.ratio, 4 / 6, '垃圾行也拉高占比')
   assert.equal(health.avgEntryBytes, 59)
-  assert.equal(health.bytes, 1957)
   assert.equal(health.bytes, Buffer.byteLength(HUGE, 'utf8'))
   const byteWarning = health.warnings.find((w) => w.includes('倍'))
   assert.ok(byteWarning, `必须有"字节数远超条目内容"的那条预警：${JSON.stringify(health.warnings)}`)
-  assert.match(byteWarning, /1957 字节/, '要报真实字节数')
   assert.match(byteWarning, /2 条 × 平均 59 字节/, '要报条目内容基准（条目数 × 平均条目长度）')
   assert.match(byteWarning, /阈值 5 倍/, '要把 5 倍阈值说清楚，别让模型自己猜')
   // 两条预警 + 建议 = 3 行。
@@ -222,15 +226,16 @@ test('F. 膨胀档案：条目少、文件被撑大 → 触发第二条预警（
 })
 
 test('F2. 5 倍阈值不误伤：垃圾不多时只有污染预警，没有膨胀预警', () => {
+  // 两行短垃圾在首条目前（续行口径下条目间孤行会被豁免）。
   const borderline = [
+    '一行短垃圾，',
+    '第二行连成段。',
     '- [2026-11-13 12:50] 用户住在杭州，口味清淡。',
-    '一行短垃圾',
   ].join('\n')
   const health = fileHealth(borderline)
-  assert.equal(health.ratio, 0.5, '占比超阈值 → 污染预警照出')
-  assert.equal(health.bytes, 73)
+  assert.equal(health.ratio, 2 / 3, '占比超阈值 → 污染预警照出')
   assert.equal(health.avgEntryBytes, 57)
-  // 条目内容 57 字节 × 5 = 285 > 73 字节 → 不该报"被撑大"。
+  // 条目内容 57 字节 × 5 = 285 > 文件总字节 → 不该报"被撑大"。
   assert.equal(health.warnings.some((w) => w.includes('倍')), false, `不该误报膨胀：${JSON.stringify(health.warnings)}`)
   assert.equal(health.warnings.length, 2, '只有污染预警 + 建议')
 })
@@ -390,10 +395,18 @@ test('H3. 索引段没闭合时（缺 /索引 标记）后面的行仍按索引�
 })
 
 test('I. 阈值按档案类型分：核心 50% 才报，分类档案 30% 就报', () => {
-  // 构造 45% 非条目（9 条目 + 8 行垃圾 ≈ 47%），夹在 30% 与 50% 之间。
-  const lines = []
+  // 垃圾全放首条目之前（1.28.0 续行口径）：8 行垃圾 + 9 条目 = 8/17 ≈ 47%。
+  const lines = [
+    '第 0 段没有条目前缀的普通文字',
+    '第 0 段的第二行',
+    '第 1 段没有条目前缀的普通文字',
+    '第 1 段的第二行',
+    '第 2 段没有条目前缀的普通文字',
+    '第 2 段的第二行',
+    '第 3 段没有条目前缀的普通文字',
+    '第 3 段的第二行',
+  ]
   for (let i = 0; i < 9; i++) lines.push(`- [2026-11-13 1${i}:00] 条目内容第 ${i} 条`)
-  for (let i = 0; i < 8; i++) lines.push(`第 ${i} 段没有条目前缀的普通文字`)
   const raw = lines.join('\n')
   const core = fileHealth(raw, { isCore: true })
   const tree = fileHealth(raw)
@@ -407,22 +420,23 @@ test('I. 阈值按档案类型分：核心 50% 才报，分类档案 30% 就报'
 })
 
 test('I2. 阈值严格大于才报：分类档案 30% 边界不报，31% 才报', () => {
-  // 7 条目 + 3 行垃圾 = 30% 整，不报。
-  const at30 = []
-  for (let i = 0; i < 7; i++) at30.push(`- [2026-11-13 1${i}:00] 条目 ${i}`)
-  for (let i = 0; i < 3; i++) at30.push(`垃圾行 ${i}`)
+  // 垃圾全放首条目前（1.28.0 续行口径）：6 行垃圾 + 14 条目 = 6/20 = 30% 整，不报。
+  const at30 = [
+    '垃圾段 0 第一行',
+    '垃圾段 0 第二行',
+    '垃圾段 1 第一行',
+    '垃圾段 1 第二行',
+    '垃圾段 2 第一行',
+    '垃圾段 2 第二行',
+  ]
+  for (let i = 0; i < 14; i++) at30.push(`- [2026-11-13 1${String(i % 10)}:${String(i).padStart(2, '0')}] 条目 ${i}`)
   const h30 = fileHealth(at30.join('\n'))
   assert.equal(h30.ratio, 0.3, '30% 整')
   assert.equal(h30.warnings.length, 0, '正好 30% 不报（严格大于）')
   // 核心记忆同一份也不报。
   assert.equal(fileHealth(at30.join('\n'), { isCore: true }).warnings.length, 0)
-  // 6 条目 + 3 行垃圾 = 33% → 分类档案报，核心不报。
-  const over30 = [
-    ...at30.slice(0, 6),
-    '垃圾行 0',
-    '垃圾行 1',
-    '垃圾行 2',
-  ]
+  // 8/22≈36% → 分类档案报，核心不报。
+  const over30 = ['垃圾段 3 第一行', '垃圾段 3 第二行', ...at30]
   const h33 = fileHealth(over30.join('\n'))
   assert.ok(h33.ratio > 0.3, `应超过 30%，实际 ${h33.ratio}`)
   assert.ok(h33.warnings.some((w) => w.includes('非条目内容占')), '过 30% 分类档案要报')
@@ -434,20 +448,26 @@ test('I2. 阈值严格大于才报：分类档案 30% 边界不报，31% 才报'
 })
 
 test('I3. 核心记忆也不是无限宽容：超过 50% 照样报', () => {
-  const lines = ['- [2026-11-13 12:50] 一条真条目']
-  for (let i = 0; i < 4; i++) lines.push(`第 ${i} 段注入残留的普通文字`)
-  const health = fileHealth(lines.join('\n'), { isCore: true })
+  // 垃圾在首条目前（1.28.0 续行口径）：4 行垃圾 + 1 条目 = 4/5 = 80%。
+  const health = fileHealth([
+    '第 0 段注入残留的普通文字',
+    '第 0 段的第二行',
+    '第 1 段注入残留的普通文字',
+    '第 1 段的第二行',
+    '- [2026-11-13 12:50] 一条真条目',
+  ].join('\n'), { isCore: true })
   assert.equal(health.ratio, 0.8)
   assert.ok(health.warnings.some((w) => w.includes('非条目内容占')), '核心记忆 80% 非条目必须报')
   assert.match(health.warnings[0], /阈值 50%/)
 })
 
 test('J. 真垃圾场景仍要报：条目文件里塞 200 行正常文字', () => {
-  const entries = []
-  for (let i = 0; i < 20; i++) entries.push(`- [2026-11-13 12:${String(i).padStart(2, '0')}] 真条目第 ${i} 条`)
+  // 垃圾全放首条目前（1.28.0 续行口径）：200 行垃圾 + 20 条目。
   const junk = []
   for (let i = 0; i < 200; i++) junk.push(`这是批量注入进来的普通文字第 ${i} 段，没有条目前缀也没有时间戳。`)
-  const raw = [...entries, ...junk].join('\n')
+  const entries = []
+  for (let i = 0; i < 20; i++) entries.push(`- [2026-11-13 12:${String(i).padStart(2, '0')}] 真条目第 ${i} 条`)
+  const raw = [...junk, ...entries].join('\n')
   for (const options of [undefined, { isCore: true }]) {
     const health = fileHealth(raw, options)
     assert.equal(health.entries, 20)
@@ -504,10 +524,12 @@ test('L1. 灌进整段系统提示词 → 命中明确标记并带行号（不�
 })
 
 test('L2. fileHealth 把注入痕迹写成一条点名预警，且不改变非条目口径', () => {
+  // 注入残片在首条目前（1.28.0 续行口径下条目间的注入行会被豁免成疑似续行；
+  // 注入指纹预警本身独立于行分类，但 nonEntry 数字断言需要垃圾在 garbage 兜底区）。
   const raw = [
-    '- [2026-11-13 12:50] 用户住在杭州，口味清淡。',
     'Current runtime context',
     'Working directory: /sdcard/<测试工作目录>',
+    '- [2026-11-13 12:50] 用户住在杭州，口味清淡。',
     '- [2026-11-13 13:05] 约定：每周日晚上一起复盘。',
   ].join('\n')
   const health = fileHealth(raw)
@@ -517,7 +539,7 @@ test('L2. fileHealth 把注入痕迹写成一条点名预警，且不改变非�
   const injectedWarning = health.warnings.find((w) => w.includes('整段注入痕迹'))
   assert.ok(injectedWarning, '必须有一条点名注入痕迹的预警')
   assert.match(injectedWarning, /Current runtime context/, '预警里直接写出命中的标记')
-  assert.match(injectedWarning, /第 2 行/, '预警里带首个命中的行号')
+  assert.match(injectedWarning, /第 1 行/, '预警里带首个命中的行号')
   assert.match(injectedWarning, /不是"多行条目的续行"/, '明确区分"续行"与"真被灌进来了"')
 })
 
@@ -649,4 +671,100 @@ test('M4. rules 全文超 MAX_RULES_CHARS 截断并带提示（条目上限逻�
   } finally {
     for (const file of [core, rules]) rmSync(file, { force: true })
   }
+})
+
+/* ------------------------------------------------------------------ *
+ * N. 1.28.0 续行口径：条目后的非条目行判疑似续行，不再虚报污染
+ *
+ * 来历（2026-12-07 午间大整理）：12 个档案报"非条目占比超 30%"，12-03 全库
+ * 亲读坐实那些"非条目"全是 11-27 铁律前多行条目的正文续行——虚警没有行动价值。
+ * 新口径：条目行之后（允许隔空行）的非条目行判 'continuation' 单列计数，
+ * 不进 nonEntry 分子分母；clean 同口径不再想删真续行（11-28 误删 143 条的根）。
+ * ------------------------------------------------------------------ */
+test('N1. 多行条目（条目+2 续行+1 垃圾行）：垃圾 1 行、续行 2 行', () => {
+  const raw = [
+    '- [2026-11-13 12:50] 今天聊到了记忆库的整理思路。',
+    '  这一段是上一条的正文续行（带缩进的写法）。',
+    '这一段也是续行（11-27 铁律前的无缩进写法，真库 423/429 是这种）。',
+    '这一行在两条真条目之间孤立出现，谁都不是它的正文——但按一阶口径它也像续行，这里验证 garbage 兜底：',
+  ].join('\n')
+  // 上面的第 4 行紧跟续行（不是紧跟条目行），一阶口径仍判续行——真库数据支持：
+  // 429 个"疑似续行"里亲读无一例真垃圾。真正稳判垃圾的是首条目之前的行。
+  const health = fileHealth(raw)
+  assert.equal(health.entries, 1)
+  assert.equal(health.continuation, 3, '条目后的 3 行非条目全判疑似续行')
+  assert.equal(health.nonEntry, 0, '续行不算非条目')
+  assert.equal(health.ratio, 0, '分子分母都不含续行 → 占比 0，不再虚报污染')
+  assert.deepEqual(health.warnings, [], '多行条目 + 后续正文 = 健康档案，零预警')
+})
+
+test('N2. 垃圾在首条目之前：不被追溯豁免，照旧报污染（garbage 兜底）', () => {
+  const raw = [
+    '这是注入残片的第一行，文件开头没有任何条目。',
+    '这是注入残片的第二行。',
+    '- [2026-11-13 12:50] 第一条真条目。',
+    '条目后面的一行普通文字（这条按续行豁免）。',
+  ].join('\n')
+  const health = fileHealth(raw)
+  assert.equal(health.entries, 1)
+  assert.equal(health.continuation, 1, '条目后那行 = 疑似续行')
+  assert.equal(health.nonEntry, 2, '首条目前的 2 行 = 垃圾（不被末尾条目追溯豁免）')
+  assert.equal(health.ratio, 2 / 3)
+  assert.ok(health.warnings.some((w) => w.includes('非条目内容占')), '文件头部的注入残片照样要报')
+})
+
+test('N3. 空行不断续行（真库多行条目允许段内空行）：条目+空行+续行 → 全豁免', () => {
+  // 真库实测：空行一断续行就有 227 行被误判垃圾、虚警报不出来；空行不断 = 447 续行/7 垃圾。
+  const raw = [
+    '- [2026-12-01 19:07] 【DataPhin 全程经验】12 个模型从 0 推进。',
+    '',
+    '【分类归属判定法】表名 scm_rpt_bizstordayr……（隔了空行的正文续行）',
+    '',
+    '1. 500 根因坐实：API 直发用短码……（再隔一个空行，仍是同一条的正文）',
+    '- [2026-12-03 08:03] 下一条真条目。',
+  ].join('\n')
+  const health = fileHealth(raw)
+  assert.equal(health.entries, 2)
+  assert.equal(health.continuation, 2, '空行不重置续行状态')
+  assert.equal(health.nonEntry, 0)
+  assert.deepEqual(health.warnings, [], '带段内空行的多行条目不该报污染')
+})
+
+test('N4. 续行上限 32 行：超限的按垃圾处理（豁免不能无限传染）', () => {
+  const lines = ['- [2026-11-13 12:50] 一条条目']
+  for (let i = 0; i < 40; i++) lines.push(`续行第 ${i} 行`)
+  const health = fileHealth(lines.join('\n'))
+  assert.equal(health.entries, 1)
+  assert.equal(health.continuation, 32, '前 32 行算疑似续行')
+  assert.equal(health.nonEntry, 8, '超过上限的 8 行按垃圾（真垃圾段几十行起步，混进条目之间照样报）')
+})
+
+test('N5. 结构行重置续行状态：条目→引用→非条目行，那行算垃圾', () => {
+  const raw = [
+    '- [2026-11-13 12:50] 一条条目。',
+    '> 引用行（结构行）。',
+    '引用后面跟的一行普通文字——它不紧跟条目，不算续行。',
+    '- [2026-11-13 13:05] 下一条。',
+  ].join('\n')
+  const health = fileHealth(raw)
+  assert.equal(health.entries, 2)
+  assert.equal(health.nonEntry, 1, '结构行后的非条目行 = 垃圾（续行豁免宁可少放）')
+  assert.equal(health.continuation, 0)
+  assert.ok(health.warnings.some((w) => w.includes('非条目内容占')), '1/3 = 33% > 30% → 分类档案报')
+})
+
+test('N6. HEALTH_SCHEMA 带 continuation 字段且 tree/read 文案分列报"疑似续行 N / 疑似垃圾 M"', () => {
+  const { ctx, toolDefs } = fakeCtx()
+  apply(ctx)
+  const organize = toolDefs.find((def) => def.name === 'memory_organize')
+  const healthSchema = organize.output.schema.properties.health
+  assert.ok(Object.hasOwn(healthSchema.properties, 'continuation'), 'HEALTH_SCHEMA 要声明 continuation')
+  assert.ok(healthSchema.required.includes('continuation'), 'continuation 是必返字段')
+  const raw = [
+    '- [2026-11-13 12:50] 一条条目。',
+    '疑似续行一行。',
+  ].join('\n')
+  const health = fileHealth(raw)
+  assert.equal(health.continuation, 1)
+  assert.equal(health.nonEntry, 0)
 })
