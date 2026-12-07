@@ -25,9 +25,11 @@ aiyayi-launcher · 娅伊面板 —— 极轻量 DSH 引擎启动器（我们自
   8. HTTP 骨架         —— LauncherHandler / run()
 """
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -37,6 +39,7 @@ import sys
 import threading
 import time
 import time as _t   # vc20：模块级别名（页脚 svc/铺 标记用；既有函数内局部导入不受影响）
+import urllib.parse
 import urllib.request
 import zlib
 from html import escape as html_escape
@@ -2908,9 +2911,9 @@ body.view-console #viewDsh{display:none!important}
 </div>
 
 <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 12px">
-  <a class="btn ghost quick-tile" id="btnRead" href="aiyayi://read" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+  <a class="btn ghost quick-tile" id="btnRead" href="#" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🔊 朗读</span>
-    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">经引擎页外开 Chrome</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px" id="ttsTileState">edgeTTS 状态…</span>
   </a>
   <a class="btn ghost quick-tile" id="btnAdb" href="aiyayi://adb" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🛠 手机调试</span>
@@ -2927,6 +2930,21 @@ body.view-console #viewDsh{display:none!important}
 __MIG_TILE__
 </div>
 <p class="note" style="margin:0 0 12px;font-size:11px;color:#666">__TILE_NOTE__</p>
+
+<div class="card" id="ttsCard" style="display:none;border:1px solid #2a3550">
+  <h2>edgeTTS 服务管理 <span id="ttsBadge" style="color:#8a93a6;font-size:12px;font-weight:500">…</span></h2>
+  <p class="note" id="ttsDetail">检测中…</p>
+  <div class="actions" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+    <button id="btnTtsCheck" class="btn primary" style="padding:10px 6px">🔍 检测</button>
+    <button id="btnTtsRepair" class="btn" style="padding:10px 6px;background:#2b3b52;color:#e8eaed">🔧 修复（拉起）</button>
+    <button id="btnTtsInstall" class="btn" style="padding:10px 6px;background:#2b3b52;color:#e8eaed">📥 安装</button>
+  </div>
+  <p class="note" style="margin:8px 0 4px">外开朗读（原磁贴入口）：<a href="aiyayi://read" style="color:#5b9bd5">经引擎页外开 Chrome →</a></p>
+  <details style="margin-top:6px"><summary style="color:#8a93a6;font-size:11px;cursor:pointer">桥日志尾 30 行</summary>
+    <pre id="ttsLog" style="max-height:180px;overflow:auto;background:#0d1117;color:#9fb0c3;font-size:10px;padding:8px;border-radius:8px;white-space:pre-wrap;margin:6px 0 0">(空)</pre>
+  </details>
+  <p class="note" style="font-size:10px;margin-top:8px">红线：检测/拉起/安装只作用于 edgeTTS 桥（127.0.0.1:52123）；绝不杀已有实例，3080 引擎不掺和。</p>
+</div>
 
 <div class="card">
   <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
@@ -3016,6 +3034,9 @@ __MIG_TILE__
     <li><code>GET /api/migrate/status</code> — vc35：打包状态轮询（包路径/sha256/manifest 路径）</li>
     <li><code>GET/POST /api/config</code> — 读写配置（engine_cmd / instance_port / dsh_url / env_whitelist / remote_hosts）。⚠ remote_hosts.url 含远端 token，GET 会原样带出——面板仅 owner 本机使用，勿把该接口暴露给他人</li>
     <li><code>GET/POST /api/plugin/status·check·update</code> — 插件健康：查版本/查最新/后台更新（仅 dsh-aiyayi，先停实例再装再重启）</li>
+    <li><code>GET /api/tts/status</code> — edgeTTS 桥 52123 探活+合成试+能力位（磁贴「检测」同源）</li>
+    <li><code>POST /api/tts/repair</code> — edgeTTS 桥幂等拉起（仅自测面板；已健康=幂等返回，绝不杀实例）</li>
+    <li><code>POST /api/tts/install</code> — edgeTTS 桥脚本缺失时安装（pip edge-tts+内置副本拷入+自动拉起；仅自测面板）</li>
     <li><code>POST /api/exec</code> — 预留门，默认锁死（exec_enabled:false）</li>
     <li><code>GET /manifest.webmanifest · /sw.js · /icons/*</code> — PWA 支持</li>
   </ul>
@@ -3173,6 +3194,70 @@ $('btnEngineRestart').onclick = async () => {
   btn.disabled = false;
   try { await refresh(); } catch(e) {}
 };
+// ===== edgeTTS 服务管理卡（2026-12-07 朗读磁贴改造：检测/修复/安装）=====
+let ttsShown = false;
+function ttsApply(j){
+  const st = j.state;   // ok | degraded | down
+  const icon = st === 'ok' ? '🟢' : (st === 'degraded' ? '🟡' : '🔴');
+  const pidTxt = j.pid ? (' · pid=' + j.pid) : '';
+  const badge = $('ttsBadge');
+  badge.textContent = icon + (st === 'down' ? '未运行' : '合成' + (j.synth ? j.synth.verdict : '…')) + pidTxt;
+  badge.style.color = st === 'ok' ? '#6ecf8e' : (st === 'degraded' ? '#e0b341' : '#e07070');
+  const tile = $('ttsTileState');
+  if (tile) tile.textContent = icon + (st === 'ok' ? 'edgeTTS 运行中' + pidTxt : (st === 'degraded' ? 'edgeTTS 合成异常' : 'edgeTTS 未运行'));
+  const bits = ['端口 ' + j.port, '脚本 ' + (j.script_exists ? '在位' : '缺失'),
+                '探测 ' + (j.health.http_code || j.health.err || '无响应')];
+  if (j.synth) bits.push('合成试 ' + j.synth.verdict + '（' + j.synth.bytes + 'B/' + j.synth.ms + 'ms）');
+  if (st === 'down') bits.push('建议点「修复（拉起）」');
+  $('ttsDetail').textContent = bits.join(' · ');
+  // 按钮显隐=能力位驱动（can_repair/can_install 由后端按 SELF_MODE+脚本在位判定）
+  const rep = $('btnTtsRepair');
+  rep.disabled = !(j.can_repair && st === 'down');
+  rep.textContent = (st === 'down') ? (j.can_repair ? '🔧 修复（拉起）' : '🔧 修复（不可用）') : '🔧 运行中';
+  $('btnTtsInstall').style.display = j.can_install ? '' : 'none';
+  if (j.log_tail && j.log_tail.lines && j.log_tail.lines.length) $('ttsLog').textContent = j.log_tail.lines.join('\n');
+}
+async function ttsRefresh(){
+  try { ttsApply(await jfetch('/api/tts/status')); }
+  catch(e){
+    const badge = $('ttsBadge');
+    badge.textContent = '🔴 检测失败';
+    $('ttsDetail').textContent = '检测失败：' + e.message;
+  }
+}
+$('btnRead').onclick = (e) => {
+  e.preventDefault();   // 原深链入口保留在卡内「外开朗读」小链接（防功能回退，lead 已批）
+  ttsShown = !ttsShown;
+  $('ttsCard').style.display = ttsShown ? '' : 'none';
+  if (ttsShown) ttsRefresh();
+};
+$('btnTtsCheck').onclick = async () => {
+  const b = $('btnTtsCheck');
+  b.disabled = true; b.textContent = '检测中…';
+  try { await ttsRefresh(); } finally { b.disabled = false; b.textContent = '🔍 检测'; }
+};
+$('btnTtsRepair').onclick = async () => {
+  const b = $('btnTtsRepair');
+  b.disabled = true; b.textContent = '修复中…（拉起→5s 复验）';
+  try {
+    const j = await jfetch('/api/tts/repair', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    toast(j.message || '修复完成');
+  } catch(e){ alert('修复失败：' + e.message); }
+  b.textContent = '🔧 修复（拉起）';
+  await ttsRefresh();
+};
+$('btnTtsInstall').onclick = async () => {
+  const b = $('btnTtsInstall');
+  if (!confirm('安装 = edge-tts pip 包核验 + 内置副本拷入脚本 + 自动拉起。继续？')) return;
+  b.disabled = true; b.textContent = '安装中…';
+  try {
+    const j = await jfetch('/api/tts/install', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    toast(j.message || '安装完成');
+  } catch(e){ alert('安装失败：' + e.message); }
+  b.textContent = '📥 安装';
+  await ttsRefresh();
+};
+ttsRefresh();   // 进控制台先刷磁贴状态行（卡片默认收起）
 $('btnDsh').onclick = async (e) => {
   e.preventDefault();
   if (!instRunning) { toast('实例未运行：先「启动实例」再打开'); return; }   // 置灰拦截保留
@@ -3404,7 +3489,9 @@ async function tabActivate(id){
     f.src = t.url; f.title = t.name; f.setAttribute('referrerpolicy', 'no-referrer');
     // vc20：剪贴板权限委托——iframe 嵌套形态下 3090 聊天页代码块复制按钮无声失败，
     // 顶层页面必须显式授权 clipboard-write/read（Chrome 直开正常/iframe 坏的根因）。
-    f.setAttribute('allow', 'clipboard-write; clipboard-read');
+    // vc35：补 microphone——跨源 iframe 的 getUserMedia({audio:true}) 被 permissions
+    // policy 拦（CDP 实测 perm=prompt/gum NotAllowedError），仅 APP 侧授权不够。
+    f.setAttribute('allow', 'clipboard-write; clipboard-read; microphone');
     f.style.display = 'none';   // vc15 钉⑥：入池即藏，激活前绝不露头（防叠显泄漏）
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
   }
@@ -3874,6 +3961,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_env_health())
             elif path == "/api/env/version":
                 self._send_json(api_env_version())
+            elif path == "/api/tts/status":
+                self._send_json(api_tts_status())
             elif path == "/api/config":
                 self._send_json(api_config_get())
             elif path == "/manifest.webmanifest":
@@ -3899,6 +3988,10 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_stop(self))
             elif path == "/api/engine/restart":
                 self._send_json(api_engine_restart(self))
+            elif path == "/api/tts/repair":
+                self._send_json(api_tts_repair(self._read_body_json()))
+            elif path == "/api/tts/install":
+                self._send_json(api_tts_install(self._read_body_json()))
             elif path == "/api/exec":
                 self._send_json(api_exec(self._read_body_json()))
             elif path == "/api/runtime_announce":
@@ -3987,6 +4080,198 @@ def _tts_bridge_bootstrap():
         print("[aiyayi-launcher] TTS 桥自举：已后台拉起（/health 稍后可用）", flush=True)
     except Exception as _tts_exc:
         print("[aiyayi-launcher] TTS 桥自举失败（不挡启动）: %s" % _tts_exc, flush=True)
+
+
+# ======================================================================
+# 5.10 edgeTTS 服务管理卡（朗读磁贴改造，2026-12-07）：检测 / 修复（拉起）/ 安装
+#      三按钮 + 状态行。设计口径（lead 已批）：
+#      - 探活 GET 127.0.0.1:52123/health 谁起都能探（面板后端代理，前端不跨域直连）；
+#      - 拉起只在脚本同 proot 的面板侧执行（脚本 /root/workspace/edge_tts_server_stream.py）；
+#      - 幂等锁 vc32 口径：修复中重复触发拒绝（_TTS_REPAIR_STATE.busy，90s 兜底自清）；
+#      - 红线一致性：面板绝不操作 3080 引擎；对 52123 只做本文档定义的检测/拉起/安装，
+#        绝不杀已有实例（修复=仅拉起，健康实例时直接幂等返回）。
+# ======================================================================
+
+TTS_BRIDGE_PORT = 52123
+TTS_BRIDGE_HEALTH = "http://127.0.0.1:%d/health" % TTS_BRIDGE_PORT
+TTS_BRIDGE_TEST_URL = ("http://127.0.0.1:%d/tts?text=" % TTS_BRIDGE_PORT
+                       + urllib.parse.quote("测试"))
+TTS_INSTALL_SRC = "/sdcard/1/dsh/src/yiyi-selftest/panel-copy/assets/rootfs/edge_tts_server_stream.py"
+TTS_INSTALL_SRC_BAK = "/sdcard/1/dsh/src/yiyi-selftest/build-verify-backport/assets/rootfs/edge_tts_server_stream.py"
+_TTS_REPAIR_LOCK = threading.Lock()
+_TTS_REPAIR_STATE = {"busy": False, "ts": 0}
+_TTS_INSTALL_LOCK = threading.Lock()
+
+
+def _tts_bridge_probe(timeout=2.0):
+    """探测 TTS 桥 52123：返回 {"up": bool, "http_code": str|None, "err": str|None}。"""
+    try:
+        with urllib.request.urlopen(TTS_BRIDGE_HEALTH, timeout=timeout) as r:
+            return {"up": r.status == 200, "http_code": str(r.status), "err": None}
+    except urllib.error.HTTPError as e:
+        return {"up": False, "http_code": str(e.code), "err": str(e)[:80]}
+    except Exception as e:
+        return {"up": False, "http_code": None, "err": str(e)[:80]}
+
+
+def _tts_bridge_pid_alive():
+    """从桥自写的 pid 文件读 PID 并验活（os.kill 0 探测，不真杀）。"""
+    try:
+        pid = int(open("/root/workspace/edge_tts_server_stream.pid").read().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
+def _tts_bridge_log_tail(n=30):
+    """读桥日志尾 n 行（out 优先，log 兜底），单行截 200 字防刷屏。"""
+    for path in (TTS_BRIDGE_OUT, "/root/workspace/edge_tts_server_stream.log"):
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                continue
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 16384))
+                lines = [ln[:200] for ln in f.read().decode("utf-8", "replace").splitlines()[-n:]]
+                return {"path": path, "lines": lines}
+        except Exception:
+            continue
+    return {"path": None, "lines": []}
+
+
+def api_tts_status():
+    """GET /api/tts/status：探活 + 合成试 + 脚本在位 + 能力位（前端按钮显隐依据）。
+    合成试：GET /tts?text=测试，200 且 body 非空=合成正常；200 空 body=服务在合成坏。"""
+    probe = _tts_bridge_probe()
+    script_ok = os.path.isfile(TTS_BRIDGE_SCRIPT)
+    res = {"ok": True, "port": TTS_BRIDGE_PORT, "health": probe,
+           "script_exists": script_ok,
+           "script_path": TTS_BRIDGE_SCRIPT,
+           "pid": _tts_bridge_pid_alive(),
+           "can_repair": bool(SELF_MODE and script_ok),
+           "can_install": bool(SELF_MODE and not script_ok),
+           "mode": "self" if SELF_MODE else "prod"}
+    if probe["up"]:
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(TTS_BRIDGE_TEST_URL, timeout=15) as r:
+                body = r.read()
+                ms = int((time.time() - t0) * 1000)
+                mp3 = (len(body) >= 2 and body[0] == 0xFF and (body[1] & 0xE0) == 0xE0) or body[:3] == b"ID3"
+                res["synth"] = {"ok": bool(body) and (mp3 or r.status == 200 and body),
+                                "bytes": len(body), "ms": ms,
+                                "verdict": "正常" if (body and mp3) else ("响应空体" if not body else "响应非 MP3 头")}
+        except Exception as e:
+            res["synth"] = {"ok": False, "bytes": 0, "ms": int((time.time() - t0) * 1000),
+                            "verdict": "合成试失败: " + str(e)[:60]}
+        res["state"] = "ok" if res["synth"]["ok"] else "degraded"
+        res["message"] = "运行中 · 合成" + (res["synth"]["verdict"])
+    else:
+        res["synth"] = {"ok": False, "bytes": 0, "ms": 0, "verdict": "未运行"}
+        res["state"] = "down"
+        res["message"] = "未运行（%s）" % (probe["err"] or ("HTTP " + probe["http_code"] if probe["http_code"] else "无响应"))
+    res["log_tail"] = _tts_bridge_log_tail(30)
+    return res
+
+
+def api_tts_repair(body=None):
+    """POST /api/tts/repair：幂等拉起 TTS 桥（vc32 口径：锁内 busy 拒绝重入）。
+    已健康=幂等返回不重启；脚本缺失=引导走 /api/tts/install；拉起后 sleep 5 /health 复验，
+    失败回执带日志尾 30 行。仅 SELF_MODE（脚本同 proot 的面板侧）——生产壳提示去自测面板。"""
+    with _TTS_REPAIR_LOCK:
+        if _TTS_REPAIR_STATE["busy"]:
+            return {"ok": False, "busy": True,
+                    "error": "修复进行中（%d 秒前触发），拒绝重复触发" % int(time.time() - _TTS_REPAIR_STATE["ts"])}
+        _TTS_REPAIR_STATE["busy"] = True
+        _TTS_REPAIR_STATE["ts"] = time.time()
+    try:
+        if not SELF_MODE:
+            return {"ok": False, "self_mode": False,
+                    "error": "本面板 proot 内无 TTS 脚本（拉起只能在与脚本同 proot 的自测面板执行）——"
+                             "请到自测面板（3093）操作，或让娅依经工具修复"}
+        probe = _tts_bridge_probe()
+        if probe["up"]:
+            return {"ok": True, "already_running": True, "pid": _tts_bridge_pid_alive(),
+                    "message": "TTS 桥已在运行（幂等：无需修复）"}
+        if not os.path.isfile(TTS_BRIDGE_SCRIPT):
+            return {"ok": False, "error": "脚本缺失 %s——先点「安装」" % TTS_BRIDGE_SCRIPT}
+        try:
+            with open(TTS_BRIDGE_SENTINEL, "a"):
+                os.utime(TTS_BRIDGE_SENTINEL, None)
+        except OSError:
+            pass
+        outf = open(TTS_BRIDGE_OUT, "a", encoding="utf-8", errors="replace")
+        subprocess.Popen(["/usr/local/bin/python3", TTS_BRIDGE_SCRIPT],
+                         cwd=os.path.dirname(TTS_BRIDGE_SCRIPT),
+                         stdin=subprocess.DEVNULL, stdout=outf, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+        outf.close()  # 子进程已 dup 描述符，父侧即关不妨碍其写
+        print("[aiyayi-launcher] TTS 磁贴修复：已后台拉起，5s 后复验", flush=True)
+        time.sleep(5)
+        probe2 = _tts_bridge_probe()
+        pid = _tts_bridge_pid_alive()
+        if probe2["up"]:
+            return {"ok": True, "repaired": True, "pid": pid,
+                    "message": "已拉起并复验健康（%s）" % ("pid=%s" % pid if pid else "pid 文件未落")}
+        return {"ok": False, "repaired": False, "pid": pid,
+                "error": "拉起后 5s 复验仍失败（%s）" % (probe2["err"] or "HTTP " + (probe2["http_code"] or "?")),
+                "log_tail": _tts_bridge_log_tail(30)}
+    finally:
+        _TTS_REPAIR_STATE["busy"] = False
+
+
+def api_tts_install(body=None):
+    """POST /api/tts/install：脚本缺失时安装（仅 SELF_MODE）。
+    三步：①pip 缺则装 edge-tts（/usr/local/bin/python3 -m pip，npmmirror 同侧网络）；
+    ②脚本本体从 yiyi-selftest 仓内置副本拷入（md5 与现役一致=已核实正本，不猜 URL）；
+    ③自动触发修复（幂等复用 api_tts_repair）。已存在=幂等返回。"""
+    with _TTS_INSTALL_LOCK:
+        if not SELF_MODE:
+            return {"ok": False, "error": "安装仅自测面板（脚本同 proot）支持——生产壳请让娅依经工具修复"}
+        if os.path.isfile(TTS_BRIDGE_SCRIPT):
+            return {"ok": True, "already_installed": True,
+                    "message": "脚本已在位（幂等：无需安装）——可直接点「检测」或「修复」"}
+        steps = []
+        # ① edge-tts pip 包
+        try:
+            r = subprocess.run(["/usr/local/bin/python3", "-c", "import edge_tts"],
+                               capture_output=True, timeout=20)
+            if r.returncode == 0:
+                steps.append({"step": "pip edge-tts", "ok": True, "note": "已安装（跳过）"})
+            else:
+                r2 = subprocess.run(["/usr/local/bin/python3", "-m", "pip", "install", "edge-tts"],
+                                    capture_output=True, timeout=120)
+                steps.append({"step": "pip edge-tts", "ok": r2.returncode == 0,
+                              "note": (r2.stdout or r2.stderr)[-200:].decode("utf-8", "replace")})
+                if r2.returncode != 0:
+                    return {"ok": False, "error": "pip 安装 edge-tts 失败", "steps": steps}
+        except Exception as e:
+            return {"ok": False, "error": "pip 检查/安装异常: %s" % str(e)[:120], "steps": steps}
+        # ② 脚本本体（内置副本，md5 已核实）
+        src = TTS_INSTALL_SRC if os.path.isfile(TTS_INSTALL_SRC) else TTS_INSTALL_SRC_BAK
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": "安装源待定（内置副本不可达：%s）" % TTS_INSTALL_SRC,
+                    "steps": steps}
+        try:
+            shutil.copyfile(src, TTS_BRIDGE_SCRIPT)
+            os.chmod(TTS_BRIDGE_SCRIPT, 0o751)
+            same = hashlib.md5(open(src, "rb").read()).hexdigest() == \
+                   hashlib.md5(open(TTS_BRIDGE_SCRIPT, "rb").read()).hexdigest()
+            steps.append({"step": "脚本拷入", "ok": same,
+                          "note": "%s → %s（md5 一致=%s）" % (src, TTS_BRIDGE_SCRIPT, same)})
+            if not same:
+                return {"ok": False, "error": "拷入后 md5 不一致（异常，已保留文件待人工核）", "steps": steps}
+        except Exception as e:
+            return {"ok": False, "error": "脚本拷入失败: %s" % str(e)[:120], "steps": steps}
+        # ③ 自动修复（幂等复用：内部已锁，注意 busy 锁此时已释放）
+        rep = api_tts_repair({})
+        steps.append({"step": "自动拉起", "ok": bool(rep.get("ok")), "note": rep.get("message") or rep.get("error")})
+        return {"ok": bool(rep.get("ok")), "installed": True,
+                "message": ("安装完成：" if rep.get("ok") else "安装完成但拉起失败：")
+                           + (rep.get("message") or rep.get("error") or ""),
+                "steps": steps}
 
 
 def run():

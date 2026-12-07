@@ -25,9 +25,11 @@ aiyayi-launcher · 娅伊面板 —— 极轻量 DSH 引擎启动器（我们自
   8. HTTP 骨架         —— LauncherHandler / run()
 """
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -37,6 +39,7 @@ import sys
 import threading
 import time
 import time as _t   # vc20：模块级别名（页脚 svc/铺 标记用；既有函数内局部导入不受影响）
+import urllib.parse
 import urllib.request
 import zlib
 from html import escape as html_escape
@@ -2794,7 +2797,7 @@ body.view-console #viewDsh{display:none}
 <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 12px">
   <a class="btn ghost quick-tile" id="btnRead" href="aiyayi://read" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🔊 朗读</span>
-    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">经引擎页外开 Chrome</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px" id="ttsTileState">edgeTTS 状态…</span>
   </a>
   <a class="btn ghost quick-tile" id="btnAdb" href="aiyayi://adb" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🛠 手机调试</span>
@@ -2896,6 +2899,7 @@ __MIG_TILE__
     <li><code>GET /api/migrate/status</code> — vc35：打包状态轮询（包路径/sha256/manifest 路径）</li>
     <li><code>GET/POST /api/config</code> — 读写配置（engine_cmd / instance_port / dsh_url / env_whitelist / remote_hosts）。⚠ remote_hosts.url 含远端 token，GET 会原样带出——面板仅 owner 本机使用，勿把该接口暴露给他人</li>
     <li><code>GET/POST /api/plugin/status·check·update</code> — 插件健康：查版本/查最新/后台更新（仅 dsh-aiyayi，先停实例再装再重启）</li>
+    <li><code>GET /api/tts/status</code> — edgeTTS 桥 52123 探活+合成试（生产壳只读展示；拉起/安装归自测面板 3093）</li>
     <li><code>POST /api/exec</code> — 预留门，默认锁死（exec_enabled:false）</li>
     <li><code>GET /manifest.webmanifest · /sw.js · /icons/*</code> — PWA 支持</li>
   </ul>
@@ -3088,6 +3092,17 @@ $('btnStop').onclick = () => {
   if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
   act('/api/stop');
 };
+// ===== edgeTTS 状态副行（2026-12-07 生产壳口径：只读展示；磁贴深链 aiyayi://read 原样保留）=====
+async function ttsTileRefresh(){
+  const el = $('ttsTileState');
+  if (!el) return;
+  try {
+    const j = await jfetch('/api/tts/status');
+    const icon = j.state === 'ok' ? '🟢' : (j.state === 'degraded' ? '🟡' : '🔴');
+    el.textContent = icon + (j.state === 'ok' ? ('edgeTTS 运行中' + (j.pid ? ' · pid=' + j.pid : '')) : (j.state === 'degraded' ? 'edgeTTS 合成异常' : 'edgeTTS 未运行（修复→自测面板 3093）'));
+  } catch(e){ el.textContent = 'edgeTTS 状态获取失败'; }
+}
+ttsTileRefresh();
 $('btnDsh').onclick = async (e) => {
   e.preventDefault();
   if (!instRunning) { toast('实例未运行：先「启动实例」再打开'); return; }   // 置灰拦截保留
@@ -3269,7 +3284,9 @@ async function tabActivate(id){
     f.src = t.url; f.title = t.name; f.setAttribute('referrerpolicy', 'no-referrer');
     // vc20：剪贴板权限委托——iframe 嵌套形态下 3090 聊天页代码块复制按钮无声失败，
     // 顶层页面必须显式授权 clipboard-write/read（Chrome 直开正常/iframe 坏的根因）。
-    f.setAttribute('allow', 'clipboard-write; clipboard-read');
+    // vc35：补 microphone——跨源 iframe 的 getUserMedia({audio:true}) 被 permissions
+    // policy 拦（CDP 实测 perm=prompt/gum NotAllowedError），仅 APP 侧授权不够。
+    f.setAttribute('allow', 'clipboard-write; clipboard-read; microphone');
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
   }
   Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
@@ -3656,6 +3673,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_env_health())
             elif path == "/api/env/version":
                 self._send_json(api_env_version())
+            elif path == "/api/tts/status":
+                self._send_json(api_tts_status())
             elif path == "/api/config":
                 self._send_json(api_config_get())
             elif path == "/manifest.webmanifest":
@@ -3771,6 +3790,59 @@ def _tts_bridge_bootstrap():
         print("[aiyayi-launcher] TTS 桥自举：已后台拉起（/health 稍后可用）", flush=True)
     except Exception as _tts_exc:
         print("[aiyayi-launcher] TTS 桥自举失败（不挡启动）: %s" % _tts_exc, flush=True)
+
+
+# ======================================================================
+# 5.10 edgeTTS 状态端点（2026-12-07 朗读磁贴改造，生产壳口径）：
+#      生产面板 proot 与 TTS 脚本不同 proot（脚本在自测侧 /root/workspace）——
+#      本端点只做探活+合成试+能力位（谁起都能探），拉起/安装仅自测面板支持
+#      （can_repair/can_install 恒 false，SELF_MODE 守卫双保险）。前端只上状态。
+# ======================================================================
+
+TTS_BRIDGE_PORT = 52123
+TTS_BRIDGE_HEALTH = "http://127.0.0.1:%d/health" % TTS_BRIDGE_PORT
+TTS_BRIDGE_TEST_URL = ("http://127.0.0.1:%d/tts?text=" % TTS_BRIDGE_PORT
+                       + urllib.parse.quote("测试"))
+
+
+def _tts_bridge_probe(timeout=2.0):
+    """探测 TTS 桥 52123：返回 {"up": bool, "http_code": str|None, "err": str|None}。"""
+    try:
+        with urllib.request.urlopen(TTS_BRIDGE_HEALTH, timeout=timeout) as r:
+            return {"up": r.status == 200, "http_code": str(r.status), "err": None}
+    except urllib.error.HTTPError as e:
+        return {"up": False, "http_code": str(e.code), "err": str(e)[:80]}
+    except Exception as e:
+        return {"up": False, "http_code": None, "err": str(e)[:80]}
+
+
+def api_tts_status():
+    """GET /api/tts/status：探活 + 合成试 + 能力位（生产壳：只展示，不可修复/安装）。"""
+    probe = _tts_bridge_probe()
+    script_ok = os.path.isfile("/root/workspace/edge_tts_server_stream.py")
+    res = {"ok": True, "port": TTS_BRIDGE_PORT, "health": probe,
+           "script_exists": script_ok, "pid": None,
+           "can_repair": False, "can_install": False, "mode": "prod"}
+    if probe["up"]:
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(TTS_BRIDGE_TEST_URL, timeout=15) as r:
+                body = r.read()
+                ms = int((time.time() - t0) * 1000)
+                mp3 = (len(body) >= 2 and body[0] == 0xFF and (body[1] & 0xE0) == 0xE0) or body[:3] == b"ID3"
+                res["synth"] = {"ok": bool(body) and (mp3 or r.status == 200 and body),
+                                "bytes": len(body), "ms": ms,
+                                "verdict": "正常" if (body and mp3) else ("响应空体" if not body else "响应非 MP3 头")}
+        except Exception as e:
+            res["synth"] = {"ok": False, "bytes": 0, "ms": int((time.time() - t0) * 1000),
+                            "verdict": "合成试失败: " + str(e)[:60]}
+        res["state"] = "ok" if res["synth"]["ok"] else "degraded"
+        res["message"] = "运行中 · 合成" + (res["synth"]["verdict"])
+    else:
+        res["synth"] = {"ok": False, "bytes": 0, "ms": 0, "verdict": "未运行"}
+        res["state"] = "down"
+        res["message"] = "未运行（拉起请到自测面板 3093，或让娅依经工具修复）"
+    return res
 
 
 def run():
