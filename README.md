@@ -35,7 +35,7 @@
 - **安装（指定精确版本）**：在 DSH 的 profile 目录（如 `~\.dsh\profiles\desktop\`）执行 `pnpm add dsh-aiyayi@<精确版本>`，装到 `profiles\<name>\node_modules\dsh-aiyayi`。
 - **便捷方式**：`dsh plugin add dsh-aiyayi`。npm 包主页：<https://www.npmjs.com/package/dsh-aiyayi>。
 - **启用**：GUI 新建会话 → agent preset 选「**阿依娅伊**」（详见下节「使用」）。
-- **生效提示**：升级或改动包内文件后要**重启 DSH** 才生效（patchReload 不拾取 bundle 内变化，见坑 #13、坑 #37）；她有活跃会话时 remove/install 会报 restart-required，先关会话或直接重启（坑 #8）；搬迁记忆后同理要重启（见「记忆路径与迁移」）。**重启后 WebView 必须硬刷新**：页面 boot 清单按内容哈希（rev）引用插件 client bundle，引擎重启后旧 rev 即被拒（immutable 设计，旧 rev 404）——拿着旧清单的页面 boot 卡死，症状是"重启完发不出消息"（2026-12-05 实锤）。所以"重启完页面发不出消息"的第一排查动作是**硬刷新页面**，不是回滚代码。
+- **生效提示（机制两分，2026-12-08 查实口径）**：①插件 **lib 主代码**（含 own-tools 的 memory_organize 这类静态注册实现）——dev-link 下软链与源码仓盘上同源（md5 可验），但运行进程按真实路径在 ESM 启动时求值一次并缓存，**改后需重启引擎**才生效（patchReload 不拾取，见坑 #13、坑 #37；2026-12-08 手机 3092 实测：装位 lib/index.js 与 src 仓 md5/mtime 全同，旧进程照旧跑旧模块）；②**dsh.client 声明的 client 侧插件**（apps/web-plugin 类）——client-modules 动态扫描（fs.watchFile → 图重排），**落盘即被运行中进程编入 bundle，零重启生效**（同日 3092 实测：aiyayi-remote-jump rev=bb02435 落盘即入 bundle）。她有活跃会话时 remove/install 会报 restart-required，先关会话或直接重启（坑 #8）；搬迁记忆后同理要重启（见「记忆路径与迁移」）。**重启后 WebView 必须硬刷新**：页面 boot 清单按内容哈希（rev）引用插件 client bundle，引擎重启后旧 rev 即被拒（immutable 设计，旧 rev 404）——拿着旧清单的页面 boot 卡死，症状是"重启完发不出消息"（2026-12-05 实锤）。所以"重启完页面发不出消息"的第一排查动作是**硬刷新页面**，不是回滚代码。
 - 安装 bundle 会执行宿主侧代码，DSH 会要求 Full access 或批准。
 
 ## 使用

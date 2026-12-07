@@ -791,6 +791,42 @@ seed()
 }
 
 /* ================================================================== *
+ * 8d. 返修一（2026-12-08：check-docs 两层假阳性修复）
+ * ================================================================== */
+console.log('\n=== 8d. 返修一：截断前缀试探 / ambiguous / 设备标记 deviceLocal ===')
+seed()
+{
+  const target = join(root, 'memories', '事情', '经验.md')
+  mkdirSync(join(root, 'docs'), { recursive: true })
+  // 假阳性一①：真文档名含空格（docs twins 样本甲.md / docs twins 样本乙.md），
+  // 条目引用被 DOCS_REF_RE 截成 docs/docs —— 前缀试探多命中 → ambiguous（不算死链）
+  writeFileSync(join(root, 'docs', 'docs twins 样本甲.md'), '甲', 'utf8')
+  writeFileSync(join(root, 'docs', 'docs twins 样本乙.md'), '乙', 'utf8')
+  // 假阳性一①：唯一命中 → 存活给全名
+  writeFileSync(join(root, 'docs', '唯一收口文档 20261208.md'), '唯', 'utf8')
+  // 死链对照：无前缀命中
+  writeFileSync(target, [
+    '- [2026-12-08 01:10] 甲乙两条（详见 docs/docs）。',
+    '- [2026-12-08 01:11] 唯一这条（详见 docs/唯一收口文档）。',
+    '- [2026-12-08 01:12] 真死链这条（详见 docs/彻底不存在的文档xyz.md）。',
+    '- [2026-12-08 01:13] 【单位机】收口的（详见 docs/单位机本地文档.md）。',
+  ].join('\n'), 'utf8')
+  const result = await call({ action: 'check-docs', path: '事情/经验' })
+  const byRef = (ref) => result.refs.find((r) => r.ref === ref)
+  check('返修① 多命中 → ambiguous:true 且不进 deadRefs', byRef('docs/docs')?.ambiguous === true && result.deadRefs.every((d) => d.ref !== 'docs/docs'), JSON.stringify(byRef('docs/docs')))
+  check('返修① ambiguous 列候选全名（两个 twins 样本）', byRef('docs/docs')?.candidates.length === 2 && byRef('docs/docs').candidates.some((c) => c.includes('样本甲')) && byRef('docs/docs').candidates.some((c) => c.includes('样本乙')), JSON.stringify(byRef('docs/docs')?.candidates))
+  check('返修① 唯一前缀命中 → 算存活且 resolvedPath 给全名', byRef('docs/唯一收口文档')?.exists === true && byRef('docs/唯一收口文档').resolvedPath.includes('唯一收口文档 20261208.md'), JSON.stringify(byRef('docs/唯一收口文档')))
+  check('返修① 真死链照旧报（前缀无命中不误救）', byRef('docs/彻底不存在的文档xyz.md')?.dead === true && result.deadRefs.some((d) => d.ref === 'docs/彻底不存在的文档xyz.md'), JSON.stringify(result.deadRefs))
+  check('返修② 【单位机】条目死链改判 deviceLocal 且不进 deadRefs', byRef('docs/单位机本地文档.md')?.deviceLocal === true && byRef('docs/单位机本地文档.md').device === '单位机' && result.deadRefs.every((d) => d.ref !== 'docs/单位机本地文档.md'), JSON.stringify(byRef('docs/单位机本地文档.md')))
+  check('返修② deviceLocalRefs 单独分流', result.deviceLocalRefs.length === 1 && result.deviceLocalRefs[0].ref === 'docs/单位机本地文档.md' && result.deviceLocalRefs[0].device === '单位机', JSON.stringify(result.deviceLocalRefs))
+  check('返修② 无设备标记的真死链不进 deviceLocalRefs', !result.deviceLocalRefs.some((d) => d.ref === 'docs/彻底不存在的文档xyz.md'), JSON.stringify(result.deviceLocalRefs.map((d) => d.ref)))
+  check('返修 detail 三类分流计数齐全', /死链 1 处、他机本地 1 处、截断待定 1 处/.test(result.detail), result.detail.split('\n')[0])
+  check('返修 detail ambiguous 带 ? 行与候选', /\? 事情\/经验 第 1 行｜docs\/docs（截断？候选：/.test(result.detail), result.detail)
+  check('返修 detail deviceLocal 带 ⊙ 行与不算丢失说明', /⊙ .*docs\/单位机本地文档\.md（【单位机】本地 docs，本机两类根无此件——不算丢失）/.test(result.detail), result.detail)
+  checkShape('返修 check-docs 返回形状过宿主校验', result)
+}
+
+/* ================================================================== *
  * 9. 收尾
  * ================================================================== */
 console.log('\n=== 9. 收尾 ===')
