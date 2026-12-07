@@ -1810,12 +1810,12 @@ def _plugin_worker(target):
         # 2. pnpm add 定版（v10 ignored-builds 坑：exit 1 但可能已装好；重跑幂等确认）
         _plugin_set(step="pnpm add dsh-aiyayi@" + target)
         r1 = subprocess.run(["pnpm", "add", "dsh-aiyayi@" + target, "--registry",
-                             "https://registry.npmmirror.com"],
+                             "https://registry.npmjs.org"],
                             cwd=profile, capture_output=True, text=True, timeout=300)
         v_after = _plugin_local_version()
         if v_after != target:
             r2 = subprocess.run(["pnpm", "add", "dsh-aiyayi@" + target, "--registry",
-                                 "https://registry.npmmirror.com"],
+                                 "https://registry.npmjs.org"],
                                 cwd=profile, capture_output=True, text=True, timeout=300)
             v_after = _plugin_local_version()
             if v_after != target:
@@ -1859,10 +1859,17 @@ def api_plugin_status():
 def api_plugin_check():
     local = _plugin_local_version()
     try:
-        r = subprocess.run(["npm", "view", "dsh-aiyayi", "version",
-                            "--registry=https://registry.npmmirror.com"],
-                           capture_output=True, text=True, timeout=30)
-        latest = (r.stdout or "").strip()
+        # 2026-12-07 弃镜像直连官方 registry；官方失败（网络抖动/DNS）重试一次。
+        try:
+            r = subprocess.run(["npm", "view", "dsh-aiyayi", "version",
+                                "--registry=https://registry.npmjs.org"],
+                               capture_output=True, text=True, timeout=30)
+            latest = (r.stdout or "").strip()
+        except Exception:
+            r = subprocess.run(["npm", "view", "dsh-aiyayi", "version",
+                                "--registry=https://registry.npmjs.org"],
+                               capture_output=True, text=True, timeout=30)
+            latest = (r.stdout or "").strip()
     except Exception as exc:
         latest = ""
         err = str(exc)
@@ -1897,14 +1904,14 @@ ENGINE_STATE = {"phase": "idle", "step": "", "error": None,
 
 # ======================================================================
 # vc56 ①【真升级通道·线上源】引擎 npm 对比 + rootfs 整包源探测（只查不动）。
-# 李浩定案：引擎/rootfs 资产可从线上源升级——引擎走 npmmirror 现场装（版本永远最新），
-# rootfs 整包上 gitee Release。面板职责=真对比+深链引导；升级执行件=APP 侧
+# 李浩定案（2026-12-07 更新）：查询/装包全链弃镜像直连官方 registry.npmjs.org（两包都小，
+# 官方直连实测可用），失败自动重试一次、不做镜像回退。rootfs 整包上 gitee Release。面板职责=真对比+深链引导；升级执行件=APP 侧
 # （aiyayi://engine-npm-upgrade / aiyayi://env-upgrade），vc53「面板 proot 零引擎
 # 动作」边界不破。engines 检查内建（李浩 2026-11-30 追加）：最新版 node 要求不满足
 # 盘上 node 时绝不引导升级（升到起不来的版本=事故）。
 # ======================================================================
 
-NPM_REGISTRY = "https://registry.npmmirror.com"
+NPM_REGISTRY = "https://registry.npmjs.org"
 GITEE_OWNER = "BayiHY"
 GITEE_REPO = "dsh-aiyayi"
 GITEE_ASSET_RE = re.compile(r'^aiyayi-rootfs-(.+)\.tar\.xz$', re.I)
@@ -2017,7 +2024,7 @@ def _read_gitee_key():
 
 
 def _npm_latest_compare():
-    """vc56 ①：npm 通道真对比（只查 npmmirror，零动作）。
+    """vc56 ①：npm 通道真对比（只查官方 registry，零动作）。
     返回 {ok, local, latest, engines, node, node_ok, upgrade_pending, blocked,
           target, deep_link}。engines 检查：最新版要求不满足盘上 node → blocked
     （不硬给降级方案——拦截即如实，等整包升级带来新 node）。"""
@@ -2032,15 +2039,21 @@ def _npm_latest_compare():
     latest, engines_node = None, None
     try:
         import urllib.request as _ur
-        req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/latest",
-                          headers={"User-Agent": "aiyayi-launcher-vc56"})
-        with _ur.urlopen(req, timeout=15) as f:
-            d = json.loads(f.read().decode("utf-8"))
+        # 2026-12-07 弃镜像直连官方 registry；官方失败（网络抖动/DNS）重试一次。
+        def _fetch_latest():
+            req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/latest",
+                              headers={"User-Agent": "aiyayi-launcher-vc56"})
+            with _ur.urlopen(req, timeout=15) as f:
+                return json.loads(f.read().decode("utf-8"))
+        try:
+            d = _fetch_latest()
+        except Exception:
+            d = _fetch_latest()
         latest = d.get("version")
         engines_node = (d.get("engines") or {}).get("node")
     except Exception as exc:
         return {"ok": False, "local": local, "node": node_local,
-                "error": "npmmirror 查询失败: " + str(exc)[:120]}
+                "error": "registry 查询失败: " + str(exc)[:120]}
     node_ok = _node_satisfies(node_local, engines_node) if node_local else None
     pending, blocked = False, None
     if latest and local:
@@ -2189,12 +2202,12 @@ def _engine_worker(target):
             raise RuntimeError("停实例失败: " + str(stop_res.get("error")))
         _engine_set(step="npm install @deepseek-ai/dsh@" + target)
         r1 = subprocess.run(["npm", "install", "@deepseek-ai/dsh@" + target,
-                             "--registry=https://registry.npmmirror.com"],
+                             "--registry=https://registry.npmjs.org"],
                             cwd=ENGINE_DIR, capture_output=True, text=True, timeout=600)
         v_after = _engine_local_version()
         if v_after != target:
             r2 = subprocess.run(["npm", "install", "@deepseek-ai/dsh@" + target,
-                                 "--registry=https://registry.npmmirror.com"],
+                                 "--registry=https://registry.npmjs.org"],
                                 cwd=ENGINE_DIR, capture_output=True, text=True, timeout=600)
             v_after = _engine_local_version()
             if v_after != target:
@@ -2270,7 +2283,7 @@ def api_engine_check():
             ev = api_env_version()
         except Exception as exc:  # 对比链故障不挡自报（降级回 vc53 只读口径）
             ev = None
-        # vc56 ①：npm 真对比（只查 npmmirror，零动作——升级执行件=APP 侧深链）。
+        # vc56 ①：npm 真对比（只查官方 registry，零动作——升级执行件=APP 侧深链）。
         try:
             npm = _npm_latest_compare()
         except Exception as exc:
@@ -2293,10 +2306,17 @@ def api_engine_check():
         return out
     local = _engine_local_version()
     try:
-        r = subprocess.run(["npm", "view", "@deepseek-ai/dsh", "version",
-                            "--registry=https://registry.npmmirror.com"],
-                           capture_output=True, text=True, timeout=30)
-        latest = (r.stdout or "").strip()
+        # 2026-12-07 弃镜像直连官方 registry；官方失败（网络抖动/DNS）重试一次。
+        try:
+            r = subprocess.run(["npm", "view", "@deepseek-ai/dsh", "version",
+                                "--registry=https://registry.npmjs.org"],
+                               capture_output=True, text=True, timeout=30)
+            latest = (r.stdout or "").strip()
+        except Exception:
+            r = subprocess.run(["npm", "view", "@deepseek-ai/dsh", "version",
+                                "--registry=https://registry.npmjs.org"],
+                               capture_output=True, text=True, timeout=30)
+            latest = (r.stdout or "").strip()
     except Exception as exc:
         latest = ""
     if not _ver_ok(latest):
@@ -2329,7 +2349,7 @@ def api_engine_update(body):
             return {"ok": False, "self_mode": True, "channel": "npm",
                     "deep_link": npm["deep_link"],
                     "target": npm["target"],
-                    "guidance": ("引擎可升级 %s → %s（npmmirror 线上源，不动 rootfs）。"
+                    "guidance": ("引擎可升级 %s → %s（官方 npm registry 线上源，不动 rootfs）。"
                                  "点「升级引擎 · 线上源」或 %s 深链交给 APP 执行"
                                  "（备份→停引擎→npm 安装→校验→自动重拉，失败自动回滚）。"
                                  % (npm.get("local"), npm["target"], npm["deep_link"]))}
@@ -3371,7 +3391,7 @@ function ekRender(s){
       ? ('gitee 资产 v' + p.gitee.version + '（' + (p.gitee.size/1048576).toFixed(0) + ' MB）待下载部署')
       : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
   if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
-  if(selfMode) rows.push(['更新方式', '引擎=npmmirror 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
+  if(selfMode) rows.push(['更新方式', '引擎=官方 npm registry 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
   $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
   $('btnEkCheck').disabled = running;   // vc54 ②c：self 也开放真对比（本地 vs APP 资产版本）
@@ -3404,7 +3424,7 @@ $('btnEkCheck').onclick = async () => {
     if(j.self_mode && j.npm){
       ekTarget = null;
       let msg;
-      if(j.npm.upgrade_pending) msg = '引擎可升级：' + j.npm.local + ' → ' + j.npm.latest + '（npmmirror 线上源）';
+      if(j.npm.upgrade_pending) msg = '引擎可升级：' + j.npm.local + ' → ' + j.npm.latest + '（官方 npm registry 线上源）';
       else if(j.npm.blocked) msg = '引擎最新 ' + j.npm.latest + ' 被拦：' + j.npm.blocked;
       else if(j.deploy_pending) msg = '检测到新资产 ' + j.env_version.upstream.runtime_version + '（APK ' + (j.env_version.upstream.apk_version || '?') + '）待部署';
       else if(j.gitee && j.gitee.available) msg = 'gitee 整包资产 v' + j.gitee.version + ' 待下载部署';
@@ -3431,7 +3451,7 @@ $('btnEkUpdate').onclick = async () => {
     const npm = p.npm, gt = p.gitee;
     if(npm && npm.blocked){ toast('引擎最新版 ' + npm.latest + ' 被 node 门槛拦下：' + npm.blocked); return; }
     if(npm && npm.upgrade_pending && npm.target){
-      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（npmmirror 线上源，引擎轻量升级，不动 rootfs）。\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\n面板 boot_log 实时围观。继续？')) return;
+      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（官方 npm registry 线上源，引擎轻量升级，不动 rootfs）。\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\n面板 boot_log 实时围观。继续？')) return;
       location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
       toast('已交给 APP：引擎升级进行中（boot_log 围观）');
       return;
