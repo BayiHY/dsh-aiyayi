@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.aiyayi.launcher"
-    android:versionCode="62"
-    android:versionName="0.6.26-alpha">
+    android:versionCode="63"
+    android:versionName="0.6.27-alpha">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="28"/>
 
@@ -25,6 +25,14 @@
          PROPERTY_SPECIAL_USE_FGS_SUBTYPE 属性（android-33 表里没有）。 -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- vc37 同批（selftest 对照实验实锤）：语音输入两前置权限——RECORD_AUDIO
+         （WebView RESOURCE_AUDIO_CAPTURE 的系统侧前提，onPermissionRequest
+         deny 分支触发运行时请求）+ MODIFY_AUDIO_SETTINGS（Chromium 音频管理层
+         自检双权限，缺则 getUserMedia 秒回 NotReadableError，logcat 09:38:27
+         cr_media 指纹）。生产壳此前连 RECORD_AUDIO 都未声明，requestPermissions
+         永远拿不到授权——vc35 移植的授权 hunk 是无米之炊。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>

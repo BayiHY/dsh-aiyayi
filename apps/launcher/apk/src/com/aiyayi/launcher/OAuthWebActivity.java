@@ -3,6 +3,7 @@ package com.aiyayi.launcher;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.Window;
 import android.webkit.WebResourceRequest;
@@ -12,15 +13,34 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * v0.3.1: in-app WebView for the OAuth authorize page (QR flow scanUrl → 303 → zhihu
- * authorize). Result is fetched by AccountActivity's poll loop against qr/status; this
- * activity only renders the third-party page and auto-finishes when the console callback
- * page appears (any URL under dsh.r2049.cn after authorization means the roundtrip ended).
+ * In-app WebView for the OAuth authorize page.
+ *
+ * vc33 浏览器流重写（2026-12-06 官方云前端静态分析，Phase A 报告）：官方云现行登录
+ * 交接 = 服务端在 OAuth callback 后 302 回跳 return_to、token 走 URL query（SPA main
+ * bundle 的 ?token= 处理器 + ThemeToggle 的 dsh.remote.accountToken 存储坐实）；
+ * 旧 localStorage["dsh.remote.accessToken"] 通路已死——官方 SPA 里 Z1 只剩 refresh
+ * 流调用，公开页零初次写入。历史版本注记：v0.3.1（qr/status 轮询）→ v0.4.1
+ * （localStorage a/r 键）→ v0.5.3/0.5.6（延迟重读+键判定修正），全档案在 git。
+ *
+ * 收割双通道：
+ *   主  URL 收割：任何官方域 URL 的 ?token=（accountToken）即回传
+ *       （{"a":null,"r":null,"account":"…"}）；?error=（oauth_failed/oauth_state_invalid/…）
+ *       显式回传错误码（oauthError extra）。
+ *   兜底 localStorage 三键：accountToken（现行）+ accessToken/refreshToken（遗留），
+ *       官方域终态页（qr-complete 或 /app 非 /app/login）落地就 地读，
+ *       1s 首读 + 1.5s×2 重读；同 origin 即可读，不再导航 /app（旧导航会撞
+ *       SPA 守卫重定向把读循环腰斩）。
+ *
+ * 入口 URL 由 AccountActivity 决定：providers.startUrl（浏览器流，服务端会话
+ * cookie 绑定）优先，scanUrl（旧 qr 流）兜底——本页对两者一视同仁。
  */
 public class OAuthWebActivity extends Activity {
     public static final String EXTRA_URL = "url";
 
     private WebView web;
+    private boolean finished = false;      // 收工防重入（URL 收割/兜底读/返回键三路竞态）
+    private int reads = 0;                 // 兜底读计数（1 起，≤3）
+    private boolean readScheduled = false; // 兜底读已排程
 
     @Override
     @SuppressLint("SetJavaScriptEnabled")
@@ -53,9 +73,10 @@ public class OAuthWebActivity extends Activity {
         OauthDebug.log(this, "ua", ua);
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
-                // v0.3.2 排障：记录每个放行的 URL（回调形状待实测）
-                OauthDebug.log(OAuthWebActivity.this, "load", String.valueOf(req.getUrl()));
-                return false; // 知乎页内跳转全部放行
+                String u = String.valueOf(req.getUrl());
+                OauthDebug.log(OAuthWebActivity.this, "load", u);
+                // 浏览器流主通道：回跳 URL 带 token/error 即收割并取消本次导航
+                return harvestFromUrl(u);
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest req,
                                                   android.webkit.WebResourceError err) {
@@ -64,83 +85,114 @@ public class OAuthWebActivity extends Activity {
             }
             @Override public void onPageFinished(WebView v, String u) {
                 OauthDebug.log(OAuthWebActivity.this, "finished", String.valueOf(u));
-                // v0.3.3 收工判定放宽：回调 URL 实测带 /api/v1/auth/oauth/callback?code=…
-                // （旧条件 !contains("/oauth/") 把它挡住=永远不收工）。只要落回官方域即收工，
-                // 结果交给轮询方判。
-                if (u != null && u.startsWith("https://dsh.r2049.cn/")) {
-                    OauthDebug.log(OAuthWebActivity.this, "done", "console domain reached");
-                    harvestTokenAndFinish(u);
+                if (harvestFromUrl(u)) return;
+                if (finished) return;
+                if (u != null && u.startsWith("https://dsh.r2049.cn/") && isTerminalLanding(u)) {
+                    OauthDebug.log(OAuthWebActivity.this, "done", "terminal landing");
+                    startFallbackReads(v);
                 }
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(root);
+        // vc34：加载前落一行最终 URL（与 shouldOverrideUrlLoading 的 load 行对账，
+        // file:// 误加载类问题从此行直接可见）
+        OauthDebug.log(this, "open", url);
         web.loadUrl(url);
     }
 
-    /**
-     * v0.4.1 排障定论（协议考古 2026-11-29）：qr/status 对 APP 不可用（fresh qrId 也回
-     * expired；网页版 chunk 根本不引用该端点）。官方网页流=callback 后 token 存在
-     * /app 页 localStorage["dsh.remote.accessToken"]（camelCase 实锤）。授权落回官方域后
-     * 先跳 /app 触发交接，再 evaluateJavascript 读 localStorage 回传；读不到（时序/路径
-     * 差异）退回旧行为只回 RESULT_OK。
-     */
-    private void harvestTokenAndFinish(String landingUrl) {
-        // 只在"授权回调完成"场景接管（qr-complete 或 /app 落地）；/oauth/ 中间页不收
-        final WebView w = web;
-        if (w == null) { setResult(RESULT_OK); finish(); return; }
-        final boolean interactiveEnd = landingUrl.contains("/api/v1/auth/oauth/qr-complete")
-                || landingUrl.startsWith("https://dsh.r2049.cn/app");
-        if (!interactiveEnd) { setResult(RESULT_OK); finish(); return; }
-        // 先导航到 /app（token 交接页），加载完成后再读
-        w.loadUrl("https://dsh.r2049.cn/app");
-        w.setWebViewClient(new WebViewClient() {
-            private int reads = 0;
-            private void readOnce(final WebView v) {
-                v.evaluateJavascript(
-                    "(function(){try{var a=localStorage.getItem('dsh.remote.accessToken');"
-                  + "var r=localStorage.getItem('dsh.remote.refreshToken');"
-                  + "return JSON.stringify({a:a,r:r});}catch(e){return '{}'}})()",
-                    new android.webkit.ValueCallback<String>() {
-                        @Override public void onReceiveValue(String json) {
-                            OauthDebug.log(OAuthWebActivity.this, "harvest", "read" + reads + " " + json);
-                            // v0.5.6【smoke U8 实锤】harvest 脚本键名是 a/r（camelCase localStorage
-                            // 键读出的值直接打包），has 判定同步改 a/r 键——旧判定永不命中，
-                            // 三读全空才回传（其实第一读就有），上层也因键名不匹配扔掉成功收割。
-                            boolean has = json != null && json.contains("\"a\":\"");
-                            if (has || reads >= 3) {
-                                // 拿到 token 或三次读完：回传（无 token 也如实回传，
-                                // 上层报"授权完成但令牌未获取"而不是误判过期）
-                                android.content.Intent out = new android.content.Intent();
-                                out.putExtra("tokenJson", json == null ? "" : json);
-                                setResult(RESULT_OK, out);
-                                finish();
-                                return;
-                            }
-                            // v0.5.3 案2：localStorage 写入可能在导航完成后仍有时序差
-                            //（前端 SPA 异步落 storage）——延迟 1.5s 二次/三次读
-                            reads++;
-                            v.postDelayed(new Runnable() {
-                                @Override public void run() { readOnce(v); }
-                            }, 1500);
-                        }
-                    });
+    /** 官方域终态判定：qr-complete（qr 流终点）或 /app 非 /app/login（浏览器流回跳
+     *  落点；/app/login 是浏览器流的起点页与 SPA 守卫弹回页，绝不算终态）。 */
+    private static boolean isTerminalLanding(String u) {
+        return u.contains("/api/v1/auth/oauth/qr-complete")
+                || (u.startsWith("https://dsh.r2049.cn/app")
+                    && !u.startsWith("https://dsh.r2049.cn/app/login"));
+    }
+
+    /** 主通道：官方域 URL 的 ?token=（accountToken）或 ?error=。true=已收工（调用方应取消导航）。 */
+    private boolean harvestFromUrl(String u) {
+        if (u == null || finished || !u.startsWith("https://dsh.r2049.cn/")) return false;
+        Uri uri = Uri.parse(u);
+        String token = uri.getQueryParameter("token");
+        if (token != null && !token.isEmpty()) {
+            // JWT 形态 base64url；白名单外字符剥除防注入（合法 token 不受影响）
+            String safe = token.replaceAll("[^A-Za-z0-9._~-]", "");
+            OauthDebug.log(this, "harvest-url", "token.len=" + token.length()
+                    + (safe.length() == token.length() ? ""
+                       : " stripped=" + (token.length() - safe.length())));
+            if (!safe.isEmpty()) {
+                android.content.Intent out = new android.content.Intent();
+                out.putExtra("tokenJson", "{\"a\":null,\"r\":null,\"account\":\"" + safe + "\"}");
+                setResult(RESULT_OK, out);
+                finishOAuth();
+                return true;
             }
-            @Override public void onPageFinished(WebView v, String u2) {
-                if (reads > 0) return; // 已在重读循环
-                reads = 1;
-                v.postDelayed(new Runnable() {
-                    @Override public void run() { readOnce(v); }
-                }, 1000); // 首读也延迟 1s：给 SPA 一拍落 storage 的余量
-            }
-        });
+        }
+        String error = uri.getQueryParameter("error");
+        if (error != null && !error.isEmpty()) {
+            OauthDebug.log(this, "url-error", error);
+            android.content.Intent out = new android.content.Intent();
+            out.putExtra("tokenJson", "");
+            out.putExtra("oauthError", error);
+            setResult(RESULT_OK, out);
+            finishOAuth();
+            return true;
+        }
+        return false;
+    }
+
+    /** 兜底通道入口：排程首读（延迟 1s 给 SPA 一拍落 storage 的余量）。 */
+    private void startFallbackReads(final WebView v) {
+        if (finished || readScheduled || reads > 0) return;
+        reads = 1;
+        readScheduled = true;
+        v.postDelayed(new Runnable() { @Override public void run() { readOnce(v); } }, 1000);
+    }
+
+    /** 兜底读一次：三键打包回传；空则 1.5s 后重读，三读全空也如实回传。 */
+    private void readOnce(final WebView v) {
+        if (finished) return;
+        readScheduled = false;
+        v.evaluateJavascript(
+            "(function(){try{var a=localStorage.getItem('dsh.remote.accessToken');"
+          + "var r=localStorage.getItem('dsh.remote.refreshToken');"
+          + "var c=localStorage.getItem('dsh.remote.accountToken');"
+          + "return JSON.stringify({a:a,r:r,account:c});}catch(e){return '{}'}})()",
+            new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String json) {
+                    OauthDebug.log(OAuthWebActivity.this, "harvest", "read" + reads + " " + json);
+                    boolean has = json != null
+                            && (json.contains("\"a\":\"") || json.contains("\"account\":\""));
+                    if (has || reads >= 3) {
+                        // 拿到 token 或三次读完：回传（无 token 也如实回传，上层报
+                        // "授权已完成但令牌未获取"而不是误判过期）
+                        android.content.Intent out = new android.content.Intent();
+                        out.putExtra("tokenJson", json == null ? "" : json);
+                        setResult(RESULT_OK, out);
+                        finishOAuth();
+                        return;
+                    }
+                    // localStorage 写入可能在导航完成后仍有时序差——延迟重读
+                    reads++;
+                    readScheduled = true;
+                    v.postDelayed(new Runnable() {
+                        @Override public void run() { readOnce(v); }
+                    }, 1500);
+                }
+            });
+    }
+
+    private void finishOAuth() {
+        finished = true;
+        finish();
     }
 
     @Override
     public void onBackPressed() {
+        if (finished) return;
         if (web != null && web.canGoBack()) web.goBack();
-        else { setResult(RESULT_CANCELED); finish(); }
+        else { setResult(RESULT_CANCELED); finished = true; finish(); }
     }
 
     @Override

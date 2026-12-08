@@ -17,8 +17,10 @@ import java.util.Map;
  *   POST /api/v1/auth/oauth/qr/start?provider=zhihu -> {qrId, scanUrl}
  *   GET  /api/v1/devices  Authorization: Bearer <accessToken> -> {items:[{deviceId,name,
  *     platform,online,clientVersion,lastSeenAt}]}
+ *   GET  /api/v1/account/devices  Authorization: Bearer <accountToken>  (vc33, SPA 现役)
  * 401 triggers one refresh-token retry (v0.3 single retry, spec item 3).
  * v0.4.2：邮箱口令登录端点 /api/v1/auth/login 已删——认证只走知乎 OAuth 扫码绑定。
+ * vc33：OAuth 交接改浏览器流 URL 收割（?token=，官方现行协议），localStorage 三键兜底。
  */
 public final class ApiClient {
     /** v0.4.0 P1：BASE 改为按配置取（ServerStore）；无 Context 静态调用处传 BASE(ctx)。 */
@@ -77,6 +79,17 @@ public final class ApiClient {
             }
         }
         return r;
+    }
+
+    /**
+     * vc33（2026-12-06 官方云前端静态分析）：GET {server}/api/v1/account/devices，
+     * Bearer accountToken（SPA 登录后设备列表现役端点，ThemeToggle `BI` 坐实）。
+     * 无 refresh 逻辑——accountToken 是 OAuth 换发的长效 token，401 直接如实上抛。
+     */
+    public static Result accountDevices(Context ctx) {
+        String[] tok = TokenStore.load(ctx);
+        if (tok == null) return Result.fail(0, null, "未登录");
+        return request("GET", BASE(ctx) + "/api/v1/account/devices", null, tok[0], null);
     }
 
     /** One HTTP call; error message prefers the API's error.message (envelope verified). */
@@ -151,6 +164,36 @@ public final class ApiClient {
             if (items instanceof java.util.List) return (java.util.List<Object>) items;
         } catch (Exception ignore) {}
         return null;
+    }
+
+    /**
+     * vc33 浏览器流入口：从 providers 的 zhihu 项取 startUrl（整页跳转的浏览器流，
+     * 服务端 callback 后 302 回 ?token=）。拿不到 startUrl 时返回 null，调用方
+     * 兜底走 qr/start 扫码流（本 APP 内结果一视同仁由 OAuthWebActivity 收割）。
+     *
+     * vc34 修复（装机实锤：providers.startUrl 返回相对路径 /api/v1/auth/oauth/start，
+     * 原样透传被 WebView 当 file:// 加载报 net::ERR_FILE_NOT_FOUND）：非 http(s)
+     * 开头一律按配置 BASE 绝对化——"/x" 直接拼，"x" 补 "/"，query 原样保留。
+     * 返回值保证是可加载的绝对 URL（或 null）。
+     */
+    public static String oauthStartUrl(Context ctx) {
+        java.util.List<Object> items = oauthProviders(ctx);
+        String raw = null;
+        if (items != null) {
+            for (Object o : items) {
+                if (!(o instanceof Map)) continue;
+                Map<?, ?> it = (Map<?, ?>) o;
+                if ("zhihu".equals(Json.str(it, "id"))) {
+                    raw = Json.str(it, "startUrl");
+                    if (raw != null && !raw.isEmpty()) break;
+                }
+            }
+        }
+        if (raw == null || raw.isEmpty()) return null;
+        if (raw.startsWith("http://") || raw.startsWith("https://")) return raw;
+        String base = BASE(ctx);
+        if (base == null || base.isEmpty()) base = "https://dsh.r2049.cn";
+        return base + (raw.startsWith("/") ? raw : "/" + raw);
     }
 
     /** POST qr/start -> {qrId, scanUrl} 或 error。qrStartPath 用 providers 返回的相对路径。 */

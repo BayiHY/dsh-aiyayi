@@ -128,6 +128,9 @@ public class MainActivity extends Activity {
     private WebView mWebView;
     private LinearLayout mErrorView;
     private boolean mLoadedOnce = false;
+    /** vc35：待补授权的 getUserMedia 请求（onPermissionRequest 触发系统 RECORD_AUDIO
+     *  弹窗时挂起；onRequestPermissionsResult 里授予后重新 grant，用毕置空）。 */
+    private android.webkit.PermissionRequest pendingMicRequest;
 
     // ---- vc61（2026-12-06）：壳层下拉刷新（观察式，零新依赖，不引 androidx）----
     // 手势全程旁观（dispatchTouchEvent 只读不消费、不注入），WebView 滚动行为零劫持：
@@ -263,7 +266,39 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        mWebView.setWebChromeClient(new android.webkit.WebChromeClient()); // v0.3.3 积压项：console/弹窗等 chrome 行为支持
+        // vc35 麦克风双管（移植自 selftest vc33/35，production 对齐件）：getUserMedia
+        // 授权链——RECORD_AUDIO 已授予只 grant 音频捕获；未授予 deny+系统弹窗，
+        // 结果由 onRequestPermissionsResult（本文件后段）接续重 grant。
+        mWebView.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    try {
+                        boolean micOk = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                        java.util.ArrayList<String> ok = new java.util.ArrayList<>();
+                        boolean hasAudio = false;
+                        for (String r : request.getResources()) {
+                            if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) hasAudio = true;
+                            if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r) && micOk) ok.add(r);
+                        }
+                        if (!ok.isEmpty()) {
+                            request.grant(ok.toArray(new String[0]));
+                        } else {
+                            request.deny();
+                            if (!micOk && hasAudio) {
+                                try { pendingMicRequest = request; } catch (Throwable ignore) {}
+                                requestPermissions(
+                                        new String[]{android.Manifest.permission.RECORD_AUDIO}, 9001);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        EngineLog.append(MainActivity.this, "perm-req fail: " + t.getClass().getSimpleName());
+                        try { request.deny(); } catch (Throwable ignore) {}
+                    }
+                }});
+            }
+        }); // v0.3.3 积压项：console/弹窗等 chrome 行为支持；vc35 补 getUserMedia 捕获授权
         // v0.6.0-alpha：CDP 断言通道——WebContents 远程调试开关（prefs "test/cdp"，
         // 与勿扰屏开关同域；release 不默认开）。chrome devtools 经 localabstract
         // webview_<pid> socket 读副屏 WebView DOM+截图。
@@ -2138,6 +2173,33 @@ public class MainActivity extends Activity {
             EngineLog.append(this, "[copy-url] 失败: " + t.getClass().getSimpleName());
             toast("复制失败");
         }
+    }
+
+    /** vc35：系统权限弹窗结果接收——RECORD_AUDIO 允许后对挂起的 getUserMedia 请求
+     *  重新 grant AUDIO_CAPTURE（onPermissionRequest 里 deny+requestPermissions 的
+     *  闭环后半段）。其余资源/拒绝路径维持 deny 不放行。 */
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != 9001) return;
+        final android.webkit.PermissionRequest req = pendingMicRequest;
+        pendingMicRequest = null;
+        if (req == null) return;
+        boolean micGranted = false;
+        for (int i = 0; i < permissions.length; i++) {
+            if (android.Manifest.permission.RECORD_AUDIO.equals(permissions[i])
+                    && grantResults.length > i
+                    && grantResults[i] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                micGranted = true;
+            }
+        }
+        if (!micGranted) return; // 拒绝：维持 onPermissionRequest 的 deny，网页自行降级
+        runOnUiThread(new Runnable() { @Override public void run() {
+            try { req.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE}); }
+            catch (Throwable t) {
+                EngineLog.append(MainActivity.this, "perm-grant fail: " + t.getClass().getSimpleName());
+            }
+        }});
     }
 
     /** vc23 ①：外开 URL 断点取证（李浩实测：弹框 URL 带 token，Chrome 地址栏没带）。
