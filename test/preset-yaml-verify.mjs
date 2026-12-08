@@ -31,7 +31,9 @@ try {
   const candidates = [];
   if (process.env.AIYAYI_YAML_FROM) candidates.push(process.env.AIYAYI_YAML_FROM);
   if (process.env.DSH_HOME) candidates.push(join(process.env.DSH_HOME, 'package.json'));
+  // POSIX 引擎布局：Android proot / Linux 部署的引擎目录（桌面版同级仓两目录取其一）
   const os = await import('node:os');
+  candidates.push('/opt/dsh/package.json', '/opt/dsh2-engine/package.json');
   candidates.push(join(os.homedir(), String.raw`.dsh\debug-asar\app\package.json`));
   let lastErr;
   for (const pkg of candidates) {
