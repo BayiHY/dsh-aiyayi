@@ -213,14 +213,21 @@ check('目录不存在返回空数组', listArchiveFiles(join(tmp, 'nope')).leng
   const nestedSuspects = collectSuspects('session-zzzz0000-0000-0000-0000-000000000000', cfgNested, NOW)
   check('两层布局的会话进疑似名单且 id 取父目录名', nestedSuspects.some((s) => s.sessionId === nestedId), JSON.stringify(nestedSuspects.map((s) => s.sessionId)))
 }
-// sessionsDirOf：显式配置优先；空串回落 $DSH_HOME/sessions。
+// sessionsDirOf：显式配置优先；空串回落 $DSH_HOME/sessions；win32 再回落 %USERPROFILE%\.dsh\sessions（1.29.2）。
 check('显式 sessionsDir 优先', sessionsDirOf(mergeConfig({ sessionsDir: '/x' })) === '/x')
 {
   const saved = process.env.DSH_HOME
   process.env.DSH_HOME = '/tmp/fake-dsh-home'
   check('空串回落 DSH_HOME/sessions', sessionsDirOf(mergeConfig({ sessionsDir: '' })) === join('/tmp/fake-dsh-home', 'sessions'))
   delete process.env.DSH_HOME
-  check('DSH_HOME 未设返回空串', sessionsDirOf(mergeConfig({ sessionsDir: '' })) === '')
+  // 1.29.2 平台回落：win32 缺 DSH_HOME 时落 %USERPROFILE%\.dsh\sessions，其他平台仍为空串。
+  // 断言按当前平台自适应；单测沙盘里若注入了 AIYAYI_* 之外的 DSH_* 无关，DSH_HOME 已删干净。
+  if (process.platform === 'win32') {
+    const profile = typeof process.env.USERPROFILE === 'string' ? process.env.USERPROFILE.trim() : ''
+    check('DSH_HOME 未设 → win32 回落 USERPROFILE/.dsh/sessions', profile ? sessionsDirOf(mergeConfig({ sessionsDir: '' })) === join(profile, '.dsh', 'sessions') : sessionsDirOf(mergeConfig({ sessionsDir: '' })) === '')
+  } else {
+    check('DSH_HOME 未设（非 win32）返回空串', sessionsDirOf(mergeConfig({ sessionsDir: '' })) === '')
+  }
   if (saved !== undefined) process.env.DSH_HOME = saved
 }
 

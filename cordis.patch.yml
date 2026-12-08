@@ -317,6 +317,10 @@
               resurrection: true
               # proactive 显式写 true：与代码新默认对齐，引擎重启加载后生效。
               proactive: true
+              # 可选：显式指定会话存档扫描目录（sessionsDir）。个别环境引擎主进程
+              # 未注入 DSH_HOME（插件进程内取不到），未配置时 sessionsDirOf() 会
+              # 按平台回落（win32 取 %USERPROFILE%/.dsh/sessions）；目录布局特殊
+              # 的机器可在此显式指定，显式配置始终优先于环境回落。
           # 思考档自动调节（1.29.0 未发布，默认关）：本体会话收到真实用户消息
           # 时做轻分类——纯闲聊/寒暄轮自动降 low（省 token、回复快），带工具
           # 调用/派活/排障/长任务特征回 high。只动 reasoningEffort 一个参数
