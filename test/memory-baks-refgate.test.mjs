@@ -69,6 +69,9 @@ function seed() {
   writeFileSync(target('rules.md.bak-20261207-120000'), 'referenced-old', 'utf8')
   writeFileSync(target('rules.md.bak-20261207-110000'), 'unreferenced-old', 'utf8')
   writeFileSync(join(root, 'memories', '日记.md'), '- 那次精简的 rules.md.bak- 短形引用要留。\n', 'utf8')
+  // 三文件先落底（引用闸扫描面要读它们）
+  writeFileSync(target('memory.md'), '# 核心记忆\n', 'utf8')
+  writeFileSync(target('index.md'), '<!-- 索引 -->\n<!-- /索引 -->\n', 'utf8')
 }
 
 /* ================================================================== *
