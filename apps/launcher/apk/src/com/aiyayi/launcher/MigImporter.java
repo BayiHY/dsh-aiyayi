@@ -65,6 +65,13 @@ public final class MigImporter {
      */
     static final String APPLIED_FLAG = "runtime/rootfs/root/.dsh-launch/.aiyayi-mig-applied";
     static final String BAK_SUFFIX = ".pre-mig-bak";           // 备份件后缀：原名.pre-mig-bak-<ts>
+    // ---- vc41 panel/ 热修族（生产壳对齐自测壳 vc39/vc40 件；路径与自测壳同形，
+    //      热修包 manifest 可用 panel_version/VERSION 对尺——本壳闸门只认 launcher.py sha）----
+    public static final String PANEL_DIR = "panel";
+    static final String PANEL_LAUNCHER = PANEL_DIR + "/launcher.py";
+    static final String PANEL_HOTFIX_FLAG = PANEL_DIR + "/.aiyayi-panel-hotfix";
+    static final String HOTFIX_BAK_SUFFIX = ".pre-hotfix";     // 热修备份后缀：原名.pre-hotfix-<ts>
+    public static final String HOTFIX_PREFIX = "aiyayi-panel-hotfix-";
 
     /** 进度回调（worker 线程调；phase: transfer|verify|place|deps|done）。 */
     public interface Progress {
@@ -84,6 +91,17 @@ public final class MigImporter {
         public String firstOverwriteDetail = ""; // vc36 首迁备份覆盖清单（前 6 条）
         public String errorFiles = "";      // sha 不符等坏件（前 6 条）
         public boolean firstMigration;      // 本轮是否首迁模式
+        // ---- vc41 面板热修链黑匣子扩展（对齐自测壳 vc40 终态；3090 活腿①=startPanel
+        //      assets 覆写 panel 真身，标记/黑匣子/闸门三件配套见本文件与 EngineManager）----
+        public String panelAppliedDetail = ""; // panel/ 落位清单（前 6 条）
+        public long panelApplied;              // panel/ 件落位数（含在 membersApplied 内）
+        public boolean hotfixFlagWritten;      // 热修标记写盘是否成功
+        public String hotfixFlagPath = "";     // 热修标记绝对路径（与读点同源对账）
+        public String hotfixFlagError = "";    // 写盘失败原因（成功为空）
+        public boolean hotfixFlagBefore;       // 标记在本轮导入前是否已在位（再导/首导对账）
+        public String hotfixSha256 = "";       // 本轮落位的 panel/launcher.py sha256（前 64 字符）
+        public String triggerSource = "other"; // vc40 A2 触发源留痕：deep-link/UI/boot/other
+        public String gateDecision = "";       // vc41：startPanel 闸门判定回填（热修路径时非空）
     }
 
     private MigImporter() {}
@@ -130,6 +148,101 @@ public final class MigImporter {
         return new File[]{tar, man};
     }
 
+    /**
+     * vc41：面板热修包定位（APP external dir 的 aiyayi-panel-hotfix-*.tar.gz +
+     * 同名 .manifest.json 对，manifest hotfix_seq 序号最新者）。
+     * 生产壳口径：只吃声明 target_shell=launcher/panel 的包（无声明/selftest 专属=拒，
+     * 防自测壳实验包误灌生产壳——hotfixSeqOf 内过滤）。
+     * @return [tar, manifest] 或 null。
+     */
+    public static File[] locatePanelHotfixPack(Context ctx) {
+        return locateHotfixPackBy(ctx, HOTFIX_PREFIX, false);
+    }
+
+    /** vc40 ⑧共用核：按 manifest 序号选最新热修包。生产壳口径（vc41）：只吃声明
+     *  target_shell=launcher/panel 的包（无声明=selftest_only 实验包，拒）；序号同自测壳。
+     *  @return [tar, manifest] 或 null；manifest 缺失/坏 JSON 的候选一律跳过（no manifest=no trust）。 */
+    static File[] locateHotfixPackBy(Context ctx, String prefix, boolean selftestShell) {
+        File ext = ctx.getExternalFilesDir(null);
+        if (ext == null) return null;
+        File[] files = ext.listFiles();
+        if (files == null) return null;
+        File best = null;
+        int bestSeq = -1;
+        for (File f : files) {
+            String n = f.getName();
+            if (!n.startsWith(prefix) || !n.endsWith(".tar.gz")) continue;
+            File m = new File(ext, n.substring(0, n.length() - 7) + ".manifest.json");
+            if (!m.isFile()) continue;
+            int seq = hotfixSeqOf(m, n);
+            if (seq < 0) continue; // 壳不适用
+            if (best == null || seq > bestSeq) { best = f; bestSeq = seq; }
+        }
+        if (best == null) return null;
+        return new File[]{best, new File(ext, best.getName().substring(0,
+                best.getName().length() - 7) + ".manifest.json")};
+    }
+
+    /** vc40 ⑧：候选包的序号提取 + 壳适用过滤（生产壳=只认 launcher/panel 声明包）。
+     *  @return 序号（>=0）；壳不适用/manifest 坏 JSON=-1（坏 manifest 不吃文件名兜底——no trust）。 */
+    static int hotfixSeqOf(File manifest, String tarName) {
+        int seq;
+        try {
+            JSONObject o = new JSONObject(new String(
+                    java.nio.file.Files.readAllBytes(manifest.toPath()), "UTF-8"));
+            // 壳适用性（生产壳 vc41 口径）：selftest_only=true 或 target_shell=声明
+            // selftest → 拒；声明 launcher/panel → 收；无声明 → 拒（防自测实验包误灌生产壳）
+            String shell = o.optString("target_shell", "");
+            if (shell.isEmpty()) shell = o.optString("variant", "");
+            boolean selfOnly = o.optBoolean("selftest_only", false);
+            if (selfOnly) return -1;
+            if (!"launcher".equalsIgnoreCase(shell) && !"panel".equalsIgnoreCase(shell)) return -1;
+            seq = o.optInt("hotfix_seq", -1);
+            if (seq < 0) {
+                // 次选：note 内 trial<n>，再文件名内 -trial<n>
+                java.util.regex.Matcher mt = java.util.regex.Pattern
+                        .compile("trial(\\d+)").matcher(o.optString("note", ""));
+                if (mt.find()) seq = Integer.parseInt(mt.group(1));
+            }
+            if (seq <= 0) {
+                java.util.regex.Matcher mf = java.util.regex.Pattern
+                        .compile("-trial(\\d+)").matcher(tarName);
+                if (mf.find()) seq = Integer.parseInt(mf.group(1));
+            }
+        } catch (Throwable ignore) {
+            return -1; // manifest 坏=不选（no trust，文件名兜底也不给）
+        }
+        return Math.max(seq, 0);
+    }
+
+    /** vc41：热修标记路径单点拼（读写同源对账——vc39 法医单 ②教训：
+     *  路径语义只此一处定义，写/读/清三方全走本方法）。 */
+    public static File panelHotfixFlagFile(Context ctx) {
+        return new File(ctx.getFilesDir(), PANEL_HOTFIX_FLAG);
+    }
+
+    /** vc41：热修标记是否存在（startPanel 闸门读 + 触发口状态行读）。 */
+    public static boolean panelHotfixActive(Context ctx) {
+        return panelHotfixFlagFile(ctx).isFile();
+    }
+
+    /** vc41：清除热修标记 + 立即用 APK 内置 assets 回灌部署件（恢复官方版；
+     *  由触发口在 stopPanel 后、startPanel 前调用——先停面板再回灌，bind 释放后
+     *  文件可写。标记路径走 panelHotfixFlagFile 单点。
+     *  @return null=成功；否则错误描述。 */
+    public static String clearPanelHotfix(Context ctx) {
+        try {
+            File flag = panelHotfixFlagFile(ctx);
+            if (flag.isFile()) flag.delete();
+            File dst = new File(ctx.getFilesDir(), PANEL_LAUNCHER);
+            GuestSetup.copyAssetTo("rootfs/launcher.py", dst);
+            return null;
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : (": " + t.getMessage()));
+        }
+    }
+
     // ==================== ② 校验 ====================
 
     /** 总包校验：sha256+bytes 对 manifest.archive；manifest 基本字段在位。 */
@@ -153,9 +266,19 @@ public final class MigImporter {
      * 全量导入：verify → staging 解包（流内逐成员 sha 核对）→ 冲突预检 → apply（tmp+rename）。
      * 任一环节失败抛异常（staging 留存供诊断，目标目录零污染）。
      */
+    /** 标准入口（迁移主链等既有调用）：vc40 A2 triggerSource 默认 boot（随 APP
+     *  启动/页面链跑、无显式触发语义的调用都归 boot）。 */
     public static Result importPack(Context ctx, File tar, JSONObject manifest, Progress cb) {
+        return importPack(ctx, tar, manifest, cb, "boot");
+    }
+
+    /** vc40 A2 对齐：触发源留痕重载——triggerSource ∈ {deep-link, UI, boot, other}，
+     *  原样进黑匣子 result JSON 的 triggerSource 字段（谁在触发导入一眼可查）。 */
+    public static Result importPack(Context ctx, File tar, JSONObject manifest, Progress cb,
+                                    String triggerSource) {
         Result r = new Result();
         r.packageName = tar.getName();
+        if (triggerSource != null && !triggerSource.isEmpty()) r.triggerSource = triggerSource;
         File filesDir = ctx.getFilesDir();
         File rootfs = new File(filesDir, ROOTFS);
         File home = new File(filesDir, DSH_HOME_GUEST);
@@ -236,6 +359,14 @@ public final class MigImporter {
             java.util.List<String> conflictsAll = new java.util.ArrayList<>();
             java.util.List<String> firstOverAll = new java.util.ArrayList<>();
             java.util.List<String> errsAll = new java.util.ArrayList<>();
+            // ---- vc41 panel/ 热修族盘点（对齐自测壳 vc39：纯 panel 包=跳过依赖钩子/首迁标记）----
+            boolean hasNonPanel = false;
+            for (String n : expect.keySet()) {
+                if (!n.startsWith(PANEL_DIR + "/")) { hasNonPanel = true; break; }
+            }
+            java.util.List<String> panelLines = new java.util.ArrayList<>();
+            java.util.List<String> panelLinesAll = new java.util.ArrayList<>();
+            final int[] panelAppliedCount = {0}; // panel/ 实际落位件数（备份动作不计）
             // ---- vc44 ⑥：host 插件补装（改 staging 副本，随 apply 落位）----
             String harnessNote = patchHarnessRemote(staging, "0.6.8");
             if (harnessNote != null && errsAll != null) errsAll.add("[harness] " + harnessNote);
@@ -249,6 +380,7 @@ public final class MigImporter {
                 File dst = mapTarget(filesDir, name);
                 if (dst == null) { errs.add(name + " (未知布局段)"); errsAll.add(name + " (未知布局段)"); done++; continue; }
                 try {
+                    boolean isPanel = name.startsWith(PANEL_DIR + "/");
                     String decision = decide(dst, src, ef);
                     if ("same".equals(decision)) {
                         r.membersSkippedSame++;
@@ -257,7 +389,9 @@ public final class MigImporter {
                         long srcM = ef.optLong("mtime_ns", 0) / 1_000_000L;
                         mtimeLines.add(name + " target_mtime=" + dstM + " src_mtime=" + srcM
                                 + " delta_ms=" + (dstM - srcM));
-                        if (first) {
+                        // vc39 对齐：panel/ 热修件不走首迁备份覆盖——面板活件任何场景被旧版本
+                        // 倒灌都是回归（panel 件的"新"语义与 rootfs 模板解包 mtime 无关）。
+                        if (first && !isPanel) {
                             // vc36 首迁：备份后覆盖（模板解包时刻的 mtime 必然新于源，
                             // 首迁场景 target-newer 系统性误判——备份保底后用包内版本）
                             File bak = new File(dst.getParentFile(),
@@ -274,8 +408,30 @@ public final class MigImporter {
                             if (conflicts.size() < 6) conflicts.add(name);
                         }
                     } else {
+                        // vc41：panel/ 件 apply 前备份 <原名>.pre-hotfix-<ts>（一键回滚可用；
+                        // 备份随源 mode 落盘，失败不阻断——备份只是保险不是闸门）。
+                        if (isPanel && dst.isFile()) {
+                            try {
+                                File bak = new File(dst.getParentFile(),
+                                        dst.getName() + HOTFIX_BAK_SUFFIX + "-" + ts);
+                                copyFile(dst, bak);
+                                chmod(bak, (int) parseMode(ef.optString("mode", "644")));
+                                panelLinesAll.add("backup:" + bak.getName());
+                            } catch (Exception ignore) { }
+                        }
                         applyOne(dst, src, (int) parseMode(ef.optString("mode", "644")));
                         r.membersApplied++;
+                        if (isPanel) {
+                            panelAppliedCount[0]++;
+                            panelLinesAll.add(name);
+                            if (panelLines.size() < 6) panelLines.add(name);
+                            // vc40 ⑤ 对齐：落位 panel/launcher.py 的 sha256 进黑匣子
+                            //（startPanel 侧据此与 manifest/assets 对尺）
+                            if (PANEL_LAUNCHER.equals(name)) {
+                                try { r.hotfixSha256 = sha256File(dst); }
+                                catch (Exception is) { r.hotfixSha256 = "sha-err:" + is.getClass().getSimpleName(); }
+                            }
+                        }
                     }
                 } catch (Exception e) {
                     String line = name + " (" + e.getMessage() + ")";
@@ -292,12 +448,47 @@ public final class MigImporter {
             r.errorFiles = join(errs);
 
             // ---- vc36 结果落盘（APP external dir；失败静默不影响导入）----
+            // vc40 ④ 对齐：热修标记写盘挪到 writeResultFile 之前——黑匣子必须携带 flag
+            // 写盘结果（vc39 教训：写点在黑匣子之后且异常全吞，flag 失败永久不可见）。
             String pkgSha = "";
             try { pkgSha = MigImporter.sha256File(tar); } catch (Exception ignore) { }
-            writeResultFile(ctx, r, conflictsAll, firstOverAll, errsAll, mtimeLines, pkgSha);
+
+            // ---- vc41：panel/ 件有落位 → 写热修标记（startPanel 见此跳过 assets 覆盖）----
+            r.hotfixFlagBefore = MigImporter.panelHotfixActive(ctx);
+            if (!panelLinesAll.isEmpty()) {
+                try {
+                    File hf = panelHotfixFlagFile(ctx); // 路径单点（读点同源）
+                    File hp = hf.getParentFile();
+                    if (hp != null) hp.mkdirs();
+                    java.io.FileOutputStream fo = new java.io.FileOutputStream(hf);
+                    fo.write(("panel-hotfix-at=" + ts + "\npackage=" + tar.getName() + "\n")
+                            .getBytes("UTF-8"));
+                    fo.close();
+                    chmod(hf, 0644);
+                    r.hotfixFlagWritten = hf.isFile();
+                    r.hotfixFlagPath = hf.getAbsolutePath();
+                    if (!r.hotfixFlagWritten)
+                        r.hotfixFlagError = "写入后 isFile()=false（不可解，需宿主侧核文件系统）";
+                    if (r.hotfixFlagWritten)
+                        BootLogFeed.ok("vc41 面板热修标记写盘 ok：" + hf.getAbsolutePath()
+                                + "（T1 时序：标记先行，闸门在下次拉起判定）");
+                } catch (Exception fe) {
+                    // 不吞——落 BootLogFeed.fail（boot log 可见）+ 黑匣子带原因
+                    r.hotfixFlagError = fe.getClass().getSimpleName()
+                            + (fe.getMessage() == null ? "" : (": " + fe.getMessage()));
+                    try { BootLogFeed.fail("vc41 面板热修标记写盘失败：" + r.hotfixFlagError
+                            + " —— 下次面板拉起将被 assets 回灌（热修失效风险）"); } catch (Throwable ignore2) {}
+                }
+            }
+            r.panelAppliedDetail = join(panelLines);
+            r.panelApplied = panelAppliedCount[0];
+
+            writeResultFile(ctx, r, conflictsAll, firstOverAll, errsAll, mtimeLines,
+                    panelLinesAll, pkgSha);
 
             // ---- 首迁标记（成员落位成功后写；再迁模式幂等重写）----
-            try {
+            // vc39 对齐：纯 panel/ 热修包不动迁移首迁标记（语义=面板件更新，不是 guest 家当迁移）
+            if (hasNonPanel) try {
                 File fp = appliedFlag.getParentFile();
                 if (fp != null) fp.mkdirs();
                 java.io.FileOutputStream fo = new java.io.FileOutputStream(appliedFlag);
@@ -308,10 +499,22 @@ public final class MigImporter {
             } catch (Exception ignore) { /* 标记写失败不阻断（下次仍按首迁，安全侧） */ }
 
             // ---- ⑥ 依赖安装标志位 + 守卫脚本（引擎下次拉起先 pnpm install）----
-            if (cb != null) cb.on("deps", "落依赖安装标志位", 92);
-            writeFlagAndHook(filesDir);
+            // vc39 对齐：纯 panel/ 热修包跳过依赖钩子（面板件不需要 pnpm；写 .mig-pending
+            // 会让下次引擎拉起白跑一遍 install 链）。
+            if (cb != null) cb.on("deps", hasNonPanel ? "落依赖安装标志位" : "纯面板热修：跳过依赖钩子", 92);
+            if (hasNonPanel) writeFlagAndHook(filesDir);
 
             rmrf(staging); // 成功才清 staging；失败路径留存诊断
+            // ---- vc40 ⑨ 对齐：staging 历史清扫（本次已成功落位 → mig-staging-* 老废料一并收）----
+            try {
+                File[] kids = filesDir.listFiles();
+                if (kids != null) for (File k : kids) {
+                    String kn = k.getName();
+                    if (k.isDirectory() && kn.startsWith(STAGING_PREFIX)
+                            && !k.getAbsolutePath().equals(staging.getAbsolutePath()))
+                        rmrfQuiet(k);
+                }
+            } catch (Throwable ignore) { /* 清扫失败不影响导入结果 */ }
 
             // ---- r6 裁决①：cordis.patch.yml 数组格式预校验（迁移写入后把关）----
             // 破坏 top-level array 格式的迁移落位（如包内该文件是非数组形态）会让
@@ -333,6 +536,7 @@ public final class MigImporter {
             writeResultFile(ctx, r, new java.util.ArrayList<String>(),
                     new java.util.ArrayList<String>(),
                     new java.util.ArrayList<String>(),
+                    new java.util.ArrayList<String>(),
                     new java.util.ArrayList<String>(), "");
             rmrfQuiet(staging);
             return r;
@@ -347,6 +551,17 @@ public final class MigImporter {
             return new File(filesDir, ROOTFS + "/etc/" + tarName.substring("overlay/etc/".length()));
         if (tarName.startsWith("overlay/opt/"))
             return new File(filesDir, ROOTFS + "/opt/" + tarName.substring("overlay/opt/".length()));
+        // ---- vc41 panel/ 热修族（对齐自测壳 vc39 映射表；config.json/panel-ledger 等
+        //      壳层自管件仍拒收——见 EngineManager.startPanel：config.json 由壳层重写）----
+        if (tarName.startsWith(PANEL_DIR + "/")) {
+            // launcher.py：宿主侧部署件（startPanel 文件 bind 挂点，面板重启链直接消费）
+            if (tarName.equals(PANEL_LAUNCHER))
+                return new File(filesDir, PANEL_LAUNCHER);
+            // VERSION：面板侧人读版本号（随热修包分发；本壳闸门对尺只认 sha，VERSION 仅落位展示）
+            if (tarName.equals(PANEL_DIR + "/VERSION"))
+                return new File(filesDir, PANEL_DIR + "/VERSION");
+            return null; // icons/ 与其余：本壳面板无此布局，不收（无此布局=未知布局段）
+        }
         return null;
     }
 
@@ -354,13 +569,21 @@ public final class MigImporter {
      * 幂等决策：missing=落位 / same=内容一致跳过 / target-newer=目标更新拒绝 / apply=源更新覆盖。
      * 内容一致判定：目标存在且长度+sha256 与 manifest 一致 → same（真幂等，不看时间戳）。
      * 时间戳判定兜底：目标 lastModified 比源 mtime（manifest, ms）新 → target-newer。
+     *
+     * <p>vc40 ⑥ 对齐：panel/ 件豁免 target-newer 拒绝——回灌残留（曾中途被 assets 覆写回
+     * APK 版）的落位件 mtime 必然新于包内 mtime，时间戳兜底会把"该热修"误判成
+     * "目标更新拒绝"→ 再导热修包卡死。panel/ 件跳过时间戳兜底，只认内容（same/apply）；
+     * 倒灌防护仍由 startPanel 闸门（vc41 ①）承担，双闸各司其职。</p>
      */
     static String decide(File dst, File src, JSONObject ef) throws Exception {
         if (!dst.isFile()) return "apply";
         if (dst.length() == ef.getLong("size")
                 && sha256File(dst).equalsIgnoreCase(ef.getString("sha256"))) return "same";
-        long srcMs = ef.optLong("mtime_ns", 0) / 1_000_000L;
-        if (srcMs > 0 && dst.lastModified() > srcMs + 1500) return "target-newer";
+        boolean isPanelMember = ef.optString("tar", "").startsWith(PANEL_DIR + "/");
+        if (!isPanelMember) {
+            long srcMs = ef.optLong("mtime_ns", 0) / 1_000_000L;
+            if (srcMs > 0 && dst.lastModified() > srcMs + 1500) return "target-newer";
+        }
         return "apply";
     }
 
@@ -552,7 +775,8 @@ public final class MigImporter {
      */
     static void writeResultFile(Context ctx, Result r, java.util.List<String> conflictsAll,
                                 java.util.List<String> firstOverAll, java.util.List<String> errsAll,
-                                java.util.List<String> mtimeLines, String pkgSha) {
+                                java.util.List<String> mtimeLines,
+                                java.util.List<String> panelLinesAll, String pkgSha) {
         try {
             File ext = ctx.getExternalFilesDir(null);
             if (ext == null) return;
@@ -573,6 +797,20 @@ public final class MigImporter {
             doc.put("first_overwrite_all", firstOverAll);
             doc.put("errors_all", errsAll);
             doc.put("mtime_compare", mtimeLines);
+            doc.put("panel_all", panelLinesAll);   // vc41：panel/ 热修族全量动作（落位+备份）
+            // ---- vc41：热修标记写盘结果 + 触发源 + 落位件 sha 进黑匣子 ----
+            java.util.Map<String, Object> hflag = new java.util.LinkedHashMap<>();
+            hflag.put("written", r.hotfixFlagWritten);
+            hflag.put("path", r.hotfixFlagPath);
+            hflag.put("error", r.hotfixFlagError);
+            hflag.put("before", r.hotfixFlagBefore);
+            doc.put("hotfixFlag", hflag);
+            doc.put("gateDecision", r.gateDecision);   // startPanel 闸门判定回填（纯 panel 导入=空）
+            doc.put("hotfix_sha256", r.hotfixSha256);  // 落位 panel/launcher.py 的 sha256
+            doc.put("triggerSource", r.triggerSource); // vc40 A2 对齐：deep-link/UI/boot/other
+            // vc41 注：gateDecision 回填属"导入后同链可回写"场景；闸门判定正本在
+            // external dir/aiyayi-panel-gate.json（startPanel 每拉起覆盖写，消费见
+            // launcher.py /api/migrate/status import_evidence）。字段向后兼容，旧读方不炸。
             File out = new File(ext, "aiyayi-mig-result-" + System.currentTimeMillis() + ".json");
             FileOutputStream fo = new FileOutputStream(out);
             fo.write(Json.write(doc).getBytes("UTF-8"));

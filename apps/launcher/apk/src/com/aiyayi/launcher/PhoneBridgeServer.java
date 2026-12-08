@@ -875,18 +875,22 @@ public class PhoneBridgeServer {
                 .setContentTitle(title).setContentText(text).build());
     }
 
-    /** MCP 工具清单（v0.5.2）：与插件 aiyayi-phone 面对的 mcp__phone__* 16 工具逐一对表
-     *  （协议来源=活桥黑盒 tools/list 捕获，存档 /tmp/bridge_tools_full.json）——
-     *  名称/参数/枚举值一致，proot 侧 mcp__phone__* 零改动换桥。
+    /** MCP 工具清单（v0.5.2→vc41 勿扰裁剪）：生产壳工具面=「看屏有、操作无」。
+     *  vc41（李浩 2026-12-08 13:47 产品定调）：生产壳不再给本体注入操控类 mcp__phone__*
+     *  工具——热修/操作走面板 API 与勿扰工具链，本体工具面收敛为观测/事务类。
+     *  裁剪基准=自测壳 READ_ONLY 实况（runVerb 闸黑名单 type/scroll/key/tap_xy/collect
+     *  + AiyayiA11yService.READ_ONLY 纵深第二道）再收紧三步：
+     *  ① 声明层摘除闸黑名单五件（自测壳还能 tools/list 看到、调用才拒；生产壳直接不声明）；
+     *  ② 摘 tap（坐标手势注入=实体屏触点，生产壳勿扰口径"只看不动手"含 tap）；
+     *  ③ 摘 android_shell/open/clipboard/handoff（生产壳本体无 adb 配对消费场景：
+     *     exec 已有面板 API 与工具链，open/剪贴板/handoff 属操作/干扰面）。
+     *  保留（观测+事务）：screen/apps/intent/notify/diagnostics/calendar_list/shadow_display
+     *  + 自有动词 probe/status/exec/audit.*（信任模式收窄到审计读+面板探针）。
+     *  注：exec 保留=「手机调试页」与既有诊断链依赖（照自测壳实况口径）；仅代理自证用。
      *  保留 v1 自有动词（probe/status/exec/audit.*）并行，老客户端不断。 */
     private static java.util.List<Map<String, Object>> toolList() {
         String[][] defs = {
-            // name, description 摘要, properties JSON
-            {"android_shell", "本机 Android sh 命令（每条原生确认）",
-             "{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}}", "[\"command\"]"},
             {"apps", "列出本机应用（名称·包名）", "{\"query\":{\"type\":\"string\"}}", "[]"},
-            {"open", "打开应用或链接（app/url 二选一）",
-             "{\"app\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}}", "[]"},
             {"intent", "系统意图事务：alarm/timer/calendar/dial/sms_draft/share/navigate/settings",
              "{\"kind\":{\"type\":\"string\",\"enum\":[\"alarm\",\"timer\",\"calendar\",\"dial\",\"sms_draft\",\"share\",\"navigate\",\"settings\"]},"
             +"\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"},\"days\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},"
@@ -899,26 +903,8 @@ public class PhoneBridgeServer {
             +"\"page\":{\"type\":\"string\",\"enum\":[\"home\",\"wifi\",\"bluetooth\",\"mobile_network\",\"airplane\",\"display\",\"sound\",\"battery\",\"location\",\"date\",\"language\",\"storage\",\"nfc\",\"app_notifications\"]}}",
              "[\"kind\"]"},
             {"notify", "系统通知", "{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}", "[\"title\",\"text\"]"},
-            {"clipboard", "读写剪贴板", "{\"set\":{\"type\":\"string\"},\"get\":{\"type\":\"boolean\"}}", "[]"},
             {"screen", "读当前屏幕（元素行+截图可选）",
              "{\"detail\":{\"type\":\"boolean\"},\"image\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"}}", "[]"},
-            {"collect", "自动滚动收集列表条目（按文字去重）",
-             "{\"screen\":{\"type\":\"string\"},\"list\":{\"type\":\"integer\"},\"max_pages\":{\"type\":\"integer\"},\"until\":{\"type\":\"string\"}}",
-             "[\"screen\",\"list\"]"},
-            {"tap", "点元素（坐标优先：对快照 bounds 中心真实触点，ACTION_CLICK 兜底；返回 how 字段分诊）",
-             "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"long\":{\"type\":\"boolean\"}}", "[\"screen\",\"id\"]"},
-            {"type", "输入框输入文字（替换原内容）",
-             "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}}",
-             "[\"screen\",\"id\",\"text\"]"},
-            {"scroll", "滚动列表", "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]}}",
-             "[\"screen\",\"direction\"]"},
-            {"key", "系统键", "{\"key\":{\"type\":\"string\",\"enum\":[\"back\",\"home\",\"recents\",\"notifications\"]},\"screen\":{\"type\":\"string\"}}", "[\"key\"]"},
-            {"tap_xy", "按最近截图坐标操作（元素找不到时用）",
-             "{\"observation\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"long\",\"swipe\"]},"
-            +"\"x2\":{\"type\":\"integer\"},\"y2\":{\"type\":\"integer\"},\"duration_ms\":{\"type\":\"integer\"}}",
-             "[\"observation\",\"x\",\"y\"]"},
-            {"handoff", "把手机交给用户完成敏感步骤",
-             "{\"reason\":{\"type\":\"string\"}}", "[\"reason\"]"},
             {"diagnostics", "白名单诊断段读取", "{\"section\":{\"type\":\"string\",\"enum\":[\"summary\",\"evidence\",\"appErrors\",\"engine\",\"failure\",\"voice\"]},\"refresh\":{\"type\":\"boolean\"}}", "[]"},
             {"calendar_list", "读 Android 日历日程（最多31天/50条）", "{\"start_date\":{\"type\":\"string\"},\"end_date\":{\"type\":\"string\"}}", "[\"start_date\",\"end_date\"]"},
             {"shadow_display", "开关/查询影子屏（overlay_display_devices 模拟辅助显示，MIUI 半透明悬浮小窗）",

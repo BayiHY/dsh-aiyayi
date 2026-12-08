@@ -23,9 +23,10 @@ AJ="$MAT/android-all-14.jar"
 FR="$MAT/framework-res.apk"   # 备用：android-all 判坏时的资源表（现用 android-all 当 -I）
 VARIANT="${APK_VARIANT:-selftest}"
 
+# vc41：dx 探测延迟到回退分支（D8 路线不需要 dx；本 proot 无 android-sdk build-tools，
+# 有 r8 jar 就走 D8，硬检挪到 USE_D8=0 的分支里才拦）。
 TOOL_DX="$(command -v dx || true)"
 [ -z "$TOOL_DX" ] && TOOL_DX="/usr/lib/android-sdk/build-tools/debian/dx"
-[ -x "$TOOL_DX" ] || { echo "[FATAL] 找不到 dx" >&2; exit 1; }
 [ -f "$AJ" ] || { echo "[FATAL] 找不到 $AJ（android-all-14 编译表）" >&2; exit 1; }
 
 # p4 修 NoSuchMethodError:metafactory：libadb 的 AbsAdbConnectionManager/AdbConnection 含
@@ -40,16 +41,15 @@ else
   echo "[WARN] 无 $R8JAR，回退 dx（libadb lambda 不 desugar，调 libadb 会 NoSuchMethodError）"
 fi
 
-KS="${PANEL_KS:-$PROJ/tools/selftest-debug.keystore}"
-KS_ALIAS="${PANEL_KS_ALIAS:-yiyiselftest}"
-KS_PASS="${PANEL_KS_PASS:-yiyiselftest2026}"
+# vc41：签名凭证正位=/sdcard/1/dsh/secrets/aiyayi-launcher.keystore（2eee0901 系，
+# 12-04 凭证三层分离正档；vc61 教训=缺省回落 selftest keystore 会报"签名不同"，
+# 故默认值直接指正位，跨变体重编仍显式带 PANEL_KS* 环境变量）。
+KS="${PANEL_KS:-/sdcard/1/dsh/secrets/aiyayi-launcher.keystore}"
+KS_ALIAS="${PANEL_KS_ALIAS:-aiyayi}"
+KS_PASS="${PANEL_KS_PASS:-aiyayi2026}"
 if [ ! -f "$KS" ]; then
-  echo "[i] 生成自测版专用 keystore（与面板 aiyayi 密钥无关）"
-  mkdir -p "$PROJ/tools"
-  keytool -genkeypair -keystore "$KS" -alias "$KS_ALIAS" \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass "$KS_PASS" -keypass "$KS_PASS" \
-    -dname "CN=yiyi-selftest-panel, OU=aiyayi, O=aiyayi, C=CN"
+  echo "[FATAL] 签名钥不存在：$KS（vc41 起默认指 /sdcard/1/dsh/secrets/ 正位；缺钥停报，绝不自动生成——自动生成的 key 装机必炸'签名不同'，vc61 教训）" >&2
+  exit 1
 fi
 
 # ---- 变体校验（manifest 已参数化为 selftest 值；panel 出口=发布时手工改回，此处只校验）----
@@ -61,10 +61,10 @@ fi
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/gen" "$BUILD/lib-staging"
 
-# ---- lib 依赖集齐（apt 三件 + bc 三件）----
+# ---- lib 依赖集齐（apt 三件 + bc 三件；vc41：bc 走 apt /usr/share/java 实位——
+#      /root/.dsh/apk-surgery 是旧世界路径，本 proot 无此目录）----
 for j in /usr/share/java/xz-1.9.jar /usr/share/java/commons-compress-1.25.0.jar \
-         /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar \
-         /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar \
+         /usr/share/java/bcprov.jar /usr/share/java/bcpkix.jar /usr/share/java/bcutil.jar \
          "$PROJ/lib/libadb-android-3.1.1.jar" "$PROJ/lib/spake2-android-2.2.1.jar" \
          "$PROJ/lib/conscrypt-android-2.5.2.jar" "$PROJ/lib/androidx-annotation-1.9.1.jar"; do
   [ -f "$j" ] || { echo "[FATAL] 缺依赖 jar：$j" >&2; exit 1; }
@@ -85,7 +85,7 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as out:
             continue
         out.writestr(n, src.read(n))
 PYXZ
-DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
+DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /usr/share/java/bcprov.jar /usr/share/java/bcpkix.jar /usr/share/java/bcutil.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
 
 # ---- 2.4 launcher.py 快照守卫（vc40 教训件回归：修复没进包=FATAL）----
 #   对照锚三选一（首个非空生效）：
@@ -194,6 +194,7 @@ if [ "$USE_D8" = "1" ]; then
     > "$BUILD/d8.log" 2>&1 || { tail -30 "$BUILD/d8.log"; exit 1; }
   echo "[ok] d8 desugared"
 else
+  [ -x "$TOOL_DX" ] || { echo "[FATAL] 无 r8 jar 且找不到 dx——两路都断，停" >&2; exit 1; }
   "$TOOL_DX" --dex --min-sdk-version 26 --multi-dex --output="$BUILD/dexout" \
     "$BUILD/classes" $DX_LIBS > "$BUILD/dx.log" 2>&1 || { tail -20 "$BUILD/dx.log"; exit 1; }
 fi
@@ -253,5 +254,8 @@ echo "[ok] sign -> $OUT"
 
 # ---- 8. 自验 ----
 apksigner verify "$OUT" && echo "[ok] apksigner verify"
+# vc41（vc61 教训制度化）：实签指纹必须打出来对尺——生产壳须 2eee0901 系才许交卷
+echo "[cert] 实签证书指纹（红线对尺：生产壳=2eee0901 系）:"
+apksigner verify --print-certs "$OUT" | grep -iE "SHA-256|Signer #" | head -4
 aapt dump badging "$OUT" | grep -E "^package|application-label" | head -3
 echo "[done] $OUT ($(stat -c%s "$OUT") bytes)"

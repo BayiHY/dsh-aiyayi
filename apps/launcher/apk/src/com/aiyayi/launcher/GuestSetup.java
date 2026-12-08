@@ -388,8 +388,26 @@ public final class GuestSetup {
         copyAssetTo(assetName, dst);
     }
 
-    /** vc52 ①：assets → 宿主任意路径逐字对拷（同长跳过幂等；独立面板部署件用——
-     *  面板本体文件住 APP filesDir（rootfs 外），装机更新不再受 rootfs 快照漂移影响）。 */
+    /** vc41 ⑤：读 assets 件 sha256（闸门对尺用；读失败抛给调用方。自测壳 vc40 同款）。 */
+    static String assetSha256(String assetName) throws Exception {
+        Context ctx = AppCtx.get();
+        InputStream in = ctx.getAssets().open(assetName);
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        in.close();
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : md.digest())
+            sb.append(Character.forDigit((b >> 4) & 15, 16)).append(Character.forDigit(b & 15, 16));
+        return sb.toString();
+    }
+
+    /** vc52 ①：assets → 宿主任意路径逐字对拷。
+     *  vc41 ②（vc39 施工单 D 项顺手件）：回灌判据升级为「长度+sha256」双一致 → 跳过
+     *  （真幂等）——vc52 的"同长跳过"名不副实（同长不同内容照样回灌），assets 字节本就
+     *  整读进内存，加 sha 代价小。deployLauncher 每次引擎启动经此写 rootfs 实体位
+     *  （launcher.py/launcher-patch.py），此处堵死"长度巧合相同"的漏判。 */
     static void copyAssetTo(String assetName, File dst) throws Exception {
         Context ctx = AppCtx.get();
         InputStream in = ctx.getAssets().open(assetName);
@@ -399,7 +417,11 @@ public final class GuestSetup {
         while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
         in.close();
         byte[] data = bos.toByteArray();
-        if (dst.isFile() && dst.length() == data.length) return;
+        if (dst.isFile() && dst.length() == data.length) {
+            String dstSha = MigImporter.sha256File(dst);
+            String assetSha = assetSha256(assetName);
+            if (dstSha.equalsIgnoreCase(assetSha)) return; // 内容一致：真幂等跳过
+        }
         File p = dst.getParentFile();
         if (p != null) p.mkdirs();
         OutputStream o = new FileOutputStream(dst);

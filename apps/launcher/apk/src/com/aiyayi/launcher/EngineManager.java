@@ -860,6 +860,88 @@ public final class EngineManager {
         return startPanel(ctx, rootfs);
     }
 
+    /**
+     * vc41 ①⑤：面板热修闸门判定（单点核，startPanel 消费；照自测壳 vc40 终态搬运——
+     * 3090 图景：panel/ 真身=startPanel 文件 bind 源=运行面板消费件，本闸护的就是它）。
+     * 双保险语义（对齐 vc39 注释原意"热修件防被装机更新链冲回 APK 内置版本"）：
+     * <ul>
+     *   <li>A. 标记在位（MigImporter.panelHotfixActive，与写点同源于
+     *       panelHotfixFlagFile 单点路径）→ 跳过覆盖；</li>
+     *   <li>B. 标记丢失但落位 panel/launcher.py 内容≠assets 版（sha256 对尺）→
+     *       同样跳过——标记写盘静默失败时内容比对兜底；</li>
+     *   <li>⑤ 过闸门后三方对尺：落位件 sha vs assets sha vs 热修包 manifest 值，
+     *       不符时 boot log 告警（告警能力，不是闸门，失败不挡拉起）。</li>
+     * </ul>
+     *
+     * @return 闸门判定文案；空串=无热修，走 assets 覆盖（装机即更新正常链）。
+     */
+    static String panelHotfixGate(Context ctx, File panelDir) {
+        File dst = new File(panelDir, "launcher.py");
+        boolean flagActive = MigImporter.panelHotfixActive(ctx);
+        String assetsSha;
+        String dstSha;
+        try { assetsSha = GuestSetup.assetSha256("rootfs/launcher.py"); }
+        catch (Exception e) { assetsSha = ""; }
+        try { dstSha = dst.isFile() ? MigImporter.sha256File(dst) : ""; }
+        catch (Exception e) { dstSha = ""; }
+        boolean contentDiffers = !dstSha.isEmpty() && !assetsSha.isEmpty()
+                && !dstSha.equalsIgnoreCase(assetsSha);
+        if (!flagActive && !contentDiffers) return ""; // 无热修痕迹：正常 assets 覆盖
+
+        StringBuilder sb = new StringBuilder();
+        if (flagActive) sb.append("标记在位");
+        if (contentDiffers) {
+            if (sb.length() > 0) sb.append(" + ");
+            sb.append("落位件≠assets 版（sha 对尺兜底闸）");
+        }
+        sb.append("——跳过 assets 覆盖 launcher.py");
+        // ⑤ 三方对尺告警（热修包 manifest 若在位）
+        try {
+            File[] pack = MigImporter.locatePanelHotfixPack(ctx);
+            String manifestSha = "";
+            if (pack != null) {
+                org.json.JSONObject m = new org.json.JSONObject(new String(
+                        java.nio.file.Files.readAllBytes(pack[1].toPath()), "UTF-8"));
+                org.json.JSONArray farr = m.optJSONArray("files");
+                if (farr != null) for (int i = 0; i < farr.length(); i++) {
+                    org.json.JSONObject f = farr.getJSONObject(i);
+                    if ("panel/launcher.py".equals(f.optString("tar"))) {
+                        manifestSha = f.optString("sha256", "");
+                        break;
+                    }
+                }
+            }
+            if (!manifestSha.isEmpty() && !dstSha.isEmpty()
+                    && !dstSha.equalsIgnoreCase(manifestSha)) {
+                BootLogFeed.fail("vc41 热修对尺告警：落位 launcher.py sha=" + dstSha.substring(0, 8)
+                        + " ≠ 最近热修包 manifest sha=" + manifestSha.substring(0, 8)
+                        + "（落位件可能被外力改写或包选错——请核对）");
+                sb.append("；⚠落位件≠manifest 值（已告警）");
+            } else if (!dstSha.isEmpty()) {
+                sb.append("；落位件 sha=").append(dstSha.substring(0, Math.min(8, dstSha.length())));
+            }
+        } catch (Throwable ignore) { /* 对尺失败不挡拉起（告警能力，不是闸门） */ }
+        return sb.toString();
+    }
+
+    /**
+     * vc41 ④：startPanel 闸门判定落盘 external dir（aiyayi-panel-gate.json，
+     * 每次拉起覆盖写）——launcher.py 的 /api/migrate/status 据此回显最近一次
+     * 拉起的闸门判定（import_evidence.gate 字段）。失败静默（sidecar 是观测件不是闸门）。
+     */
+    private static void writePanelGateSidecar(Context ctx, String gateDecision) {
+        try {
+            File ext = ctx.getExternalFilesDir(null);
+            if (ext == null) return;
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("ts", System.currentTimeMillis());
+            o.put("gateDecision", gateDecision == null ? "" : gateDecision);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(ext, "aiyayi-panel-gate.json"));
+            fo.write(o.toString().getBytes("UTF-8"));
+            fo.close();
+        } catch (Throwable ignore) { }
+    }
+
     private static boolean startPanel(Context ctx, File rootfs) {
         try {
             File filesDir = ctx.getFilesDir();
@@ -872,7 +954,18 @@ public final class EngineManager {
             // 引擎 proot 内旧前缀链面板=自家 uid 且带 AY_SELF_MODE=1，一并清=分层收口）。
             reapOrphanPanelProcs(ctx);
             // ① 部署件落位（assets → <filesDir>/panel/，逐字对拷=装机即更新）
-            GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+            // vc41 面板热修闸门（照自测壳 vc40 终态搬运）：标记在位或落位件 sha≠assets 版
+            // → 跳过 assets 覆盖 launcher.py（MigImporter panel/ 族落位的热修件防被装机
+            // 更新链冲回 APK 内置版本）；config.json 照常重写（壳层自管件，热修包也不该碰
+            // 它）。恢复官方版=MigImporter.clearPanelHotfix（清标记+回灌）或本闸门自行失效
+            // （用户清 APP 数据）。T2 时序：闸门判定落 boot log + external sidecar。
+            String gate = panelHotfixGate(ctx, panelDir);
+            if (!gate.isEmpty()) {
+                BootLogFeed.ok("vc41 面板热修闸门：" + gate);
+            } else {
+                GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+            }
+            writePanelGateSidecar(ctx, gate); // vc41 ④：闸门判定落 external sidecar，/api/migrate/status 回显
             writePanelConfig(new File(panelDir, "config.json"));
             String filesPath = filesDir.getAbsolutePath();
             String rootfsPath = rootfs.getAbsolutePath();

@@ -1,0 +1,206 @@
+{
+  "_meta": {
+    "generator": "extract_prod_baseline.py（本文件；改判定先改提取器再重生成，勿手编 JSON）",
+    "正本": "自测壳 apps/selftest/apk 源码实况（李浩 2026-12-08 13:58 口径：基准=自测壳提取，不手写静态清单）",
+    "单向同步规则": "生产壳若有临时更新（热修/手工补丁），必须当日回流自测壳源码并标注来源，保自测≥生产；回流动作进出包 checklist",
+    "生成时间": "2026-12-08 14:20 +0800"
+  },
+  "phone_tool_face": {
+    "source": "apps/selftest/apk/src/com/aiyayi/launcher/PhoneBridgeServer.java",
+    "declared(自测壳声明)": [
+      "android_shell",
+      "apps",
+      "open",
+      "intent",
+      "notify",
+      "clipboard",
+      "screen",
+      "collect",
+      "tap",
+      "type",
+      "scroll",
+      "key",
+      "tap_xy",
+      "handoff",
+      "diagnostics",
+      "calendar_list",
+      "shadow_display"
+    ],
+    "readonly_denied(自测壳闸黑名单)": [
+      "type",
+      "scroll",
+      "key",
+      "tap_xy",
+      "collect"
+    ],
+    "usable(声明-闸=自测壳实况可用)": [
+      "android_shell",
+      "apps",
+      "open",
+      "intent",
+      "notify",
+      "clipboard",
+      "screen",
+      "tap",
+      "handoff",
+      "diagnostics",
+      "calendar_list",
+      "shadow_display"
+    ],
+    "prod_baseline(生产壳勿扰白名单=自测可用面再收紧)": [
+      "screen",
+      "apps",
+      "intent",
+      "notify",
+      "diagnostics",
+      "calendar_list",
+      "shadow_display"
+    ],
+    "prod_removed": [
+      "android_shell",
+      "clipboard",
+      "collect",
+      "handoff",
+      "key",
+      "open",
+      "scroll",
+      "tap",
+      "tap_xy",
+      "type"
+    ],
+    "own_verbs(自有动词并行)": [
+      "probe",
+      "status",
+      "exec",
+      "audit.tail",
+      "audit.query",
+      "audit.stats"
+    ]
+  },
+  "ui_absence(勿扰 UI 三口)": [
+    {
+      "assert": "no_hotfix_tile_in_assets",
+      "detail": "生产壳 assets/rootfs/launcher.py 无 __HOTFIX_TILE__ 渲染段",
+      "probe": "assets/rootfs/launcher.py 内 '__HOTFIX_TILE__' 计数 == 0"
+    },
+    {
+      "assert": "no_panel_hotfix_deeplink",
+      "detail": "生产壳 AndroidManifest.xml 无 aiyayi://panel-hotfix 深链注册",
+      "probe": "AndroidManifest.xml 内 'panel-hotfix' 计数 == 0"
+    },
+    {
+      "assert": "no_hotfix_ui_in_migration",
+      "detail": "生产壳 MigrationActivity 无热修卡/确认闸 UI",
+      "probe": "MigrationActivity.java 内 'hotfix|Hotfix' 计数 == 0"
+    }
+  ],
+  "versions": {
+    "selftest(正本现役)": {
+      "package": "com.aiyayi.yayiselftest",
+      "versionCode": 40,
+      "versionName": "0.4.8-alpha"
+    },
+    "prod(制品现役)": {
+      "package": "com.aiyayi.launcher",
+      "versionCode": 64,
+      "versionName": "0.6.28-alpha"
+    },
+    "rule": "两壳各自序列递增；生产出包 versionCode 必须 > 装机现役（本单 64）",
+    "installed(现役装机器)": {
+      "versionCode": 63,
+      "versionName": "0.6.27-alpha",
+      "note": "bff7c30 OAuth 批预备号（未实装；装机现役=62/vc62，63>62 覆盖放行，64>63 续号合法）"
+    }
+  },
+  "gate_nine(闸门九项+黑匣子标志符)": [
+    {
+      "item": "① 闸门双保险",
+      "file": "EngineManager.java",
+      "symbols": [
+        "panelHotfixGate",
+        "落位件≠assets 版"
+      ]
+    },
+    {
+      "item": "② copyAssetTo 长+sha 双判据",
+      "file": "GuestSetup.java",
+      "symbols": [
+        "assetSha256",
+        "equalsIgnoreCase(assetSha)"
+      ]
+    },
+    {
+      "item": "③ 标记读写同源",
+      "file": "MigImporter.java",
+      "symbols": [
+        "panelHotfixFlagFile",
+        "panelHotfixActive",
+        "clearPanelHotfix"
+      ]
+    },
+    {
+      "item": "④ 黑匣子时序+字段",
+      "file": "MigImporter.java",
+      "symbols": [
+        "hotfixFlagWritten",
+        "hotfixFlagPath",
+        "hotfixFlagError",
+        "hotfixFlagBefore",
+        "hotfix_sha256",
+        "triggerSource",
+        "gateDecision",
+        "panel_all"
+      ]
+    },
+    {
+      "item": "⑤ 三方对尺告警",
+      "file": "EngineManager.java",
+      "symbols": [
+        "manifestSha",
+        "热修对尺告警"
+      ]
+    },
+    {
+      "item": "⑥ panel/ 豁免 target-newer",
+      "file": "MigImporter.java",
+      "symbols": [
+        "isPanelMember"
+      ]
+    },
+    {
+      "item": "⑦ panel/ 映射族",
+      "file": "MigImporter.java",
+      "symbols": [
+        "PANEL_DIR",
+        "PANEL_LAUNCHER",
+        "PANEL_HOTFIX_FLAG"
+      ]
+    },
+    {
+      "item": "⑧ 选包序号+壳适用",
+      "file": "MigImporter.java",
+      "symbols": [
+        "hotfixSeqOf",
+        "locatePanelHotfixPack",
+        "HOTFIX_PREFIX"
+      ]
+    },
+    {
+      "item": "⑨ staging 历史清扫",
+      "file": "MigImporter.java",
+      "symbols": [
+        "STAGING_PREFIX",
+        "rmrfQuiet(k)"
+      ]
+    },
+    {
+      "item": "④消费端 import_evidence",
+      "file": "assets/rootfs/launcher.py",
+      "symbols": [
+        "_mig_last_import_evidence",
+        "import_evidence",
+        "aiyayi-panel-gate"
+      ]
+    }
+  ]
+}
