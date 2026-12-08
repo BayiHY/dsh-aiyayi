@@ -135,6 +135,9 @@ window.__ModuleLoader__?.load({
           .then(function (data) {
             if (!data || !data.ok || !Array.isArray(data.devices)) return attempt();
             servedOrigin = origin;
+            // 端点成功≠有设备（16:52 实锤：3093=200 空、3091=200 有数据）：
+            // 空列表同样回退下一源，否则对面世界的真数据被"成功空"永久掩盖
+            if (data.devices.length === 0) return attempt();
             return data.devices.filter(function (d) {
               return d && typeof d.url === "string" && typeof d.name === "string";
             });
@@ -314,8 +317,8 @@ window.__ModuleLoader__?.load({
 
     exports.apply = apply;
     exports.inject = inject;
-    // 测试钩子（node --test 用纯函数）
-    exports.__testing = { isSameMachine, isCurrentDevice, panelOrigins };
+    // 测试钩子（node --test 用纯函数；fetchDevices 供桩注入 fetch 后行为验证）
+    exports.__testing = { isSameMachine, isCurrentDevice, panelOrigins, fetchDevices };
     return module.exports;
   }
 });
