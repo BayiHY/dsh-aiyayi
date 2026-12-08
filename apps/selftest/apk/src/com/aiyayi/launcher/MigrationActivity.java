@@ -76,6 +76,11 @@ public class MigrationActivity extends Activity {
     private List<JSONObject> instances = new ArrayList<>();
     private boolean busy = false;
     private boolean hotfixBusy = false;      // vc39 面板热修防重入（导入中再点拒绝）
+    // vc40 ⑦：深链 auto_run 二段确认——深链属外部可拉起面（任意 APP 可
+    // am start -d aiyayi://panel-hotfix?run=1），改写面板活件必须有真人确认闸
+    //（对齐迁移主链授权屏口径：明示将改写哪些件 → 用户点头才动手）。
+    private boolean hotfixConfirmPending = false;
+    private android.app.AlertDialog hotfixConfirmDialog;
     private Button hotfixBtn;                // vc39 面板热修按钮
     private Button hotfixRestoreBtn;         // vc39 恢复官方版按钮
     private TextView hotfixStatus;           // vc39 热修状态行（对齐 TTS 磁贴：按钮+状态行+日志尾）
@@ -199,11 +204,12 @@ public class MigrationActivity extends Activity {
         page.addView(hotfixCard);
         refreshHotfixState();
 
-        // vc39：aiyayi://panel-hotfix?run=1 深链直达=开页即跑导入（控制页磁贴一步触发；
-        // 不带 run=1 只开页，用户手点——授权屏口径同迁移主链）
+        // vc39：aiyayi://panel-hotfix?run=1 深链直达=开页后弹确认闸（vc40 ⑦：深链属
+        // 外部可拉起面，改写面板活件必须真人点头；按钮主口不弹此闸——按钮本身就是
+        // 确认动作）。确认后才跑导入（runPanelHotfix）。
         if ("1".equals(getIntent() == null ? null : getIntent().getStringExtra("auto_run"))) {
             hotfixStatus.post(new Runnable() { @Override public void run() {
-                if (!hotfixBusy) runPanelHotfix();
+                if (!hotfixBusy) showHotfixConfirmGate("deep-link");
             }});
         }
 
@@ -571,7 +577,63 @@ public class MigrationActivity extends Activity {
 
     private void onPanelHotfixClicked() {
         if (hotfixBusy) { status("面板热修进行中，忽略重复点击", WARN); return; }
-        runPanelHotfix();
+        // vc40 ⑦：按钮主口=用户亲手点，本身就是确认，直接跑（触发源记 UI）。
+        runPanelHotfix("UI");
+    }
+
+    /** vc40 ⑦：深链 auto_run 的确认闸（对齐迁移主链授权屏口径）——明示将改写的
+     *  panel/ 件，用户点「确认导入」才真跑；取消=只开页不动面板。深链是外部可拉起
+     *  面（任意 APP am start 可达），改写活件必须有真人点头这道闸。 */
+    private void showHotfixConfirmGate(final String triggerSource) {
+        if (hotfixConfirmPending) return; // 防重复弹
+        hotfixConfirmPending = true;
+        // 预读包成分给确认文案（读失败也照弹——闸门不依赖预览成功）
+        String preview;
+        try {
+            File[] pack = MigImporter.locatePanelHotfixPack(this);
+            if (pack == null) {
+                preview = "未找到热修包（需 aiyayi-panel-hotfix-*.tar.gz + 同名 .manifest.json）";
+            } else {
+                org.json.JSONObject m = new org.json.JSONObject(new String(
+                        java.nio.file.Files.readAllBytes(pack[1].toPath()), "UTF-8"));
+                StringBuilder names = new StringBuilder();
+                org.json.JSONArray farr = m.optJSONArray("files");
+                if (farr != null) for (int i = 0; i < farr.length(); i++) {
+                    String n = farr.getJSONObject(i).optString("tar", "");
+                    if (n.startsWith("panel/")) names.append(names.length() == 0 ? "" : "、").append(n);
+                }
+                preview = "包：" + pack[0].getName()
+                        + (names.length() == 0 ? "\n（无 panel/ 成员，导入会被拒）"
+                                               : "\n将改写：" + names);
+            }
+        } catch (Throwable t) {
+            preview = "包成分预读失败：" + t.getClass().getSimpleName() + "（导入时仍会全面校验）";
+        }
+        final String msg = "深链触发的面板热修需确认（触发源=" + triggerSource + "）。\n"
+                + preview + "\n\n导入会改写面板部署件并自动重启面板，确认执行？";
+        hotfixConfirmDialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("面板热修确认")
+                .setMessage(msg)
+                .setPositiveButton("确认导入", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        hotfixConfirmPending = false;
+                        runPanelHotfix("deep-link");
+                    }
+                })
+                .setNegativeButton("取消", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        hotfixConfirmPending = false;
+                        hotfixStatus.setText("深链热修已取消（未导入；可手点按钮执行）");
+                        hotfixStatus.setTextColor(SUB);
+                        log("深链热修确认闸：用户取消", WARN);
+                    }
+                })
+                .setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
+                    @Override public void onCancel(android.content.DialogInterface d) {
+                        hotfixConfirmPending = false;
+                    }
+                })
+                .show();
     }
 
     /** 深链入口（aiyayi://panel-hotfix）：MainActivity 冷启/热路由调。
@@ -585,11 +647,13 @@ public class MigrationActivity extends Activity {
         ctx.startActivity(it);
     }
 
-    /** 热修主链（worker 线程）：定位包 → 授权确认 → MigImporter.importPack（panel/
+    /** 热修主链（worker 线程）：定位包 → MigImporter.importPack（panel/
      *  族映射+全套安全语义） → 状态回报 → 停面板 → startPanel 重启（新 launcher.py
      *  bind 生效；startPanel 内置热修闸门保住热修件不被 assets 回灌）。
-     *  防重入：hotfixBusy 原子闸（按钮与深链两口共用）。 */
-    private void runPanelHotfix() {
+     *  防重入：hotfixBusy 原子闸（按钮与深链两口共用）。
+     *  vc40 A2/⑦：triggerSource 进黑匣子（deep-link/UI/other）——07:10 两条非本人
+     *  触发的 skippedSame 现场悬案，下次一眼看清谁在触发。 */
+    private void runPanelHotfix(String triggerSource) {
         hotfixBusy = true;
         hotfixBtn.setEnabled(false);
         hotfixStatus.setText("热修：定位包…");
@@ -642,7 +706,8 @@ public class MigrationActivity extends Activity {
                         }
                     }
                 };
-                final MigImporter.Result r = MigImporter.importPack(self, pack[0], manifest, cb);
+                final MigImporter.Result r = MigImporter.importPack(
+                        self, pack[0], manifest, cb, triggerSource);
                 okFlag = r.ok && r.panelApplied > 0;
                 final String msg;
                 if (r.ok && r.panelApplied > 0) {

@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import glob
 import signal
 import socket
 import stat
@@ -1731,6 +1732,46 @@ def _mig_state_snapshot():
     return dict(MIG_STATE)
 
 
+def _mig_last_import_evidence():
+    """vc40 ④：APP 侧证据回显——读最近导入黑匣子（aiyayi-mig-result-*.json，
+    MigImporter 每轮导入都写）与最近拉起闸门判定（aiyayi-panel-gate.json，
+    startPanel 每次覆盖写），挑关键字段回显给 /api/migrate/status 消费方
+    （导入链生效性/闸门/触发源一眼可查；热修排障用）。
+    路径实锤（vc58 bind 口径）：panel proot 只 bind /sdcard 整层，APP external dir
+    在 /sdcard/Android/data/com.aiyayi.yayiselftest/files/——filesDir 内部路径
+    （/data/user/0/...）guest 不可见，/__file__ 相对推算在 bind 视图里是死路。
+    读不到/坏 JSON 返回 None（端点降级为无 evidence 字段，不报错）。"""
+    base = "/sdcard/Android/data/com.aiyayi.yayiselftest/files"
+    out = {}
+    try:
+        cands = sorted(glob.glob(os.path.join(base, "aiyayi-mig-result-*.json")))
+        if cands:
+            with open(cands[-1], "r", encoding="utf-8") as f:
+                j = json.load(f)
+            out["import"] = {
+                "file": os.path.basename(cands[-1]),
+                "ts": j.get("ts"),
+                "package": j.get("package"),
+                "ok": j.get("ok"),
+                "error": j.get("error"),
+                "counts": j.get("counts"),
+                "hotfixFlag": j.get("hotfixFlag"),
+                "gateDecision": j.get("gateDecision"),
+                "hotfix_sha256": j.get("hotfix_sha256"),
+                "triggerSource": j.get("triggerSource"),
+            }
+    except Exception:
+        pass
+    try:
+        gp = os.path.join(base, "aiyayi-panel-gate.json")
+        if os.path.isfile(gp):
+            with open(gp, "r", encoding="utf-8") as f:
+                out["gate"] = json.load(f)
+    except Exception:
+        pass
+    return out or None
+
+
 
 # ---- adb 5555 门禁 + 实例发现（selftest-adb 改造，仅显示层/门禁）----
 ADB5555_HOST = "127.0.0.1"
@@ -2015,8 +2056,15 @@ def api_migrate_run(body):
 
 
 def api_migrate_status():
-    """GET /api/migrate/status：打包状态轮询（包路径/sha256/manifest 路径；凭证值零）。"""
-    return {"ok": True, "state": _mig_state_snapshot()}
+    """GET /api/migrate/status：打包状态轮询（包路径/sha256/manifest 路径；凭证值零）。
+    vc40 ④：附 APP 侧证据 import_evidence（最近导入黑匣子 hotfixFlag/gateDecision/
+    triggerSource/hotfix_sha256 + 最近拉起闸门 gate——导入链生效性与闸门判定回显，
+    排障不再抓瞎）。"""
+    st = {"ok": True, "state": _mig_state_snapshot()}
+    ev = _mig_last_import_evidence()
+    if ev is not None:
+        st["import_evidence"] = ev
+    return st
 
 
 _MIG_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
