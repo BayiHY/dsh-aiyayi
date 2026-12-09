@@ -1,0 +1,18 @@
+{
+  "name": "aiyayi-remote-bridge",
+  "description": "账号设备标签→LoopbackPreview 直开家机 DSH：mode.set→preview.open→真导航（A2 件1，2026-12-09）",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  }
+}
