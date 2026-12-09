@@ -245,3 +245,176 @@ if "LauncherHandler" in globals():
     LauncherHandler.do_GET = _patched_do_GET
     LauncherHandler.do_OPTIONS = _patched_do_OPTIONS
     print("[aiyayi-launcher-patch] ③remote 设备端点已挂：GET /api/remote/devices + /dsh-jump 原型页", flush=True)
+
+
+# ============================================================================
+# 内容④【2026-12-09 A2 件2 · 账号绑定授权窗（面板代持 OAuth QR 流）】
+# 背景：引擎 GUI 里 ds-harness-remote 的绑定/登录会把用户带离 3092 界面且回不来
+#  （"有去无回"族第三例）。李浩 19:19 定案：注册绑定只在 3093 面板做（自家
+#   origin、壳 WebView 返回栈完好），3092 只收结果。
+# 机制（预研八问坐实）：官方 OAuth=QR 模式——3092 侧 POST
+#   /ds-harness-remote/client.account.qr.start {provider} 得 {qrId,scanUrl}，
+#   scanUrl 是官方云页面（不可自定义回调）；3093 代开 scanUrl 让用户在本面板
+#   origin 的 WebView 里完成授权（无需扫自己的二维码），3093 代轮询
+#   client.account.qr.poll，complete 后凭据由 3092 插件自己落盘（token 不经 3093）。
+# 端点（挂在面板 do_GET 路由，同内容③ exec(globals()) 手法）：
+#   GET /api/remote/bind/status  —— 3092 授权态只读视图（status+qr 进行态）
+#   GET /api/remote/bind/qr      —— 发起 qr.start（缓存 qrId）并返回 {scanUrl}
+#   GET /api/remote/bind/poll    —— 代轮询一次 qr.poll，返回 {status,...}
+# 安全：3092 token 从 LAUNCHER_DIR/runtime-url.json 读（内容③同款路径），换
+#   cookie 后调 control route；token/凭据零落盘零日志；面板仅绑 loopback。
+# ============================================================================
+import json as _json_4
+import urllib.request as _urllib_4
+import http.cookiejar as _cookiejar_4
+import threading as _threading_4
+
+_AY_BIND_POLL_INTERVAL = 3.0
+_AY_BIND_STATE = {"qrId": None, "provider": None, "last": None, "done": False, "error": None}
+_AY_BIND_LOCK = _threading_4.Lock()
+
+def _ay_bind_3092_token():
+    """读 LAUNCHER_DIR/runtime-url.json 的 3092 token（内容③同款路径）。"""
+    try:
+        with open(LAUNCHER_DIR + "/runtime-url.json", "r", encoding="utf-8") as f:
+            d = _json_4.load(f)
+        tok = str(d.get("token") or "")
+        port = int(d.get("port") or 3092)
+        return tok, port
+    except Exception:
+        return "", 3092
+
+def _ay_bind_call_control(method, payload):
+    """以 cookie 会话调 3092 control route：GET /?token= 换 dsh-auth cookie 后
+    POST /ds-harness-remote/<method>（官方消息形态 {type,rpcId,method,payload}）。"""
+    tok, port = _ay_bind_3092_token()
+    if not tok:
+        return None, "no-token"
+    cj = _cookiejar_4.CookieJar()
+    op = _urllib_4.build_opener(_urllib_4.HTTPCookieProcessor(cj))
+    try:
+        op.open("http://127.0.0.1:%d/?token=%s" % (port, tok), timeout=8)
+        req = _urllib_4.Request(
+            "http://127.0.0.1:%d/ds-harness-remote/%s" % (port, method),
+            data=_json_4.dumps({"type": "client-request", "rpcId": "panel-bind-%d" % (int(__import__("time").time() * 1000) % 100000000), "method": method, "payload": payload}).encode("utf-8"),
+            headers={"content-type": "application/json"}, method="POST")
+        r = op.open(req, timeout=15)
+        env = _json_4.loads(r.read().decode("utf-8", "replace"))
+        res = env.get("result") or {}
+        if res.get("ok"):
+            return res.get("value"), None
+        err = res.get("error") or {}
+        return None, str(err.get("code") or "") + " " + str(err.get("message") or "")
+    except Exception as e:
+        return None, repr(e)[:160]
+
+def _ay_bind_status_view():
+    value, err = _ay_bind_call_control("status", {})
+    if err:
+        return {"ok": False, "error": err, "qr": _ay_bind_state_public()}
+    host = (value or {}).get("host") or {}
+    return {"ok": True,
+            "authorized": host.get("authorized") is True,
+            "online": host.get("online") is True,
+            "deviceName": (value or {}).get("deviceName"),
+            "deviceId": host.get("deviceId"),
+            "qr": _ay_bind_state_public()}
+
+def _ay_bind_state_public():
+    with _AY_BIND_LOCK:
+        s = dict(_AY_BIND_STATE)
+        s.pop("qrId", None)  # 内部态不外露
+        return s
+
+def _ay_bind_start_qr(provider):
+    with _AY_BIND_LOCK:
+        if _AY_BIND_STATE.get("done") and _AY_BIND_STATE.get("last") == "complete":
+            return {"ok": True, "already": True, "qr": _ay_bind_state_public()}
+        _AY_BIND_STATE.update({"done": False, "error": None, "last": "starting", "provider": provider})
+    value, err = _ay_bind_call_control("client.account.qr.start", {"provider": provider or "zhihu"})
+    if err:
+        with _AY_BIND_LOCK:
+            _AY_BIND_STATE.update({"last": "start-failed", "error": err})
+        return {"ok": False, "error": err}
+    qr_id = str((value or {}).get("qrId") or "")
+    scan_url = str((value or {}).get("scanUrl") or "")
+    if not qr_id or not scan_url:
+        with _AY_BIND_LOCK:
+            _AY_BIND_STATE.update({"last": "start-failed", "error": "bad-qr-session"})
+        return {"ok": False, "error": "bad-qr-session"}
+    with _AY_BIND_LOCK:
+        _AY_BIND_STATE.update({"qrId": qr_id, "last": "waiting-scan", "error": None})
+    # 后台代轮询线程：complete/expired 即停，结果进 _AY_BIND_STATE
+    def _poll_loop():
+        import time as _t
+        deadline = _t.time() + 600
+        while _t.time() < deadline:
+            _t.sleep(_AY_BIND_POLL_INTERVAL)
+            with _AY_BIND_LOCK:
+                qid = _AY_BIND_STATE.get("qrId")
+                if not qid or _AY_BIND_STATE.get("done"):
+                    return
+            v, e = _ay_bind_call_control("client.account.qr.poll", {"qrId": qid})
+            if e:
+                continue  # 瞬时失败容忍，下一轮再试
+            st = (v or {}).get("status")
+            if st in ("pending",):
+                continue
+            with _AY_BIND_LOCK:
+                _AY_BIND_STATE.update({"last": st or "unknown", "done": True, "qrId": None,
+                                        "error": None if st == "complete" else ("qr-" + str(st))})
+            return
+        with _AY_BIND_LOCK:
+            if not _AY_BIND_STATE.get("done"):
+                _AY_BIND_STATE.update({"last": "expired", "done": True, "qrId": None, "error": "timeout"})
+    _threading_4.Thread(target=_poll_loop, daemon=True).start()
+    return {"ok": True, "scanUrl": scan_url, "provider": provider or "zhihu", "qr": _ay_bind_state_public()}
+
+def _ay_bind_poll_once():
+    with _AY_BIND_LOCK:
+        return {"ok": True, "qr": _ay_bind_state_public()}
+
+def _ay_bind_do_GET(self):
+    """内容④路由（同内容③挂法：原 do_GET 前置分支，未命中走原链）。"""
+    from urllib.parse import urlparse as _up4
+    path = _up4(self.path).path
+    if path == "/api/remote/bind/status":
+        body = _json_4.dumps(_ay_bind_status_view(), ensure_ascii=False).encode("utf-8")
+    elif path == "/api/remote/bind/qr":
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+            payload = _json_4.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+        except Exception:
+            payload = {}
+        body = _json_4.dumps(_ay_bind_start_qr(str(payload.get("provider") or "zhihu")), ensure_ascii=False).encode("utf-8")
+    elif path == "/api/remote/bind/poll":
+        body = _json_4.dumps(_ay_bind_poll_once(), ensure_ascii=False).encode("utf-8")
+    else:
+        return False
+    self.send_response(200)
+    self.send_header("Content-Type", "application/json; charset=utf-8")
+    self.send_header("Content-Length", str(len(body)))
+    self.send_header("Cache-Control", "no-store")
+    self.send_header("Access-Control-Allow-Origin", AY_DSH_GUI_ORIGIN)
+    self.send_header("Vary", "Origin")
+    self.end_headers()
+    try:
+        self.wfile.write(body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    return True
+
+# 挂载（内容③同手法）：在 patched do_GET 里再套一层内容④路由；直接改内容③的
+# _patched_do_GET 会造成两内容耦合，这里独立包一层（先④后③再原链）。
+if "LauncherHandler" in globals() and "_ay_bind_installed" not in globals():
+    _ay_bind_prev_do_GET = LauncherHandler.do_GET
+    def _ay_bind_patched_do_GET(self):
+        try:
+            if _ay_bind_do_GET(self):
+                return
+        except Exception:
+            pass  # 授权窗内部异常：落回下层路由，不拖死面板
+        _ay_bind_prev_do_GET(self)
+    LauncherHandler.do_GET = _ay_bind_patched_do_GET
+    _ay_bind_installed = True
+    print("[aiyayi-launcher-patch] ④账号绑定授权窗已挂：GET /api/remote/bind/{status,qr,poll}", flush=True)
