@@ -13,15 +13,15 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
 
 const root = mkdtempSync(join(tmpdir(), 'aiyayi-schema-v2-'))
 mkdirSync(join(root, 'memories'), { recursive: true })
 process.env.AIYAYI_HOME = root
 
-const homeLib = await import(pathToFileURL(new URL('../lib/home.js', import.meta.url).pathname).href)
+const homeLib = await import(pathToFileURL(fileURLToPath(new URL('../lib/home.js', import.meta.url))).href)
 homeLib.__testing.setPointerPath(join(root, 'location.json'))
-const { apply } = await import(pathToFileURL(new URL('../lib/index.js', import.meta.url).pathname).href)
+const { apply } = await import(pathToFileURL(fileURLToPath(new URL('../lib/index.js', import.meta.url))).href)
 
 let section = null
 apply({
