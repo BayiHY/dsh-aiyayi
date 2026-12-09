@@ -92,5 +92,8 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bayihy/dsh-aiyayi.git"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5"
   }
 }
