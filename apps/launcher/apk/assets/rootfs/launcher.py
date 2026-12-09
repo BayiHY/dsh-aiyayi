@@ -37,6 +37,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import time as _t   # vc20：模块级别名（页脚 svc/铺 标记用；既有函数内局部导入不受影响）
@@ -1811,6 +1812,288 @@ def api_migrate_status():
     return st
 
 
+# ======================================================================
+# vc42 备份/还原（2026-12-09 李浩定案「DSH 配合备份还原」）：备份=把当前
+# DSH 配置导出成迁移包（结构同现役 aiyayi-mig-pack-*.tar.gz：顶层目录/
+# README.md + root/ → $DSH_HOME + src/dsh-aiyayi-model → 真仓副本），
+# 落正位 /sdcard/aiyayi/backup/dsh-config/；还原=列包+解包落位+软链重放。
+# 与 vc35 老实例迁移链的关系：结构同源（root/ 映射不变），但执行层自洽——
+# 原 mig_pack.py（MIG_PACK_SCRIPT 指向 /root/workspace/aiyayi-launcher/
+# tools/mig_pack.py）已不存在，/api/migrate/run 通道废弃不动；本段自带
+# 打包/落位实现，proot 内 panel 直接读写 /sdcard（bind 挂载）。
+# 包含凭据（.credentials.yaml / openai-gateway/api-key）——UI 提示勿外传。
+# 旧包轮换：同日只留最新（后缀 -rN 递增绝不覆盖既有包）。
+# ======================================================================
+
+BK_ROOT = "/sdcard/aiyayi/backup/dsh-config"
+_BK_STAGING = "/tmp/aybk-staging"          # 打包暂存（/tmp，重启即清）
+BK_APPLY_LOCK = threading.Lock()
+_BK_APPLY_LAST = {"state": None}           # 最近一次还原结果（GET 读取）
+_BK_APPLYING = {"on": False}
+
+_BK_ROOT_MEMBERS = [  # root/ 侧收集白名单（存在的才收；包结构=现役包实勘）
+    "channel-pack", "openai-gateway", "profiles", ".credentials.yaml",
+]
+_BK_ROOT_EXCLUDES = {"node_modules", "pnpm-workspace.yaml", "pnpm-lock.yaml.tmp*",
+                     "*.pre-bk-*", "*.tmp"}  # 现场重装原则：node_modules 不进包（pnpm-lock.yaml 照现役包收）
+_BK_NAME_RE = re.compile(r"^aiyayi-mig-pack-\d{8}-config(?:-r\d+)?\.tar\.gz$")
+
+
+def _bk_line(msg):
+    _f = "/tmp/aybk-apply.log"
+    try:
+        with open(_f, "a", encoding="utf-8") as _h:
+            _h.write("[" + time.strftime("%m-%d %H:%M:%S") + "] " + str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def _bk_build_config_pack(dest_dir):
+    """vc42 备份：把当前 DSH 配置导出成迁移包（结构=现役 20261209 包实勘契约）。
+    返回 (tar 路径, 包内成员数)。"""
+    home = SELF_HOME
+    root_exist = [m for m in _BK_ROOT_MEMBERS
+                  if os.path.exists(os.path.join(home, m))]
+    if not root_exist:
+        raise ApiError("DSH_HOME 无可备份件（%s 下无 channel-pack/profiles 等）" % home)
+    stamp = time.strftime("%Y%m%d")
+    base = "aiyayi-mig-pack-%s-config" % stamp
+    if not os.path.isdir(dest_dir):
+        raise ApiError("备份正位不可用（%s 不存在）" % dest_dir)
+    # 旧包轮换：同名（同日）已存在 → -rN 递增取空号，绝不覆盖既有包
+    seq = 0
+    while True:
+        name = ("%s.tar.gz" % base) if seq == 0 else ("%s-r%d.tar.gz" % (base, seq))
+        if not os.path.exists(os.path.join(dest_dir, name)):
+            break
+        seq += 1
+    pkg_name = name[:-7]
+    work = os.path.join(_BK_STAGING, pkg_name)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(os.path.join(work, "root"), exist_ok=True)
+    members = 0
+    for m in root_exist:
+        srcp = os.path.join(home, m)
+        dstp = os.path.join(work, "root", m)
+        if os.path.isdir(srcp):
+            shutil.copytree(srcp, dstp,
+                            ignore=shutil.ignore_patterns(
+                                "*.bak-*", "*.pre-hotfix-*", "*.pre-mig-bak-*",
+                                "__pycache__", *_BK_ROOT_EXCLUDES),
+                            symlinks=True)
+        else:
+            shutil.copy2(srcp, dstp)
+        members += 1
+    # README（含凭据提示；包名/日期/机况入文）
+    try:
+        with open("/sdcard/1/dsh/runtime-url.json", "r", encoding="utf-8") as _rf:
+            _ru = json.load(_rf)
+        _eng = "engine %s（%s）" % (_ru.get("port"), _ru.get("url", "").split("?")[0])
+    except Exception:
+        _eng = "engine ?"
+    with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as _rm:
+        _rm.write(
+            "# %s — DSH 配置备份包（vc42 面板备份）\n\n"
+            "> ★ 含凭据（.credentials.yaml / openai-gateway/api-key），勿外传此包。\n\n"
+            "- 包日期：%s（vc42 面板层制作，引擎运行中未触碰）\n"
+            "- 引擎：%s\n"
+            "- root/ → $DSH_HOME（%s）；结构=vc42 备份契约（同现役迁移包 root/ 段）。\n\n"
+            "## 恢复\n"
+            "面板控制页「⚙ 配置备份」→「还原」选本包；或手工：root/ 覆盖到 %s 后重启引擎。\n"
+            % (pkg_name, time.strftime("%Y-%m-%d"), _eng, home, home))
+    # tar.gz（顶层目录形如 aiyayi-mig-pack-YYYYMMDD-config/）
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, name)
+    with tarfile.open(dest, "w:gz") as tf:
+        for root, dirs, files in os.walk(work):
+            dirs.sort()
+            for f in sorted(files):
+                fp = os.path.join(root, f)
+                tf.add(fp, arcname=os.path.relpath(fp, _BK_STAGING))
+    shutil.rmtree(work, ignore_errors=True)
+    return dest, members
+
+
+def _bk_list_packs():
+    """列备份包（最新优先）：文件名 + mtime + 字节 + 凭据标记。"""
+    out = []
+    if not os.path.isdir(BK_ROOT):
+        return out
+    for n in sorted(os.listdir(BK_ROOT)):
+        if not _BK_NAME_RE.match(n):
+            continue
+        p = os.path.join(BK_ROOT, n)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.append({"name": n, "bytes": st.st_size,
+                    "mtime": time.strftime("%Y-%m-%d %H:%M",
+                                           time.localtime(st.st_mtime)),
+                    "has_credentials": True})
+    out.sort(key=lambda x: x["name"], reverse=True)
+    return out
+
+
+def _bk_rotate(dirpath, keep_name):
+    """旧包轮换：同目标（aiyayi-mig-pack-*-config）只留 keep_name 一份。
+    命名规则保证同日包后缀 -rN 递增：把「同日前缀」的旧包清掉。"""
+    prefix = keep_name[:len("aiyayi-mig-pack-YYYYMMDD")]
+    removed = []
+    for n in sorted(os.listdir(dirpath)):
+        if n == keep_name or not _BK_NAME_RE.match(n):
+            continue
+        if n.startswith(prefix):
+            try:
+                os.remove(os.path.join(dirpath, n))
+                removed.append(n)
+            except OSError:
+                pass
+    return removed
+
+
+def _bk_verify_pack(tarpath):
+    """tar.gz 结构预检：gzip 完整 + 顶层目录名合法 + root/ 或 README 在位。"""
+    with tarfile.open(tarpath, "r:gz") as tf:
+        names = tf.getnames()
+    tops = set()
+    for n in names:
+        tops.add(n.split("/")[0])
+    if len(tops) != 1:
+        raise ApiError("包结构异常：顶层目录不止一个")
+    top = tops.pop()
+    if not re.match(r"^aiyayi-mig-pack-\d{8}-config", top):
+        raise ApiError("包顶层目录名不合规（应为 aiyayi-mig-pack-YYYYMMDD-config*）")
+    if not any(n == top + "/README.md" or n.startswith(top + "/root/")
+               for n in names):
+        raise ApiError("包缺 README.md / root/ 段（非本家备份包）")
+    return top
+
+
+def _bk_apply_pack(tarpath):
+    """vc42 还原：解包 → root/ 落位 DSH_HOME（逐件备份 .pre-bk-<ts>）→
+    软链重放（dsh-aiyayi/dsh-aiyayi-model 指回 /sdcard/1/dsh/src/）→
+    同日旧包轮换。Bash 侧进程跑，需重启引擎才完全生效。"""
+    top = _bk_verify_pack(tarpath)
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    bak_log, apply_log, skip_log, err_log = [], [], [], []
+    home = SELF_HOME
+    with tarfile.open(tarpath, "r:gz") as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            rel = m.name
+            if not rel.startswith(top + "/root/"):
+                continue  # README/src 段跳过（src 真仓以 /sdcard 为准）
+            dst = os.path.join(home, rel[len(top + "/root/"):])
+            if dst.endswith("/"):
+                continue
+            if not os.path.abspath(dst).startswith(home + os.sep):
+            # 目录穿越防（root/ 内相对路径必须落在 DSH_HOME 内）
+                raise ApiError("包内路径越界（穿越拒绝）：%s" % rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.lexists(dst):
+                if os.path.islink(dst) or os.path.isfile(dst):
+                    b = dst + ".pre-bk-" + ts
+                    shutil.copy2(dst, b, follow_symlinks=False)
+                    bak_log.append(os.path.basename(b))
+                else:
+                    shutil.rmtree(dst)
+            data = tf.extractfile(m).read()  # tarfile 对 seekable 文件支持同句柄随机取成员
+            with open(dst, "wb") as f:
+                f.write(data)
+            os.chmod(dst, m.mode & 0o777 or 0o600)
+            apply_log.append(rel[len(top + "/root/"):])
+    # 软链重放：pnpm file: 声明要真链（结构=12-09 恢复四步的软链步）
+    for link, target in (
+            ("dsh-aiyayi", "/sdcard/1/dsh/src/dsh-aiyayi"),
+            ("dsh-aiyayi-model", "/sdcard/1/dsh/src/dsh-aiyayi-model")):
+        lp = os.path.join(home, "profiles/web/node_modules", link)
+        try:
+            if os.path.isdir(os.path.dirname(lp)):
+                if os.path.islink(lp):
+                    if os.path.realpath(lp) != target:
+                        os.unlink(lp)
+                    else:
+                        continue
+                elif os.path.exists(lp):
+                    shutil.rmtree(lp)
+                os.symlink(target, lp)
+        except OSError as exc:
+            err_log.append("symlink %s: %s" % (link, exc))
+    removed = _bk_rotate(BK_ROOT, os.path.basename(tarpath))
+    return {"applied": len(apply_log), "backed_up": len(bak_log),
+            "skipped": len(skip_log), "errors": err_log,
+            "applied_list": apply_log[:12], "backed_up_list": bak_log[:8],
+            "rotated_away": removed, "tar": os.path.basename(tarpath)}
+
+
+def _bk_apply_worker(tarpath):
+    _BK_APPLYING["on"] = True
+    try:
+        r = _bk_apply_pack(tarpath)
+        r["ok"] = True
+        r["note"] = ("还原完成，重启引擎后生效（credentials/profiles 已换新）。"
+                     "⚠ 包含凭据，备份目录勿外传。")
+        _BK_APPLY_LAST["state"] = r
+        _bk_line("restore ok: %s applied=%s rotated=%s"
+                 % (r["tar"], r["applied"], len(r["rotated_away"])))
+    except Exception as exc:
+        _BK_APPLY_LAST["state"] = {
+            "ok": False, "error": "%s: %s" % (exc.__class__.__name__, exc)[:300],
+            "tar": os.path.basename(str(tarpath))}
+        _bk_line("restore FAIL: %s %s" % (exc.__class__.__name__, exc))
+    finally:
+        _BK_APPLYING["on"] = False
+
+
+def _bk_backup_worker():
+    _BK_APPLYING["on"] = True
+    try:
+        dest, members = _bk_build_config_pack(BK_ROOT)
+        removed = _bk_rotate(BK_ROOT, os.path.basename(dest))
+        _BK_APPLY_LAST["state"] = {
+            "ok": True, "mode": "backup", "package": os.path.basename(dest),
+            "bytes": os.path.getsize(dest), "members": members,
+            "rotated_away": removed,
+            "note": ("备份完成：%s（含凭据，勿外传）。同日旧包已轮换 %d 份。"
+                     % (os.path.basename(dest), len(removed)))}
+        _bk_line("backup ok: %s (%d members)" % (os.path.basename(dest), members))
+    except Exception as exc:
+        _BK_APPLY_LAST["state"] = {
+            "ok": False, "mode": "backup",
+            "error": "%s: %s" % (exc.__class__.__name__, exc)[:300]}
+        _bk_line("backup FAIL: %s %s" % (exc.__class__.__name__, exc))
+    finally:
+        _BK_APPLYING["on"] = False
+
+
+def api_bk_list():
+    return {"ok": True, "packs": _bk_list_packs(), "dir": BK_ROOT,
+            "applying": _BK_APPLYING["on"], "last": _BK_APPLY_LAST["state"]}
+
+
+def api_bk_backup(body):
+    if _BK_APPLYING["on"]:
+        raise ApiError("备份/还原进行中（幂等保护），稍后刷新查询")
+    threading.Thread(target=_bk_backup_worker, daemon=True).start()
+    return {"ok": True, "message": "备份已启动（后台执行；刷新本页看进度与结果）"}
+
+
+def api_bk_restore(body):
+    if _BK_APPLYING["on"]:
+        raise ApiError("备份/还原进行中（幂等保护），稍后刷新查询")
+    name = str((body or {}).get("name") or "")
+    if not _BK_NAME_RE.match(name):
+        raise ApiError("包名不合法（aiyayi-mig-pack-YYYYMMDD-config[-rN].tar.gz）")
+    p = os.path.join(BK_ROOT, name)
+    if not os.path.isfile(p):
+        raise ApiError("包不存在：%s" % name)
+    threading.Thread(target=_bk_apply_worker, args=(p,), daemon=True).start()
+    return {"ok": True, "message": "还原已启动（%s）；完成后本页提示，重启引擎生效" % name}
+
+
+_MIG_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MIG_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -2941,6 +3224,17 @@ __MIG_TILE__
 </div>
 <p class="note" style="margin:0 0 12px;font-size:11px;color:#666">__TILE_NOTE__</p>
 
+<div class="card" id="bkCard" style="border:1px solid #2a3550">
+  <h2>⚙ 配置备份 <span id="bkBadge" style="color:#8a93a6;font-size:12px;font-weight:500">…</span></h2>
+  <p class="note" id="bkNote">DSH 配置（凭证/插件配置/模型配置/账号态）导出成迁移包，落 /sdcard/aiyayi/backup/dsh-config/。★ 包含凭据，勿外传；还原会覆盖当前配置（原件自动备份 .pre-bk-*）并需重启引擎生效。</p>
+  <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+    <button id="btnBkBackup" class="btn primary" style="padding:10px 6px">💾 备份现在</button>
+    <button id="btnBkRestore" class="btn ghost" style="padding:10px 6px">♻ 还原选中包</button>
+  </div>
+  <select id="bkPackSel" style="width:100%;margin-top:8px;background:#141c2c;color:#e8eaed;border:1px solid #2a3550;border-radius:8px;padding:8px;font-size:13px"></select>
+  <p class="note" id="bkDetail" style="margin-top:6px">加载中…</p>
+</div>
+
 <div class="card">
   <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
   <p class="note">账号绑定与设备列表在 APP 原生层完成（登录后设备列表原生显示；浏览器打开面板时按钮跳官方云控制台 dsh.r2049.cn/app）。</p>
@@ -3704,6 +3998,67 @@ setTimeout(vc58RescueRefresh, 5000); // check 有 15s 外呼：回执未到时�
 
 refresh();
 rsRestore();   // 件A：页面加载时恢复在途重启的轮询视图
+
+// ===== vc42 配置备份/还原（李浩 12-09 定案「DSH 配合备份还原」）=====
+// 备份=当前 DSH 配置导出成迁移包（含凭据）；还原=选包覆盖当前配置（原件自动备份）。
+// 旧包轮换：同日只留最新一份。全程 panel python 层执行，需重启引擎才生效。
+let bkState = null;
+async function bkRefresh(){
+  try{
+    const j = await (await fetch('/api/backup/list')).json();
+    bkState = j;
+    const sel = $('bkPackSel'), note = $('bkNote'), det = $('bkDetail'), badge = $('bkBadge');
+    if(!j.ok){ det.textContent = '备份目录不可读：' + (j.error||'?'); return; }
+    sel.innerHTML = '';
+    (j.packs||[]).forEach(p => {
+      const o = document.createElement('option');
+      o.value = p.name;
+      o.textContent = p.name + ' · ' + (p.bytes/1024).toFixed(0) + 'KB · ' + p.mtime + ' · ★含凭据';
+      sel.appendChild(o);
+    });
+    if(j.applying){ badge.textContent = '执行中…'; badge.style.color = '#e8b34b'; }
+    else { badge.textContent = (j.packs||[]).length + ' 个包'; badge.style.color = '#8a93a6'; }
+    if(j.last && j.last.ok){
+      det.style.color = '#3ddc84';
+      det.textContent = j.last.note || ('完成：' + (j.last.package || j.last.tar || ''));
+    } else if(j.last && !j.last.ok){
+      det.style.color = '#ff5c5c';
+      det.textContent = '上次失败：' + (j.last.error||'?');
+    } else if(!(j.packs||[]).length){
+      det.textContent = '备份目录还没有包——点「备份现在」导出第一份。';
+    } else if(!j.applying){
+      det.style.color = '#8a93a6'; det.textContent = '就绪。选包可还原（覆盖当前配置，原件自动备份）。';
+    }
+  }catch(e){ $('bkDetail').textContent = '读取失败：' + e.message; }
+}
+$('btnBkBackup').onclick = async () => {
+  const b = $('btnBkBackup');
+  if(!confirm('备份当前 DSH 配置成迁移包？\\n（含凭据，落 /sdcard/aiyayi/backup/dsh-config/，勿外传）')) return;
+  b.disabled = true; b.textContent = '备份中…';
+  try{
+    const j = await (await fetch('/api/backup/create', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'})).json();
+    if(!j.ok) alert('备份失败：' + (j.error||'?'));
+  }catch(e){ alert('请求失败：' + e.message); }
+  setTimeout(bkRefresh, 800);
+  setTimeout(bkRefresh, 2500);
+  b.disabled = false; b.textContent = '💾 备份现在';
+};
+$('btnBkRestore').onclick = async () => {
+  const name = $('bkPackSel').value;
+  if(!name){ alert('没有可选的备份包'); return; }
+  if(!confirm('还原 ' + name + '？\\n将覆盖当前 DSH 配置（凭证/插件/模型/账号态），原件自动备份，重启引擎后生效。')) return;
+  const b = $('btnBkRestore');
+  b.disabled = true; b.textContent = '还原中…';
+  try{
+    const j = await (await fetch('/api/backup/restore', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})})).json();
+    if(!j.ok) alert('还原失败：' + (j.error||'?'));
+  }catch(e){ alert('请求失败：' + e.message); }
+  setTimeout(bkRefresh, 800);
+  setTimeout(bkRefresh, 3000);
+  b.disabled = false; b.textContent = '♻ 还原选中包';
+};
+bkRefresh();
+setInterval(bkRefresh, 30000);
 </script>
 </body>
 </html>
@@ -3833,6 +4188,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_migrate_instances())
             elif path == "/api/migrate/status":
                 self._send_json(api_migrate_status())
+            elif path == "/api/backup/list":
+                self._send_json(api_bk_list())
             elif path == "/api/migrate/package":
                 _send_mig_package(self, parse_qs(urlparse(self.path).query))
             elif path == "/api/boot_log":
@@ -3886,6 +4243,10 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_runtime_announce(self._read_body_json()))
             elif path == "/api/migrate/run":
                 self._send_json(api_migrate_run(self._read_body_json()))
+            elif path == "/api/backup/create":
+                self._send_json(api_bk_backup(self._read_body_json()))
+            elif path == "/api/backup/restore":
+                self._send_json(api_bk_restore(self._read_body_json()))
             elif path == "/api/config":
                 self._send_json(api_config_post(self._read_body_json()))
             elif path == "/api/plugin/update":

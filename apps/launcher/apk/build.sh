@@ -216,6 +216,8 @@ sys.exit(0 if bytes.fromhex('$HEX') in data else 1)" "$d" 2>/dev/null; then FOUN
 done
 
 # ---- 4. 资源+manifest 打包（assets 带 rootfs 引导件）----
+# vc42：.bak 工作备份不进包（对齐 selftest vc42 修——aapt ignore 追加 *.bak-* 模式）
+export ANDROID_AAPT_IGNORE="_*:*.bak-*"
 aapt package -f -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" -A "$PROJ/assets" \
   -I "$AJ" -F "$BUILD/unsigned.apk" 2>&1 | grep -v '^$' || true
 echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f | wc -l) files)"

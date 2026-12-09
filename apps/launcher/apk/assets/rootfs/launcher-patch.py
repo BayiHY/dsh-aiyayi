@@ -79,13 +79,22 @@ def _remote_devices_payload():
                             "source": "config.remote_hosts"})
     except Exception:
         pass
-    # runtime-url 账本（自家 3090 带 token 实时地址；读文件失败零兜底动作）
+    # runtime-url 账本（自家环境带 token 实时地址；读文件失败零兜底动作）。
+    # 2026-12-08 路径修正：SELF_HOME(/root/.dsh-launch) 下没有 runtime-url.json
+    # （APK 第二实例的账本是 APP 写在 LAUNCHER_DIR 的那份，实测 17:31 存在），
+    # 旧路径恒读空 → 自家环境签恒缺。改读 LAUNCHER_DIR/runtime-url.json；
+    # 名称按读到的 port 动态拼，取不到 port 才回退旧字面量，不再写死 3090。
     try:
-        with open(SELF_HOME + "/runtime-url.json", "r", encoding="utf-8") as f:
+        with open(LAUNCHER_DIR + "/runtime-url.json", "r", encoding="utf-8") as f:
             d = json.load(f)
         url = str(d.get("url") or "")
         if d.get("running") and url:
-            devices.append({"name": "自家环境(3090)", "url": url,
+            _rt_port = d.get("port")
+            try:
+                _rt_name = "自家环境(%d)" % int(_rt_port)
+            except (TypeError, ValueError):
+                _rt_name = "自家环境(3090)"
+            devices.append({"name": _rt_name, "url": url,
                             "same": _same_host(url, AY_DSH_GUI_ORIGIN),
                             "source": "runtime-url.json"})
     except Exception:
