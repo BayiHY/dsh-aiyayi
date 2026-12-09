@@ -128,9 +128,15 @@ public final class GuestSetup {
             blk.append("# vc71 固化：设备标签渲染插件（client 侧动态扫描件，源路径式挂载）\n");
             blk.append("# 本块每次拉起幂等重建，勿手删；插件源在 /sdcard（引擎 proot bind 实证）。\n");
             if (new File(SRC, "package.json").isFile()) {
-                blk.append("- insert:\n");
-                blk.append("  - id: aiyayi-remote-jump\n");
-                blk.append("    name: '").append(SRC).append("'\n");
+                String entry = resolveEntryFile(new File(SRC)); // vc50-diag：入口文件形，目录形导入炸案
+                if (entry != null) {
+                    blk.append("- insert:\n");
+                    blk.append("  - id: aiyayi-remote-jump\n");
+                    blk.append("    name: '").append(entry).append("'\n");
+                } else {
+                    blk.append("# （入口解析失败：").append(SRC).append("——修 package.json 后重启自愈）\n");
+                    BootLogFeed.fail("[vc50-diag] aiyayi-remote-jump 入口解析失败（" + SRC + "），声明位已留注释占位");
+                }
             } else {
                 blk.append("# （源目录暂缺：").append(SRC).append("——目录回归后重启自愈）\n");
                 BootLogFeed.fail("[vc71] aiyayi-remote-jump 源目录缺失（" + SRC + "），声明位已留注释占位");
@@ -165,6 +171,52 @@ public final class GuestSetup {
             return sb.toString();
         } catch (Exception e) { return ""; }
     }
+
+    /**
+     * vc50-diag 修复：把包目录解析成引擎可 import 的精确入口文件绝对路径。DSH loader 走原生
+     * ESM resolver，patch insert 的 name 写目录形会 ERR_UNSUPPORTED_DIR_IMPORT 导入炸
+     * （2026-12-09 3092 vc50-diag 实证，四行目录形 name 全军覆没）。解析顺序：
+     * package.json.main → exports["."]（取字符串或 keys 最短子路径）→
+     * index.js / lib/index.js / index.mjs / lib/index.mjs 兜底；全落空返回 null，
+     * 调用方留注释占位不写坏行。
+     */
+    static String resolveEntryFile(File pkgDir) {
+        try {
+            File m = new File(pkgDir, "package.json");
+            if (!m.isFile()) return null;
+            String raw = readFileQuiet(m);
+            if (raw.isEmpty()) return null;
+            org.json.JSONObject pkg = new org.json.JSONObject(raw);
+            String main = pkg.optString("main", null);
+            if (main != null && !main.isEmpty() && new File(pkgDir, main).isFile())
+                return new File(pkgDir, main).getAbsolutePath();
+            if (pkg.has("exports")) {
+                Object ex = pkg.get("exports");
+                String rel = null;
+                if (ex instanceof String) {
+                    String s = (String) ex;
+                    if (new File(pkgDir, s).isFile()) rel = s;
+                } else if (ex instanceof org.json.JSONObject) {
+                    org.json.JSONObject obj = (org.json.JSONObject) ex;
+                    String dot = obj.optString(".", null);
+                    if (dot != null && new File(pkgDir, dot).isFile()) {
+                        rel = dot;
+                    } else {
+                        java.util.Iterator<String> it = obj.keys();
+                        while (it.hasNext()) {
+                            String v = obj.optString(it.next(), null);
+                            if (v != null && new File(pkgDir, v).isFile()
+                                    && (rel == null || v.length() < rel.length())) rel = v;
+                        }
+                    }
+                }
+                if (rel != null) return new File(pkgDir, rel).getAbsolutePath();
+            }
+            for (String cand : new String[]{"index.js", "lib/index.js", "index.mjs", "lib/index.mjs"})
+                if (new File(pkgDir, cand).isFile()) return new File(pkgDir, cand).getAbsolutePath();
+        } catch (Throwable t) { /* 解析失败按 null 处理 */ }
+        return null;
+    }
     static void writePluginDevPatch(File rootfs) {
         try {
             File patchFile = new File(rootfs, "root/.dsh-launch/profiles/web/cordis.patch.yml");
@@ -191,12 +243,14 @@ public final class GuestSetup {
                 int n = 0;
                 if (pkgs != null) for (File pk : pkgs) {
                     if (!pk.isDirectory() || !new File(pk, "package.json").isFile()) continue;
+                    String entry = resolveEntryFile(pk); // vc50-diag：必须入口文件形，目录形 ERR_UNSUPPORTED_DIR_IMPORT
+                    if (entry == null) continue;
                     n++;
                     blk.append("- insert:\n");
                     blk.append("  - id: selftest-dev-").append(pk.getName()).append("\n");
-                    blk.append("    name: '").append(pk.getAbsolutePath()).append("'\n");
+                    blk.append("    name: '").append(entry).append("'\n");
                 }
-                if (n == 0) blk.append("# （plugin-dev 目录暂无含 package.json 的包目录）\n");
+                if (n == 0) blk.append("# （plugin-dev 目录暂无可解析出入口文件的包目录）\n");
             } else {
                 blk.append("# （/sdcard/1/dsh/src/plugin-dev 不存在——建目录放包后重启生效）\n");
             }
