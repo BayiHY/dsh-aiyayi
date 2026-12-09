@@ -305,22 +305,34 @@
           # 自己不报自己；presetNames 之外的派生 preset（worker/bag/retriever）不进扫描面。
           # 扫描源：$DSH_HOME/sessions 的会话存档（.jsonl.zstd 用 node:zlib 内建
           # zstdDecompressSync 解包，Node ≥23.7），只读、带 mtime/size 增量缓存。
-          - id: aiyayi-closure-patrol
-            name: 'dsh-aiyayi/closure-patrol'
-            config:
-              enabled: true
-              presetNames: ['aiyayi']
-              tailTurns: 2
-              minTurns: 0
-              idleHours: 0
-              maxListed: 50
-              resurrection: true
-              # proactive 显式写 true：与代码新默认对齐，引擎重启加载后生效。
-              proactive: true
-              # 可选：显式指定会话存档扫描目录（sessionsDir）。个别环境引擎主进程
-              # 未注入 DSH_HOME（插件进程内取不到），未配置时 sessionsDirOf() 会
-              # 按平台回落（win32 取 %USERPROFILE%/.dsh/sessions）；目录布局特殊
-              # 的机器可在此显式指定，显式配置始终优先于环境回落。
+          # ★★★ aiyayi-closure-patrol 已摘除（2026-12-09 李浩终裁，源码级可逆摘除）★★★
+          # 原因：①二轮验收实锤 profile 层 disabled 对该插件无效（补丁块在、id 对、
+          #   落盘早于启动，插件照跑）；②崩溃期放大器——每次本体首轮 agent/pre-step
+          #   同步全量 stat/readFileSync sessions 会话存档（.jsonl.zstd 逐帧解压），
+          #   会话文件整树消失时对每个幽灵目录刷 ENOENT，与引擎崩溃互相成灾。
+          # 摘除手法：注释下面整段插件声明——host loader 不再解析该 id，插件不激活。
+          #   lib/closure-patrol.js 本体未动、package.json exports/files 未动，可恢复。
+          #   （lib/index.js 内本就无此插件的注册行，grep 实锤零引用，无需 gate。）
+          # 恢复：解注释下面整段声明并重启引擎；注意 profile 侧
+          #   /root/.dsh-launch/profiles/web/cordis.patch.yml 还有 2026-12-09
+          #   crash-doctor 止血 disabled 块，恢复时需一并删除。
+          # 备份：cordis.patch.yml.bak-20261209-prepatrolcut（摘除前原状）。
+          # - id: aiyayi-closure-patrol
+          #   name: 'dsh-aiyayi/closure-patrol'
+          #   config:
+          #     enabled: true
+          #     presetNames: ['aiyayi']
+          #     tailTurns: 2
+          #     minTurns: 0
+          #     idleHours: 0
+          #     maxListed: 50
+          #     resurrection: true
+          #     # proactive 显式写 true：与代码新默认对齐，引擎重启加载后生效。
+          #     proactive: true
+          #     # 可选：显式指定会话存档扫描目录（sessionsDir）。个别环境引擎主进程
+          #     # 未注入 DSH_HOME（插件进程内取不到），未配置时 sessionsDirOf() 会
+          #     # 按平台回落（win32 取 %USERPROFILE%/.dsh/sessions）；目录布局特殊
+          #     # 的机器可在此显式指定，显式配置始终优先于环境回落。
           # 思考档自动调节（1.29.0 未发布，默认关）：本体会话收到真实用户消息
           # 时做轻分类——纯闲聊/寒暄轮自动降 low（省 token、回复快），带工具
           # 调用/派活/排障/长任务特征回 high。只动 reasoningEffort 一个参数
