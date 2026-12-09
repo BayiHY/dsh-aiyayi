@@ -6,7 +6,7 @@
  * "条目"，既不是成段说明文字，也不再是能渲染的规则。这个文件把修正钉住。
  *
  * 钉的五件事：
- *  1) move 到 rules：源处真的删掉，rules.md 末尾多出**普通段落**（无时间戳/条目前缀）；
+ *  1) move 到 rules：复制保源——源条目原样留着，rules.md 末尾多出**普通段落**（无时间戳/条目前缀）；
  *  2) 段落之间空行隔开，多段互不粘连；内容去重——同样内容再 move 一次不会留两份；
  *  3) move 进 core 的行为保持不变（分类条目补类别前缀）；
  *  4) 三文件边界不变：move 的来源不能是 rules.md / index.md，去向不能是 index.md；
@@ -167,8 +167,8 @@ const raised = await move({ path: 'core', match: '先跑测试再发版', to: 'r
 const rulesAfter = read(rulesFile_())
 check('move 到 rules → done:true', raised.done === true, JSON.stringify(raised))
 check('detail 说清是落成普通段落', /普通段落/.test(raised.detail), raised.detail)
-check('源处真的删掉了（核心记忆里没这条了）', !read(coreFile_()).includes('先跑测试再发版'), read(coreFile_()))
-check('核心里的其它条目一条没动', read(coreFile_()).includes('他喜欢安静地聊') && read(coreFile_()).length < coreBefore.length)
+check('复制保源：源条目仍在核心（含时间戳）', read(coreFile_()).includes('先跑测试再发版') && read(coreFile_()).includes('- [2026-'), read(coreFile_()))
+check('核心一个字节没动（源档案全文不变）', read(coreFile_()) === coreBefore, read(coreFile_()))
 check('rules.md 末尾多出这段内容', rulesAfter.trimEnd().endsWith('先跑测试再发版，别凭感觉'), rulesAfter)
 check('落进去的是内容本身：没有条目前缀/时间戳', !rulesAfter.includes('- [2026-') && !/\n\s*- \[/.test(rulesAfter.slice(RULES_SEED.length)), rulesAfter)
 check('原有规则一个字没动（只剩末尾多出的段落）', rulesAfter.startsWith(RULES_SEED.trimEnd()), JSON.stringify(rulesAfter))
@@ -185,7 +185,7 @@ console.log('\n=== 2. 分类档案条目 → rules ===')
 seed()
 const fromCategory = await move({ path: '事情/经验', match: '改文件前先备份', to: 'rules' })
 check('分类档案条目 → rules：done:true', fromCategory.done === true, JSON.stringify(fromCategory))
-check('源档案里的条目删掉了', !read(experienceFile()).includes('改文件前先备份'), JSON.stringify(read(experienceFile())))
+check('复制保源：源档案条目仍在', read(experienceFile()).includes('改文件前先备份'), JSON.stringify(read(experienceFile())))
 check('rules.md 里落成了普通段落（不带时间戳）', read(rulesFile_()).trimEnd().endsWith('经验条目：改文件前先备份。'), JSON.stringify(read(rulesFile_())))
 checkOutputShape('分类条目升为规则', fromCategory)
 
@@ -202,7 +202,7 @@ check('重复 move → rules.md 逐字节没变（没重复追加）', read(rule
 check('重复 move → 段落数还是 3 段', blocks(read(rulesFile_())).length === 3, JSON.stringify(blocks(read(rulesFile_()))))
 check('重复 move → 同样内容只出现一次', read(rulesFile_()).split('经验条目：改文件前先备份').length - 1 === 1, JSON.stringify(read(rulesFile_())))
 check('重复 move → detail 说明"没重复追加"', /没重复追加/.test(dup.detail), dup.detail)
-check('重复 move → 来源那条照样删掉了（不留两份）', !read(coreFile_()).includes('经验条目：改文件前先备份'), JSON.stringify(read(coreFile_())))
+check('重复 move → 复制保源，来源那条仍在', read(coreFile_()).includes('经验条目：改文件前先备份'), JSON.stringify(read(coreFile_())))
 checkOutputShape('重复 move 幂等', dup)
 
 /* 不同内容再 move：两段之间仍然只有一个空行 */
@@ -231,7 +231,7 @@ checkOutputShape('move 进 core', toCore)
 seed()
 const toCategory = await move({ path: 'core', match: '他喜欢安静地聊', to: '用户/沟通' })
 check('核心 → 分类档案：done:true', toCategory.done === true, JSON.stringify(toCategory))
-check('落进分类档案的是条目行（不带 - [时间] 前缀）', /用户｜他喜欢安静地聊/.test(read(join(root, 'memories', '用户', '沟通.md'))), JSON.stringify(read(join(root, 'memories', '用户', '沟通.md'))))
+check('落进分类档案的是完整条目行（带 - [时间] 前缀）', /- \[2026-11-13 10:05\] 用户｜他喜欢安静地聊/.test(read(join(root, 'memories', '用户', '沟通.md'))), JSON.stringify(read(join(root, 'memories', '用户', '沟通.md'))))
 check('新分类档案自动登记进 index.md（老行为没坏）', /^- 用户\/沟通\s*$/m.test(read(indexFile_())), read(indexFile_()))
 checkOutputShape('move 进分类档案', toCategory)
 

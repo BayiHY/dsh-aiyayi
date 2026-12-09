@@ -316,7 +316,7 @@ seed()
   // 核心里有一条"【闹钟归拢】……新建会话时把其他会话闹钟归拢到当前会话、清旧目标"
   const result = await call({ action: 'move', match: '先跑测试再发版', to: 'rules' })
   check('move 无相似段落 → 正常升格', result.done === true, JSON.stringify(result.detail?.slice(0, 120)))
-  check('move 来源删掉', !read(coreFile_()).includes('先跑测试再发版') && read(coreFile_()) !== coreBefore)
+  check('move 复制保源：来源原样保留', read(coreFile_()) === coreBefore && read(coreFile_()).includes('先跑测试再发版'))
   const rulesNow = read(rulesFile_())
   check('move 落成普通段落', rulesNow.includes('先跑测试再发版，别凭感觉'), JSON.stringify(rulesNow.slice(-200)))
 }
@@ -342,7 +342,7 @@ seed()
   // override 放行
   const result2 = await call({ action: 'move', match: '孤儿闹钟到点投不进来', to: 'rules', override: true })
   check('move override:true 强制追加', result2.done === true, JSON.stringify(result2.detail?.slice(0, 120)))
-  check('move override 后来源删掉', !read(coreFile_()).includes('孤儿闹钟到点投不进来'))
+  check('move override 后复制保源：来源仍在', read(coreFile_()).includes('孤儿闹钟到点投不进来'))
 }
 
 // 完全相同段落 → 幂等去重路径（不进闸门）
@@ -350,7 +350,7 @@ seed()
   const rulesRaw = read(rulesFile_())
   const currentRule = rulesRaw.split(/\n\s*\n/).map((b) => b.trim()).find((b) => b.includes('先跑测试再发版'))
   __testing.appendCore(currentRule)
-  const result = await call({ action: 'move', match: '先跑测试再发版', to: 'rules' })
+  const result = await call({ action: 'move', match: '先跑测试再发版', to: 'rules', which: 1 })
   check('move 完全相同段落 → 幂等 done:true', result.done === true, JSON.stringify(result.detail?.slice(0, 120)))
   const occurrences = read(rulesFile_()).split(currentRule).length - 1
   check('move 幂等不重复追加（该段在 rules.md 仍只出现一次）', occurrences === 1, JSON.stringify({ currentRule, occurrences }))
