@@ -12,7 +12,7 @@
  *
  * P2 验四件事：
  *  6. 每次 recall 追加一行 jsonl 到 <记忆根>/logs/recall-usage-<设备标识>.jsonl
- *     （R2-1 按设备分档：DSH_WEB_URL 端口 > DSH_PORT > hostname）：
+ *     （R2-1 按设备分档：DSH_WEB_URL 端口 > /proc/self/cmdline 的 --port > hostname 弱标识）：
  *     ts/query/count/hits[{where,time}]/adopted 留空位；
  *  7. 红线：recall 前后 memory.md 与 memories/ 的内容与清单一字不动（日志绝不写正文）；
  *  8. 轮转：文件超 256KB → 转 .old（同目标只留最新一份），新文件从 1 行起；
@@ -28,11 +28,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
 const libUrl = (file) => pathToFileURL(join(HERE, '..', 'lib', file)).href
 
-// R2-1（2026-12-09 追加）：设备标签显式定档——清掉继承的 DSH_WEB_URL，用 DSH_PORT
-// 控制本测试的"设备身份"（4123），两设备场景再切 8080/3090。deviceTag 每次调用
-// 现读环境变量，切档即生效。
+// R2-1（2026-12-09 追加，2026-12-10 退回修正）：设备标签显式定档——deviceTag
+// 三级：DSH_WEB_URL 端口 > 引擎主进程 /proc/self/cmdline 的 --port（复用
+// whoami.js 实弹链路）> hostname 弱标识。测试进程没有 --port，清掉继承的
+// DSH_WEB_URL 后落到 hostname；要测端口档就用 DSH_WEB_URL 或注入 cmdline
+// （readSelfCmdlineRaw 参数注入不了 execute 内部——用 DSH_WEB_URL 驱动端口档，
+// 弱标识档用真 hostname）。DSH_PORT 已从链路退役（引擎进程 env 里没有它，实证）。
 delete process.env.DSH_WEB_URL
-process.env.DSH_PORT = '4123'
+delete process.env.DSH_PORT
+const HOST_TAG = (await import('node:os')).hostname().replace(/[^\w.-]/g, '-') || 'unknown'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'aiyayi-recall-tl-'))
 const root = join(sandbox, 'root')
@@ -149,8 +153,8 @@ check('P1 mode 未知值：走默认行为', JSON.stringify(Object.keys(weird).s
 
 // ═══ P2 ═══
 
-// (6) 日志文件：三次调用三行，字段齐、adopted 留空位。
-const logFile = join(root, 'logs', 'recall-usage-4123.jsonl')
+// (6) 日志文件：三次调用三行，字段齐、adopted 留空位（无端口环境 → hostname 弱标识档）。
+const logFile = join(root, 'logs', `recall-usage-${HOST_TAG}.jsonl`)
 check('P2 日志：文件落在记忆根 logs/ 下', existsSync(logFile), logFile)
 const logLines = readFileSync(logFile, 'utf8').trim().split('\n')
 check('P2 日志：三次调用三行 jsonl', logLines.length === 3, `行数=${logLines.length}`)
@@ -194,25 +198,37 @@ writeFileSync(join(root, 'logs'), 'not-a-dir', 'utf8')
 const degraded = await recall({ query: '时间线测试', limit: 3 })
 check('P2 降级：logs/ 坏掉时 recall 照常返回', degraded.total === 3 && Array.isArray(degraded.entries), `total=${degraded.total}`)
 
-// ═══ R2-1 追加：两台模拟设备写各自文件互不干扰 ═══
-// 场景：3090（家里机）与 8080（另一台）先后对同一记忆根 recall——各写各档、互不掺行；
-// 同时实锤文件名优先级 DSH_WEB_URL 端口 > DSH_PORT。
+// ═══ R2-1 追加（12-10 退回修正后口径）：同机双引擎不同名 ═══
+// 场景：同一 hostname（本测试进程）下两个"引擎"——A 无 DSH_WEB_URL（落 hostname
+// 弱标识），B 带另一端口的 DSH_WEB_URL——各写各档互不掺行。
 rmSync(join(root, 'logs'), { recursive: true, force: true })
-check('R2-1 前置：无 DSH_WEB_URL 时用 DSH_PORT（4123）', existsSync(join(root, 'logs', 'recall-usage-4123.jsonl')) === false)
+check('R2-1 前置：无 DSH_WEB_URL 时无端口档', existsSync(join(root, 'logs', `recall-usage-${HOST_TAG}.jsonl`)) === false)
 await recall({ query: '分档探针A', limit: 1 })
-check('R2-1 分档：本机档 recall-usage-4123.jsonl 生成', existsSync(join(root, 'logs', 'recall-usage-4123.jsonl')))
-const linesA = readFileSync(join(root, 'logs', 'recall-usage-4123.jsonl'), 'utf8').trim().split('\n')
-check('R2-1 分档：本机档 1 行且 query 对', linesA.length === 1 && JSON.parse(linesA[0]).query === '分档探针A', `行数=${linesA.length}`)
-process.env.DSH_WEB_URL = 'http://127.0.0.1:8080'
+check('R2-1 弱标识档：recall-usage-<hostname>.jsonl 生成', existsSync(join(root, 'logs', `recall-usage-${HOST_TAG}.jsonl`)))
+const linesA = readFileSync(join(root, 'logs', `recall-usage-${HOST_TAG}.jsonl`), 'utf8').trim().split('\n')
+check('R2-1 弱标识档：1 行且 query 对', linesA.length === 1 && JSON.parse(linesA[0]).query === '分档探针A', `行数=${linesA.length}`)
+process.env.DSH_WEB_URL = 'http://127.0.0.1:3090'
 await recall({ query: '分档探针B', limit: 1 })
-check('R2-1 优先级：DSH_WEB_URL 端口（8080）压过 DSH_PORT', existsSync(join(root, 'logs', 'recall-usage-8080.jsonl')))
-const linesB = readFileSync(join(root, 'logs', 'recall-usage-8080.jsonl'), 'utf8').trim().split('\n')
-check('R2-1 隔离：8080 档 1 行（B 没写进 4123 档）', linesB.length === 1 && JSON.parse(linesB[0]).query === '分档探针B', `行数=${linesB.length}`)
-check('R2-1 隔离：4123 档仍是 1 行（A 没被 B 污染）', readFileSync(join(root, 'logs', 'recall-usage-4123.jsonl'), 'utf8').trim().split('\n').length === 1)
+check('R2-1 端口档：DSH_WEB_URL 端口（3090）接管', existsSync(join(root, 'logs', 'recall-usage-3090.jsonl')))
+const linesB = readFileSync(join(root, 'logs', 'recall-usage-3090.jsonl'), 'utf8').trim().split('\n')
+check('R2-1 隔离：3090 档 1 行（B 没写进 hostname 档）', linesB.length === 1 && JSON.parse(linesB[0]).query === '分档探针B', `行数=${linesB.length}`)
+check('R2-1 隔离：hostname 档仍是 1 行（A 没被 B 污染）', readFileSync(join(root, 'logs', `recall-usage-${HOST_TAG}.jsonl`), 'utf8').trim().split('\n').length === 1)
 const logsDir = readdirSync(join(root, 'logs')).sort()
-check('R2-1 隔离：logs/ 里只有两台设备各自的档', JSON.stringify(logsDir) === JSON.stringify(['recall-usage-4123.jsonl', 'recall-usage-8080.jsonl']), JSON.stringify(logsDir))
+check('R2-1 隔离：logs/ 里只有两个"引擎"各自的档', JSON.stringify(logsDir) === JSON.stringify([`recall-usage-${HOST_TAG}.jsonl`, 'recall-usage-3090.jsonl'].sort()), JSON.stringify(logsDir))
 delete process.env.DSH_WEB_URL
-process.env.DSH_PORT = '4123'
+
+// ═══ R2-1 退回修正专项：cmdline 链路 + 弱标识托底口径 ═══
+// 引擎主进程 env 没有 DSH_WEB_URL/DSH_PORT（/proc/28250/environ 实证），旧实现
+// 在真机上落 localhost——修正后 cmdline 的 --port 在 env 缺失时接管。这里直接
+// 单测 deviceTag 的两级解析语义（parseCmdlineEngine 链路复用 whoami 实弹函数）。
+{
+  const { parseCmdlineEngine, readPortFromWebUrl } = await import(libUrl('whoami.js'))
+  const argv3092 = ['/opt/node/bin/node', '--import=/opt/dsh-go/boot-cache.mjs', '/opt/dsh2-engine/node_modules/@deepseek-ai/dsh/lib/bin.js', 'web', '--host', '127.0.0.1', '--port', '3092', '--no-open'].join('\0')
+  check('R2-1 cmdline：--port 3092 从 argv 解析出（真机 argv 形状）', parseCmdlineEngine(argv3092).port === 3092)
+  const argvNoPort = ['/opt/node/bin/node', '/x/bin.js', 'web', '--no-open'].join('\0')
+  check('R2-1 cmdline：无 --port 时不猜（port=null）', parseCmdlineEngine(argvNoPort).port === null)
+  check('R2-1 弱标识口径：hostname 串清洗后可直接当文件名档', HOST_TAG.length > 0 && !/[\/\\:*?"<>|]/.test(HOST_TAG), HOST_TAG)
+}
 
 // ── 收尾 ──
 rmSync(sandbox, { recursive: true, force: true })

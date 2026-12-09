@@ -7,7 +7,7 @@
 
 ## 1.30.4（2026-12-09）
 - **recall 时间线模式（P1，检索优化轮）**：`mode: "timeline"` 额外返回时间线视图——同一批命中按时间戳升序串发（跨档案跨日期排对），每条带所在档案路径；时间戳无日期的条目不入线、计数进 `timelineNote`（宁少勿猜）。`entries`/`total` 原样保留（新增不替换），不传 `mode` 行为与旧版逐字一致。
-- **误召回轻量日志（P2）**：每次 `recall` 追加一行 jsonl 到 `<记忆根>/logs/recall-usage-<设备标识>.jsonl`（ts / query / count / hits[{where,time}] / adopted 留空位）——按设备分档（引擎端口优先，如手机 3092 与家里机 3090 各写各档），随记忆仓 git 共享攒"真误召回"立项论据、多机不互相踩；绝不写记忆正文，写失败静默降级，超 256KB 轮转留一份 `.old`（同目标只留最新一份）。
+- **误召回轻量日志（P2）**：每次 `recall` 追加一行 jsonl 到 `<记忆根>/logs/recall-usage-<设备标识>.jsonl`（ts / query / count / hits[{where,time}] / adopted 留空位）——按设备分档（引擎端口优先，如手机 3092 与家里机 3090 各写各档），随记忆仓 git 共享攒"真误召回"立项论据、多机不互相踩；绝不写记忆正文，写失败静默降级，超 256KB 轮转留一份 `.old`（同目标只留最新一份）。**12-10 退回修正**：真机首写暴露引擎主进程 env 无 DSH_WEB_URL/DSH_PORT（落成 hostname 档）——设备标识改三级链：DSH_WEB_URL 端口 → 引擎主进程 `/proc/self/cmdline` 的 `--port`（复用 1.27.1 实弹链路，真机 3092 实证）→ hostname 弱标识（仅桌面端兜底）；刻意不用名牌 runtime-url.json（同机双引擎共享一份，会撞名）。
 - **read 主题聚合·轻量版（P3）**：`memory_organize` 的 `read` 新增 `topic="主题"`——跨核心+分类档案捞同主题条目按时间戳升序合并返回（与 recall 同一套打分词），`topicLimit` 控量（默认 40、上限 200，超量取最新窗口）；与 offset/limit/range 互斥，`path` 可限定子树；只读不写、不造索引不建缓存。
 - **update_state 旧规矩提醒位（P4）**：新增可选 `rulesNote`——本会话动过的旧规矩/正典落 state.md 的提醒行，下一个会话开场知道该调哪些正典；快照渲染时摘掉这行不占状态正文（文件里留给新会话读）；不传则 state.md 与旧版形状逐字一致。
 - **闹钟 target 三档选型进预设（P5）**：本体预设闹钟段"建时 target 用 this_session"替换为三档口径——一次性提醒/日程类默认 `new_once`（到点开新会话投递，永不孤儿）；循环类各次独立默认 `new`（零上下文污染）、需连续性的循环系列用 `new_once`；`this_session` 仅限"必须在本会话续接的跟进"。
