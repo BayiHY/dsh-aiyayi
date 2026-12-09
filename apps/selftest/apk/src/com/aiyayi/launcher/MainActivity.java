@@ -342,12 +342,8 @@ public class MainActivity extends Activity {
                         gateMigrateByAdb5555();
                         return true;
                     }
-                    if ("panel-hotfix".equals(host)) { // vc39 面板热修：进迁移页（热修区在页内）
-                        // run=1 → 开页即跑导入（一步触发；与按钮同一条链，hotfixBusy 防重入）
+                    if ("panel-hotfix".equals(host)) { // vc39 面板热修：进迁移页；vc42 起 run=1 一步触发摘除（开页不自动跑，能力链保留）
                         Intent hi = new Intent(MainActivity.this, MigrationActivity.class);
-                        if ("1".equals(u.getQueryParameter("run"))) {
-                            hi.putExtra("auto_run", "1");
-                        }
                         startActivity(hi);
                         return true;
                     }
@@ -617,9 +613,8 @@ public class MainActivity extends Activity {
             else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
             else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
-            else if ("panel-hotfix".equals(act)) { // vc39：面板热修（迁移页热修区，run=1 一步触发）
+            else if ("panel-hotfix".equals(act)) { // vc39：面板热修（迁移页）；vc42 起 run=1 一步触发摘除，开页不自动跑
                 Intent hi = new Intent(this, MigrationActivity.class);
-                if ("1".equals(u.getQueryParameter("run"))) hi.putExtra("auto_run", "1");
                 startActivity(hi);
             }
             else if ("open-external".equals(act)) { // vc20：外开（vc26 复制分支）

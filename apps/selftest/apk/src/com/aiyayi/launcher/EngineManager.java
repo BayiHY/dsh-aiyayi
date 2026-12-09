@@ -1025,12 +1025,13 @@ public final class EngineManager {
         // selftest 变体（vc58/59 增量参照）：bind 手机存储整层——记忆库/插件热挂载目录
         // /sdcard/1/dsh 客体直读（12-01 台账五刀之②实测口径）。
         bind(argv, "/sdcard");
-            // vc52 ①核心：rootfs 外部署件文件 bind 进 guest（挂点=launcher.py 传统位）
-            bind(argv, panelDir.getAbsolutePath() + "/launcher.py:"
-                    + rootfsPath + "/root/workspace/aiyayi-launcher/launcher.py");
-            bind(argv, panelDir.getAbsolutePath() + "/config.json:"
-                    + rootfsPath + "/root/workspace/aiyayi-launcher/config.json");
-            // 账本目录 bind（空目录即可写 guest 视图 /root/.dsh-launch）
+            // vc42（C 项·A 案）：rootfs 外部署件文件级 bind 摘除——19:51 keyword-census
+            // 定谳挂点带 rootfsPath 宿主式前缀在 guest 树不存在、bind 落空（面板实际消费
+            // rootfs 烘焙镜像），且落位件与烘焙镜像生命周期断裂（闸门只护 bind 源=护错对象）。
+            // 消费链回归烘焙镜像单源；files/panel/ 落位层保留给 MigImporter 热修链语义
+            // （importPack 仍写 files/panel/，startPanel 闸门逻辑原样在位）。
+            // 账本目录 bind（空目录即可写 guest 视图 /root/.dsh-launch）——保留（vc42
+            // 账本持久层 PERSIST 文件落这里，启动重写链碰不到）
             File ledger = new File(panelDir, "panel-ledger");
             ledger.mkdirs();
             bind(argv, ledger.getAbsolutePath() + ":" + rootfsPath + "/root/.dsh-launch");

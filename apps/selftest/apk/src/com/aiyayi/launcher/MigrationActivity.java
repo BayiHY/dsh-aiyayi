@@ -81,9 +81,9 @@ public class MigrationActivity extends Activity {
     //（对齐迁移主链授权屏口径：明示将改写哪些件 → 用户点头才动手）。
     private boolean hotfixConfirmPending = false;
     private android.app.AlertDialog hotfixConfirmDialog;
-    private Button hotfixBtn;                // vc39 面板热修按钮
-    private Button hotfixRestoreBtn;         // vc39 恢复官方版按钮
-    private TextView hotfixStatus;           // vc39 热修状态行（对齐 TTS 磁贴：按钮+状态行+日志尾）
+    private Button hotfixBtn;                // vc42：热修卡摘除后无 UI 引用（留 compile 兼容）
+    private Button hotfixRestoreBtn;         // vc42：同上
+    private TextView hotfixStatus;           // vc42：同上（原 vc39 按钮+状态行三件套）
 
     private Handler ui;
     private String panelPort = String.valueOf(PortRegistry.LEGACY_PANEL_FALLBACK); // 自家面板优先（统一口径）
@@ -175,40 +175,14 @@ public class MigrationActivity extends Activity {
         });
         page.addView(back);
 
-        // ==================== vc39 面板热修区（2026-12-07 面板热修常态化，李浩拍板） ====================
-        // 对齐 TTS 磁贴先例（commit 0fad9a3）交互口径：按钮 + 状态行 + 日志尾。
-        // 主口=本页按钮；副口=aiyayi://panel-hotfix 深链（两口共用 runPanelHotfix 一条链）。
-        LinearLayout hotfixCard = new LinearLayout(this);
-        hotfixCard.setOrientation(LinearLayout.VERTICAL);
-        hotfixCard.setBackgroundColor(CARD);
-        int hp = dp(12);
-        hotfixCard.setPadding(hp, hp, hp, hp);
-        TextView hTitle = mkSub("面板热修（launcher.py / 图标 → 免重编 APK）");
-        hTitle.setTextColor(FG); hTitle.setTextSize(15); hTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        hotfixCard.addView(hTitle);
-        hotfixStatus = mkSub("");
-        hotfixCard.addView(hotfixStatus);
-        LinearLayout hotfixRow = new LinearLayout(this);
-        hotfixRow.setOrientation(LinearLayout.HORIZONTAL);
-        hotfixBtn = btn("面板热修（导入热修包）", ACCENT);
-        hotfixRestoreBtn = btn("恢复官方版", WARN);
-        hotfixBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { onPanelHotfixClicked(); }
-        });
-        hotfixRestoreBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { onPanelHotfixRestoreClicked(); }
-        });
-        hotfixRow.addView(hotfixBtn, row(1f));
-        hotfixRow.addView(hotfixRestoreBtn, row(1f));
-        hotfixCard.addView(hotfixRow);
-        page.addView(hotfixCard);
-        refreshHotfixState();
-
+        // ==================== vc39 面板热修区 → vc42 摘除 ====================
+        // vc42（2026-12-08 21:21 李浩拍板）：热修路线判伪，自测壳改动一律走 APK 出包，
+        // 本页热修卡（按钮/状态行/恢复官方版）摘除——runPanelHotfix 导入主链与深链
+        // 确认闸保留（留闸拆链，能力不拆只去 UI；恢复官方版语义改由重装 APK 天然达成）。
         // vc39：aiyayi://panel-hotfix?run=1 深链直达=开页后弹确认闸（vc40 ⑦：深链属
-        // 外部可拉起面，改写面板活件必须真人点头；按钮主口不弹此闸——按钮本身就是
-        // 确认动作）。确认后才跑导入（runPanelHotfix）。
+        // 外部可拉起面，改写面板活件必须真人点头；确认闸保留，UI 卡摘除后无按钮主口）。
         if ("1".equals(getIntent() == null ? null : getIntent().getStringExtra("auto_run"))) {
-            hotfixStatus.post(new Runnable() { @Override public void run() {
+            ui.post(new Runnable() { @Override public void run() {
                 if (!hotfixBusy) showHotfixConfirmGate("deep-link");
             }});
         }
@@ -554,31 +528,26 @@ public class MigrationActivity extends Activity {
      */
     // ==================== vc39 面板热修（主口=本页按钮，副口=aiyayi://panel-hotfix） ====================
 
-    /** 热修状态行刷新：包在位情况 + 标记态（对齐 TTS 磁贴状态行口径）。 */
+    /** vc42 摘卡口径：深链确认闸保留（「确认导入」后 runPanelHotfix 正常跑），
+     *  用户点「取消」时热修卡状态行已不存在——只留日志，不碰 UI 控件。 */
     private void refreshHotfixState() {
         try {
             File[] pack = MigImporter.locatePanelHotfixPack(this);
             boolean active = MigImporter.panelHotfixActive(this);
-            String s;
             if (pack != null) {
-                s = "热修包在位：" + pack[0].getName()
-                        + (active ? "（热修已生效中）" : "（待导入）");
-            } else {
-                s = "无热修包（放 aiyayi-panel-hotfix-*.tar.gz + .manifest.json 到 APP 目录）"
-                        + (active ? "｜热修已生效中" : "");
+                log("热修包在位：" + pack[0].getName()
+                        + (active ? "（热修已生效中）" : "（待导入）"), active ? GREEN : SUB);
+            } else if (active) {
+                log("热修已生效中（无包）", GREEN);
             }
-            hotfixStatus.setText(s);
-            hotfixStatus.setTextColor(active ? GREEN : SUB);
         } catch (Throwable t) {
-            hotfixStatus.setText("热修状态读取失败：" + t.getClass().getSimpleName());
-            hotfixStatus.setTextColor(RED);
+            log("热修状态读取失败：" + t.getClass().getSimpleName(), RED);
         }
     }
 
     private void onPanelHotfixClicked() {
-        if (hotfixBusy) { status("面板热修进行中，忽略重复点击", WARN); return; }
-        // vc40 ⑦：按钮主口=用户亲手点，本身就是确认，直接跑（触发源记 UI）。
-        runPanelHotfix("UI");
+        // vc42：热修卡摘除后无 UI 调用点（死方法保 compile 兼容；防误用直拦）。
+        status("热修 UI 已随 vc42 摘除（改动走 APK 出包）", WARN);
     }
 
     /** vc40 ⑦：深链 auto_run 的确认闸（对齐迁移主链授权屏口径）——明示将改写的
@@ -623,9 +592,7 @@ public class MigrationActivity extends Activity {
                 .setNegativeButton("取消", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
                         hotfixConfirmPending = false;
-                        hotfixStatus.setText("深链热修已取消（未导入；可手点按钮执行）");
-                        hotfixStatus.setTextColor(SUB);
-                        log("深链热修确认闸：用户取消", WARN);
+                        log("深链热修已取消（未导入）", WARN);
                     }
                 })
                 .setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
@@ -655,9 +622,6 @@ public class MigrationActivity extends Activity {
      *  触发的 skippedSame 现场悬案，下次一眼看清谁在触发。 */
     private void runPanelHotfix(String triggerSource) {
         hotfixBusy = true;
-        hotfixBtn.setEnabled(false);
-        hotfixStatus.setText("热修：定位包…");
-        hotfixStatus.setTextColor(ACCENT);
         final MigrationActivity self = this;
         new Thread(new Runnable() { @Override public void run() {
             boolean okFlag = false;
@@ -665,9 +629,8 @@ public class MigrationActivity extends Activity {
                 final File[] pack = MigImporter.locatePanelHotfixPack(self);
                 ui.post(new Runnable() { @Override public void run() {
                     if (pack == null) {
-                        hotfixStatus.setText("未找到热修包：需 aiyayi-panel-hotfix-*.tar.gz"
-                                + " + 同名 .manifest.json 在 APP external dir");
-                        hotfixStatus.setTextColor(RED);
+                        log("未找到热修包：需 aiyayi-panel-hotfix-*.tar.gz"
+                                + " + 同名 .manifest.json 在 APP external dir", RED);
                     }
                 }});
                 if (pack == null) return;
@@ -684,15 +647,14 @@ public class MigrationActivity extends Activity {
                 }
                 if (panelNames.isEmpty()) {
                     ui.post(new Runnable() { @Override public void run() {
-                        hotfixStatus.setText("包内无 panel/ 成员（不是面板热修包，拒绝）");
-                        hotfixStatus.setTextColor(RED);
+                        log("包内无 panel/ 成员（不是面板热修包，拒绝）", RED);
                     }});
                     return;
                 }
                 final String preview = "热修导入：" + panelNames.size() + " 件 → "
                         + joinTail(panelNames);
                 ui.post(new Runnable() { @Override public void run() {
-                    hotfixStatus.setText(preview);
+                    log(preview, SUB);
                 }});
 
                 // 导入（总包 sha256 + 逐成员 sha256 + staging + 幂等 + mode 全保留）
@@ -701,7 +663,7 @@ public class MigrationActivity extends Activity {
                         if ("place".equals(phase) || "verify".equals(phase)) {
                             final String d = detail;
                             ui.post(new Runnable() { @Override public void run() {
-                                hotfixStatus.setText("热修：" + d);
+                                log("热修：" + d, SUB);
                             }});
                         }
                     }
@@ -721,8 +683,6 @@ public class MigrationActivity extends Activity {
                 }
                 final boolean logRed = !r.ok;
                 ui.post(new Runnable() { @Override public void run() {
-                    hotfixStatus.setText(msg);
-                    hotfixStatus.setTextColor(logRed ? RED : GREEN);
                     log(msg, logRed ? RED : GREEN);
                 }});
 
@@ -730,13 +690,11 @@ public class MigrationActivity extends Activity {
                 // startPanel 热修闸门保住热修件）
                 if (okFlag) {
                     ui.post(new Runnable() { @Override public void run() {
-                        hotfixStatus.setText("热修已落位，正在重启面板…");
+                        log("热修已落位，正在重启面板…", SUB);
                     }});
                     PanelWatchdog.restartPanel(self);
                     ui.post(new Runnable() { @Override public void run() {
-                        hotfixStatus.setText("热修已落位 ✓ 面板已重启（新 launcher.py 生效；"
-                                + "「恢复官方版」可随时还原）");
-                        hotfixStatus.setTextColor(GREEN);
+                        log("热修已落位 ✓ 面板已重启（新 launcher.py 生效）", GREEN);
                         refreshHotfixState();
                     }});
                 }
@@ -744,57 +702,18 @@ public class MigrationActivity extends Activity {
                 final String em = "热修异常：" + t.getClass().getSimpleName()
                         + (t.getMessage() == null ? "" : (": " + t.getMessage()));
                 ui.post(new Runnable() { @Override public void run() {
-                    hotfixStatus.setText(em);
-                    hotfixStatus.setTextColor(RED);
                     log(em, RED);
                 }});
             } finally {
                 hotfixBusy = false;
-                ui.post(new Runnable() { @Override public void run() {
-                    hotfixBtn.setEnabled(true);
-                    refreshHotfixState();
-                }});
             }
         }}).start();
     }
 
     private void onPanelHotfixRestoreClicked() {
-        if (hotfixBusy) { status("面板热修进行中，忽略重复点击", WARN); return; }
-        hotfixBusy = true;
-        hotfixBtn.setEnabled(false);
-        hotfixRestoreBtn.setEnabled(false);
-        final MigrationActivity self = this;
-        new Thread(new Runnable() { @Override public void run() {
-            try {
-                ui.post(new Runnable() { @Override public void run() {
-                    hotfixStatus.setText("恢复官方版：停面板 → assets 回灌 → 重启…");
-                    hotfixStatus.setTextColor(ACCENT);
-                }});
-                PanelWatchdog.killPanelProcs(); // 先停面板：bind 释放后部署件可写
-                final String err = MigImporter.clearPanelHotfix(self); // 清标记+回灌 assets
-                PanelWatchdog.restartPanel(self);                       // 再拉起（官方版生效）
-                final String msg = err == null
-                        ? "已恢复 APK 内置官方版面板 ✓"
-                        : "恢复失败：" + err + "（面板已重启；assets 将在下次拉起回灌）";
-                ui.post(new Runnable() { @Override public void run() {
-                    hotfixStatus.setText(msg);
-                    hotfixStatus.setTextColor(err == null ? GREEN : RED);
-                    log(msg, err == null ? GREEN : RED);
-                    refreshHotfixState();
-                }});
-            } catch (Throwable t) {
-                final String em = "恢复异常：" + t.getClass().getSimpleName();
-                ui.post(new Runnable() { @Override public void run() {
-                    hotfixStatus.setText(em); hotfixStatus.setTextColor(RED); log(em, RED);
-                }});
-            } finally {
-                hotfixBusy = false;
-                ui.post(new Runnable() { @Override public void run() {
-                    hotfixBtn.setEnabled(true);
-                    hotfixRestoreBtn.setEnabled(true);
-                }});
-            }
-        }}).start();
+        // vc42：「恢复官方版」按钮随卡摘除（语义=重装 APK 回官方 assets，闸门天然失效）；
+        // 死方法保 compile 兼容，防误用直拦。clearPanelHotfix 能力链保留在 MigImporter。
+        status("热修 UI 已随 vc42 摘除（恢复官方版=重装 APK）", WARN);
     }
 
     /** 面板热修预览用：前 3 件 + 省略。 */

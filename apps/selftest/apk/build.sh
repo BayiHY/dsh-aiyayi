@@ -22,9 +22,10 @@ AJ="$MAT/android-all-14.jar"
 FR="$MAT/framework-res.apk"   # 备用：android-all 判坏时的资源表（现用 android-all 当 -I）
 VARIANT="${APK_VARIANT:-selftest}"
 
+# vc42：dx 探测延迟到回退分支（对齐 launcher vc41 版——D8 路线不需要 dx；本 proot
+# 无 android-sdk build-tools，有 r8 jar 就走 D8，硬检挪到 USE_D8=0 的分支里才拦）。
 TOOL_DX="$(command -v dx || true)"
 [ -z "$TOOL_DX" ] && TOOL_DX="/usr/lib/android-sdk/build-tools/debian/dx"
-[ -x "$TOOL_DX" ] || { echo "[FATAL] 找不到 dx" >&2; exit 1; }
 [ -f "$AJ" ] || { echo "[FATAL] 找不到 $AJ（android-all-14 编译表）" >&2; exit 1; }
 
 # p4 修 NoSuchMethodError:metafactory：libadb 的 AbsAdbConnectionManager/AdbConnection 含
@@ -58,10 +59,10 @@ fi
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/gen" "$BUILD/lib-staging"
 
-# ---- lib 依赖集齐（apt 三件 + bc 三件）----
+# ---- lib 依赖集齐（apt 三件 + bc 三件；vc42：bc 走 apt /usr/share/java 实位——
+#      /root/.dsh/apk-surgery 是旧世界路径，本 proot 无此目录；对齐 launcher vc41 版）----
 for j in /usr/share/java/xz-1.9.jar /usr/share/java/commons-compress-1.25.0.jar \
-         /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar \
-         /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar \
+         /usr/share/java/bcprov.jar /usr/share/java/bcpkix.jar /usr/share/java/bcutil.jar \
          "$PROJ/lib/libadb-android-3.1.1.jar" "$PROJ/lib/spake2-android-2.2.1.jar" \
          "$PROJ/lib/conscrypt-android-2.5.2.jar" "$PROJ/lib/androidx-annotation-1.9.1.jar"; do
   [ -f "$j" ] || { echo "[FATAL] 缺依赖 jar：$j" >&2; exit 1; }
@@ -82,7 +83,7 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as out:
             continue
         out.writestr(n, src.read(n))
 PYXZ
-DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /root/.dsh/apk-surgery/bcprov-181.jar /root/.dsh/apk-surgery/bcpkix-181.jar /root/.dsh/apk-surgery/bcutil-jdk15to18-1.81.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
+DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /usr/share/java/bcprov.jar /usr/share/java/bcpkix.jar /usr/share/java/bcutil.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
 
 # ---- 0.5 变体一致性校验（防包名改写复发：manifest package vs 源码 package 声明）----
 # v0.2.0-alpha 首装秒崩根因=manifest package 改了但 33 个 .java 的 package 声明还是
@@ -165,6 +166,7 @@ if [ "$USE_D8" = "1" ]; then
     > "$BUILD/d8.log" 2>&1 || { tail -30 "$BUILD/d8.log"; exit 1; }
   echo "[ok] d8 desugared"
 else
+  [ -x "$TOOL_DX" ] || { echo "[FATAL] 无 r8 jar 且找不到 dx——两路都断，停" >&2; exit 1; }
   "$TOOL_DX" --dex --min-sdk-version 26 --multi-dex --output="$BUILD/dexout" \
     "$BUILD/classes" $DX_LIBS > "$BUILD/dx.log" 2>&1 || { tail -20 "$BUILD/dx.log"; exit 1; }
 fi
@@ -186,9 +188,12 @@ sys.exit(0 if bytes.fromhex('$HEX') in data else 1)" "$d" 2>/dev/null; then FOUN
 done
 
 # ---- 4. 资源+manifest 打包（assets 带 rootfs 引导件）----
+# vc42：.bak 工作备份不进包（assets 旁的手工备份件；aapt ignore 追加 *.bak-* 模式，
+# 默认 _* 只挡 __pycache__ 类；两壳同防——20261209 批实测 .bak 会被整目录 -A 收进包）。
+export ANDROID_AAPT_IGNORE="_*:*.bak-*"
 aapt package -f -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" -A "$PROJ/assets" \
   -I "$AJ" -F "$BUILD/unsigned.apk" 2>&1 | grep -v '^$' || true
-echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f | wc -l) files)"
+echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f ! -name "*.bak-*" | wc -l) files)"
 
 # ---- 4.5 native 库入包（vc12 ADB 真件：conscrypt/spake2 jni；aapt 按 argv 路径存条目，需同名 staging）----
 STAGE="$BUILD/apkstage/lib/arm64-v8a"
