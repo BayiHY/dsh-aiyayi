@@ -3623,17 +3623,17 @@ body.view-tts #viewTts{display:flex;flex-direction:column;height:calc(100vh - 16
 </div>
 
 <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 12px">
-  <a class="btn ghost quick-tile" id="btnRead" href="#" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
-    <span style="font-size:17px;display:block">🔊 朗读</span>
-    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px" id="ttsTileState">edgeTTS 状态…</span>
-  </a>
   <a class="btn ghost quick-tile" id="btnTtsTile" href="/tts" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🎤 朗读测试</span>
-    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">检查 / 修复 / 试听</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px" id="ttsTileState">检查 / 修复 / 试听</span>
   </a>
   <a class="btn ghost quick-tile" id="btnAdb" href="aiyayi://adb" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🛠 手机调试</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
+  </a>
+  <a class="btn ghost quick-tile" id="btnBindTile" href="aiyayi://account" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">🌐 远程访问</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">绑定账号 / 设备列表</span>
   </a>
   <a class="btn ghost quick-tile" id="btnSelftestTools" href="aiyayi://selftest-tools" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🧪 自测工具</span>
@@ -3648,15 +3648,11 @@ __MIG_TILE__
 <p class="note" style="margin:0 0 12px;font-size:11px;color:#666">__TILE_NOTE__</p>
 
 <div class="card" id="bkCard" style="border:1px solid #2a3550">
-  <h2>⚙ 配置备份 <span id="bkBadge" style="color:#8a93a6;font-size:12px;font-weight:500">…</span></h2>
-  <p class="note" id="bkNote">DSH 配置（凭证/插件配置/模型配置/账号态）导出成迁移包，落 /sdcard/aiyayi/backup/dsh-config/。★ 包含凭据，勿外传；还原会覆盖当前配置（原件自动备份 .pre-bk-*）并需重启引擎生效。</p>
-  <div class="actions" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
-    <button id="btnBkBackup" class="btn primary" style="padding:10px 6px">💾 备份现在</button>
-    <button id="btnBkRestore" class="btn ghost" style="padding:10px 6px">♻ 还原选中包</button>
-    <button id="btnBkPrompt" class="btn ghost" style="padding:10px 6px">📋 复制导出提示词</button>
+  <h2>⚙ 备份配置 <span style="color:#8a93a6;font-size:12px;font-weight:500">独立页入口</span></h2>
+  <p class="note">备份/还原/导出提示词已移至独立操作页——点磁贴「💾 备份配置」或下方按钮直达。</p>
+  <div class="actions">
+    <a class="btn primary" id="btnBkGotoPage" href="/bk" style="text-align:center">⚙ 打开备份配置页</a>
   </div>
-  <select id="bkPackSel" style="width:100%;margin-top:8px;background:#141c2c;color:#e8eaed;border:1px solid #2a3550;border-radius:8px;padding:8px;font-size:13px"></select>
-  <p class="note" id="bkDetail" style="margin-top:6px">加载中…</p>
 </div>
 
 <div class="card" id="ttsCard" style="display:none;border:1px solid #2a3550">
@@ -3667,16 +3663,16 @@ __MIG_TILE__
     <button id="btnTtsRepair" class="btn" style="padding:10px 6px;background:#2b3b52;color:#e8eaed">🔧 修复（拉起）</button>
     <button id="btnTtsInstall" class="btn" style="padding:10px 6px;background:#2b3b52;color:#e8eaed">📥 安装</button>
   </div>
-  <p class="note" style="margin:8px 0 4px">外开朗读（原磁贴入口）：<a href="aiyayi://read" style="color:#5b9bd5">经引擎页外开 Chrome →</a></p>
+  <p class="note" style="margin:8px 0 4px">外开朗读（vc45 起归 /tts 独立页）：<a href="#" id="btnTtsPageOpen" style="color:#5b9bd5">打开 DSH 对话页 →</a></p>
   <details style="margin-top:6px"><summary style="color:#8a93a6;font-size:11px;cursor:pointer">桥日志尾 30 行</summary>
     <pre id="ttsLog" style="max-height:180px;overflow:auto;background:#0d1117;color:#9fb0c3;font-size:10px;padding:8px;border-radius:8px;white-space:pre-wrap;margin:6px 0 0">(空)</pre>
   </details>
   <p class="note" style="font-size:10px;margin-top:8px">红线：检测/拉起/安装只作用于 edgeTTS 桥（127.0.0.1:52123）；绝不杀已有实例，3080 引擎不掺和。</p>
 </div>
 
-<div class="card">
-  <h2>绑定 Remote 账号 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <p class="note">账号绑定与设备列表在 APP 原生层完成（登录后设备列表原生显示；浏览器打开面板时按钮跳官方云控制台 dsh.r2049.cn/app）。</p>
+<div class="card" style="border:1px solid #2a3550">
+  <h2>远程访问 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
+  <p class="note">绑定 Remote 账号在 APP 原生层完成（登录后设备自动出现在「进入 DSH」标签条；浏览器打开面板时提示回 APP）。磁贴「🌐 远程访问」=同一入口（vc45 磁贴化）。</p>
   <div class="actions">
     <a class="btn primary" id="btnBindRemote" href="aiyayi://account">绑定 Remote 账号</a>
     <script>/* vc44 ⑤A：浏览器点绑定→引导回 APP（网页授权无人收割=今天根因，宁引导不白跳） */
@@ -3693,7 +3689,6 @@ __MIG_TILE__
       });
     })();</script>
   </div>
-  <p class="note" style="margin-top:10px">登录后账号设备自动出现在「进入 DSH」标签条（APP 原生层登录后同步给面板）；LAN 设备自动识别在 v0.5 规划（需设备间 token 分发机制）。</p>
 </div>
 
 <div class="card">
@@ -4010,7 +4005,7 @@ $('btnEngineRestart').onclick = async () => {
 };
 rsRecover();   // 进控制台先恢复在途态（体验件 a）
 // ===== edgeTTS 服务管理卡（2026-12-07 朗读磁贴改造：检测/修复/安装）=====
-let ttsShown = false;
+let ttsShown = false;   // vc45 后仅 /tts 独立页使用（控制台旧 tts 卡 display:none 保留防旧引用）
 function ttsApply(j){
   const st = j.state;   // ok | degraded | down
   const icon = st === 'ok' ? '🟢' : (st === 'degraded' ? '🟡' : '🔴');
@@ -4076,12 +4071,9 @@ $('btnTtsPageTry').onclick = async () => {
   }catch(e){ toast('试听失败：' + e.message); }
   b.disabled = false; b.textContent = '▶ 试听一句';
 };
-$('btnRead').onclick = (e) => {
-  e.preventDefault();   // 原深链入口保留在卡内「外开朗读」小链接（防功能回退，lead 已批）
-  ttsShown = !ttsShown;
-  $('ttsCard').style.display = ttsShown ? '' : 'none';
-  if (ttsShown) ttsRefresh();
-};
+// vc45：/tts 页「打开 DSH」与主入口同链（dshOpenLocal 同源同命）；兜底预案（李浩 16:12
+// 授权）：装机实测若此钮仍异常，下批直接删钮回归纯测试页。
+$('btnTtsPageOpen').onclick = async (e) => { e.preventDefault(); await dshOpenLocal(false); };
 $('btnTtsCheck').onclick = async () => {
   const b = $('btnTtsCheck');
   b.disabled = true; b.textContent = '检测中…';
@@ -4109,22 +4101,27 @@ $('btnTtsInstall').onclick = async () => {
   await ttsRefresh();
 };
 ttsRefresh();   // 进控制台先刷磁贴状态行（卡片默认收起）
-$('btnDsh').onclick = async (e) => {
-  e.preventDefault();
-  if (!instRunning) { toast('实例未运行：先「启动实例」再打开'); return; }   // 置灰拦截保留
+// vc45：主入口取数链抽函数（/tts 页「打开 DSH」与此同链同源同命——李浩 16:05 补充证据案）
+async function dshOpenLocal(quiet){
+  if (!instRunning) { if(!quiet) toast('实例未运行：先「启动实例」再打开'); return false; }   // 置灰拦截保留
   // vc37：自家环境活性现查（instance_url 默认分支已 3090 优先，runtime_alive 如实带出）
   let url = null, alive = null;
   try{
     const j = await jfetch('/api/instance_url');
     url = j.url; alive = j.runtime_alive;
-    if (j.token_stale) { toast('引擎 token 已换代：请回 APP 重新「拉起环境」后重试'); return; }
-    if (alive === false) { toast('自家环境未拉起：先在 APP 点「拉起环境」（或等引擎就绪后再进）'); return; }
+    if (j.token_stale) { toast('引擎 token 已换代：请回 APP 重新「拉起环境」后重试'); return false; }
+    if (alive === false) { toast('自家环境未拉起：先在 APP 点「拉起环境」（或等引擎就绪后再进）'); return false; }
     instRuntimeAlive = true;
     const loc = TABS.find(t => t.id === 'local');
     if (loc) { loc.url = url; loc.same = isSameMachine(url); }
-  }catch(e){ toast('实例地址获取失败：'+e.message); return; }
+  }catch(e){ if(!quiet) toast('实例地址获取失败：'+e.message); return false; }
   navigate('dsh');              // SPA 路由：进 DSH 页（iframe 池常驻不销毁）
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
+  return true;
+}
+$('btnDsh').onclick = async (e) => {
+  e.preventDefault();
+  await dshOpenLocal(false);
 };
 // ===== SPA 视图路由（/ 控制台 · /dsh 标签页）=====
 // vc19（2026-12-06 李浩点破"别研究怎么遮住"）：对话视图激活时把 #viewConsole 从渲染里
@@ -4680,6 +4677,8 @@ setTimeout(vc58RescueRefresh, 5000); // check 有 15s 外呼：回执未到时�
 // 旧包轮换：同日只留最新一份。全程 panel python 层执行，需重启引擎才生效。
 let bkState = null;
 async function bkRefresh(){
+  // vc45：控制台 bkCard 已缩为入口卡（操作面在 /bk 独立页）——独立页的元素仍在 /bk DOM
+  if (!$('bkPackSel')) return;
   try{
     const j = await (await fetch('/api/backup/list')).json();
     bkState = j;
@@ -4770,8 +4769,6 @@ $('btnBkPrompt').onclick = () => {
 };
 bkRefresh();
 setInterval(bkRefresh, 30000);
-// 磁贴点开滚动到备份卡（原迁移磁贴位=配置备份入口，vc43 置换）
-$('btnBkTile').onclick = (e) => { e.preventDefault(); $('bkCard').scrollIntoView({behavior:'smooth'}); };
 
 refresh();
 </script>
