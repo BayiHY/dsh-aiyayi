@@ -1836,7 +1836,30 @@ _BK_ROOT_MEMBERS = [  # root/ 侧收集白名单（存在的才收；包结构=�
 ]
 _BK_ROOT_EXCLUDES = {"node_modules", "pnpm-workspace.yaml", "pnpm-lock.yaml.tmp*",
                      "*.pre-bk-*", "*.tmp"}  # 现场重装原则：node_modules 不进包（pnpm-lock.yaml 照现役包收）
-_BK_NAME_RE = re.compile(r"^aiyayi-mig-pack-\d{8}-config(?:-r\d+)?\.tar\.gz$")
+# vc66 宽名（2026-12-09 李浩定案：文件名带实例特征段，防不同 DSH 导出重名混淆）：
+# aiyayi-mig-pack-YYYYMMDD-config[-特征[-rN]].tar.gz；特征=panel/selftest（两壳自报）
+# 或 hostname/端口等外部 DSH 自报段；-rN=同日同特征防覆盖递增。
+_BK_NAME_RE = re.compile(r"^aiyayi-mig-pack-\d{8}-config(?:-[A-Za-z0-9.\u4e00-\u9fff]+)*\.tar\.gz$")
+# 本机实例特征（李浩 13:26 分层口径：同机三/四实例 hostname 全同，实例身份名才是
+# 可区分特征——生产壳=panel、自测壳=selftest；外部 DSH 走导出提示词自报 hostname+端口）
+_BK_LABEL = "panel"
+
+
+def _bk_stem(name):
+    """去 .tar.gz 与 -rN 尾，回包正名（防覆盖/轮换的同一把尺）。"""
+    s = name[:-7] if name.endswith(".tar.gz") else name
+    return re.sub(r"-r\d+$", "", s)
+
+
+def _bk_pack_name(dest_dir, stem):
+    """vc66 落名（防覆盖硬规矩，create/外部拷包共用同一把尺）：stem 已被占 →
+    追加 -rN 递增取空号，绝不覆盖既有文件。"""
+    seq = 0
+    while True:
+        name = stem + ".tar.gz" if seq == 0 else "%s-r%d.tar.gz" % (stem, seq)
+        if not os.path.exists(os.path.join(dest_dir, name)):
+            return name
+        seq += 1
 
 
 def _bk_line(msg):
@@ -1857,16 +1880,10 @@ def _bk_build_config_pack(dest_dir):
     if not root_exist:
         raise ApiError("DSH_HOME 无可备份件（%s 下无 channel-pack/profiles 等）" % home)
     stamp = time.strftime("%Y%m%d")
-    base = "aiyayi-mig-pack-%s-config" % stamp
+    stem = "aiyayi-mig-pack-%s-config-%s" % (stamp, _BK_LABEL)
     if not os.path.isdir(dest_dir):
         raise ApiError("备份正位不可用（%s 不存在）" % dest_dir)
-    # 旧包轮换：同名（同日）已存在 → -rN 递增取空号，绝不覆盖既有包
-    seq = 0
-    while True:
-        name = ("%s.tar.gz" % base) if seq == 0 else ("%s-r%d.tar.gz" % (base, seq))
-        if not os.path.exists(os.path.join(dest_dir, name)):
-            break
-        seq += 1
+    name = _bk_pack_name(dest_dir, stem)   # vc66：同日同特征已存在→-rN 递增，绝不覆盖
     pkg_name = name[:-7]
     work = os.path.join(_BK_STAGING, pkg_name)
     shutil.rmtree(work, ignore_errors=True)
@@ -1893,14 +1910,14 @@ def _bk_build_config_pack(dest_dir):
         _eng = "engine ?"
     with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as _rm:
         _rm.write(
-            "# %s — DSH 配置备份包（vc42 面板备份）\n\n"
+            "# %s — DSH 配置备份包（面板备份，特征=%s）\n\n"
             "> ★ 含凭据（.credentials.yaml / openai-gateway/api-key），勿外传此包。\n\n"
-            "- 包日期：%s（vc42 面板层制作，引擎运行中未触碰）\n"
+            "- 包日期：%s（面板层制作，引擎运行中未触碰）\n"
             "- 引擎：%s\n"
             "- root/ → $DSH_HOME（%s）；结构=vc42 备份契约（同现役迁移包 root/ 段）。\n\n"
             "## 恢复\n"
             "面板控制页「⚙ 配置备份」→「还原」选本包；或手工：root/ 覆盖到 %s 后重启引擎。\n"
-            % (pkg_name, time.strftime("%Y-%m-%d"), _eng, home, home))
+            % (pkg_name, _BK_LABEL, time.strftime("%Y-%m-%d"), _eng, home, home))
     # tar.gz（顶层目录形如 aiyayi-mig-pack-YYYYMMDD-config/）
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, name)
@@ -1936,14 +1953,18 @@ def _bk_list_packs():
 
 
 def _bk_rotate(dirpath, keep_name):
-    """旧包轮换：同目标（aiyayi-mig-pack-*-config）只留 keep_name 一份。
-    命名规则保证同日包后缀 -rN 递增：把「同日前缀」的旧包清掉。"""
-    prefix = keep_name[:len("aiyayi-mig-pack-YYYYMMDD")]
+    """旧包轮换（vc66 特征段口径）：同正名 stem（同日+同特征）只留 keep_name 一份。
+    特征段不同的包（panel/selftest/外部 DSH 自报）互不清理——防误删别家备份。"""
+    stem = _bk_stem(keep_name)
     removed = []
-    for n in sorted(os.listdir(dirpath)):
+    try:
+        names = sorted(os.listdir(dirpath))
+    except OSError:
+        return removed
+    for n in names:
         if n == keep_name or not _BK_NAME_RE.match(n):
             continue
-        if n.startswith(prefix):
+        if _bk_stem(n) == stem:
             try:
                 os.remove(os.path.join(dirpath, n))
                 removed.append(n)
@@ -2085,7 +2106,7 @@ def api_bk_restore(body):
         raise ApiError("备份/还原进行中（幂等保护），稍后刷新查询")
     name = str((body or {}).get("name") or "")
     if not _BK_NAME_RE.match(name):
-        raise ApiError("包名不合法（aiyayi-mig-pack-YYYYMMDD-config[-rN].tar.gz）")
+        raise ApiError("包名不合法（aiyayi-mig-pack-YYYYMMDD-config[-特征][-rN].tar.gz）")
     p = os.path.join(BK_ROOT, name)
     if not os.path.isfile(p):
         raise ApiError("包不存在：%s" % name)
@@ -3216,9 +3237,9 @@ body.view-console #viewDsh{display:none}
     <span style="font-size:17px;display:block">🛠 手机调试</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
   </a>
-  <a class="btn ghost quick-tile" id="btnMigrateTile" href="aiyayi://migrate" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
-    <span style="font-size:17px;display:block">🔄 迁移</span>
-    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">从生产面板导入数据快照</span>
+  <a class="btn ghost quick-tile" id="btnBkTile" href="#bkCard" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">💾 配置备份</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">备份 / 还原 / 导出提示词</span>
   </a>
 __MIG_TILE__
 </div>
@@ -3227,9 +3248,10 @@ __MIG_TILE__
 <div class="card" id="bkCard" style="border:1px solid #2a3550">
   <h2>⚙ 配置备份 <span id="bkBadge" style="color:#8a93a6;font-size:12px;font-weight:500">…</span></h2>
   <p class="note" id="bkNote">DSH 配置（凭证/插件配置/模型配置/账号态）导出成迁移包，落 /sdcard/aiyayi/backup/dsh-config/。★ 包含凭据，勿外传；还原会覆盖当前配置（原件自动备份 .pre-bk-*）并需重启引擎生效。</p>
-  <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+  <div class="actions" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
     <button id="btnBkBackup" class="btn primary" style="padding:10px 6px">💾 备份现在</button>
     <button id="btnBkRestore" class="btn ghost" style="padding:10px 6px">♻ 还原选中包</button>
+    <button id="btnBkPrompt" class="btn ghost" style="padding:10px 6px">📋 复制导出提示词</button>
   </div>
   <select id="bkPackSel" style="width:100%;margin-top:8px;background:#141c2c;color:#e8eaed;border:1px solid #2a3550;border-radius:8px;padding:8px;font-size:13px"></select>
   <p class="note" id="bkDetail" style="margin-top:6px">加载中…</p>
@@ -4057,8 +4079,45 @@ $('btnBkRestore').onclick = async () => {
   setTimeout(bkRefresh, 3000);
   b.disabled = false; b.textContent = '♻ 还原选中包';
 };
+// vc66 导出提示词（李浩 13:21 定案）：复制一段自足提示词，粘给任意 DSH 实例的对话，
+// 对方按提示词自助导出本面板可导入还原的配置包。内容以现役金本实勘契约为准
+// （结构清单=r1 包 17 成员实况；不写死路径/端口，让对方报自己的 DSH_HOME 与端口）。
+function bkCopy(text){
+  const done = () => toast('提示词已复制，粘贴给目标 DSH 的对话即可');
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done, () => bkCopyFallback(text, done));
+  } else bkCopyFallback(text, done);
+}
+function bkCopyFallback(text, done){
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try{ if (document.execCommand('copy')) done(); else alert('复制失败，请长按全选手动复制'); }
+  catch(e){ alert('复制失败：' + e.message); }
+  document.body.removeChild(ta);
+}
+$('btnBkPrompt').onclick = () => {
+  const L = [];
+  L.push('请把你的 DSH 配置导出成一个备份包，步骤如下：');
+  L.push('1. 先自报家门（写进报告与包名，不许空）：用 shell 跑 hostname 取主机名；找出你自己的 DSH 引擎端口（看你的启动参数 --port 或运行账本，别猜别写死）；可选让用户给你起个易读名（如"家里机""单位机"）。');
+  L.push('2. 定位你自己的 $DSH_HOME（你的主目录下 profiles/、channel-pack/、.credentials.yaml 所在的那一层；别用别家路径）；');
+  L.push('3. 在临时目录建打包根目录：aiyayi-mig-pack-<今天YYYYMMDD>-config-<你的特征>（特征=hostname+端口，用户起的名优先）；根目录下建 root/；');
+  L.push('4. 把 $DSH_HOME 下这些件拷进 root/（保持相对路径，排除 node_modules、会话历史/记忆库、*.bak-* 与 *.pre-* 备份件）：');
+  L.push('   - .credentials.yaml（凭据正本）');
+  L.push('   - openai-gateway/api-key');
+  L.push('   - channel-pack/（auto-checkin.json、state.json、token-ledger.json 等账本全套）');
+  L.push('   - profiles/ 下的 cordis.yml、cordis.patch.yml、package.json、pnpm-lock.yaml（web 与 headless 各一份，有啥拷啥）');
+  L.push('   ★ profiles/*/package.json 若带 file: 依赖声明，把被引用的本地包源码目录一并拷入（还原机要能重建软链）；');
+  L.push('5. 根目录写 README.md：写包日期、来源（hostname+端口）、含凭据勿外传、root/ → $DSH_HOME 的覆盖说明；');
+  L.push('6. tar -czf 打成 aiyayi-mig-pack-<日期>-config-<特征>.tar.gz（同名已存在就追加 -r1、-r2 递增，绝不覆盖），把包的完整路径和 sha256 报出来；');
+  L.push('7. ★ 包内含凭据，勿外传、勿发群。导出完成后提醒用户：把包传到手机 /sdcard/aiyayi/backup/dsh-config/ 目录，再到娅伊面板控制页「⚙ 配置备份」选包还原（重启引擎生效）。');
+  L.push('整个过程只读拷贝，别停引擎、别改现有配置。');
+  bkCopy(L.join('\\n'));
+};
 bkRefresh();
 setInterval(bkRefresh, 30000);
+// 磁贴点开滚动到备份卡（原迁移磁贴位=配置备份入口，vc66 置换）
+$('btnBkTile').onclick = (e) => { e.preventDefault(); $('bkCard').scrollIntoView({behavior:'smooth'}); };
 </script>
 </body>
 </html>
@@ -4131,8 +4190,9 @@ class LauncherHandler(BaseHTTPRequestHandler):
             # vc44 ③：迁移卡在自家页面整个隐藏（迁移=老世界→新世界单程票，SELF 世界无迁移需求；
             # 入口只保留在 APP 迁移页）
             page = page.replace("__MIG_TILE__", "")
-            page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。"
-                " <a class=\"legacy\" href=\"aiyayi://migrate\">重新迁移（经 APP）</a>")
+            page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。")
+            # vc66：旧迁移 UI 收口——磁贴位已换「配置备份」，legacy 迁移链文案一并下架
+            page = page.replace('<a class="legacy" href="aiyayi://migrate">重新迁移（经 APP）</a>', "")
         else:
             page = page.replace("__FOOTER_EXTRA__",
                 '<a id="legacyLink" class="legacy" href="http://127.0.0.1:3080" target="_blank" rel="noopener">官方实例→3080（只读过渡）</a>'
@@ -4143,12 +4203,9 @@ class LauncherHandler(BaseHTTPRequestHandler):
         page = page.replace("__REDLINE_NOTE__",
             "红线：只管理自己拉起的实例；3080（官方引擎）与 52123（TTS 桥）只读监控、绝不操作。")
         page = page.replace("__WD_NOTE__", "")
-        page = page.replace("__MIG_TILE__",
-            '<a class="btn ghost quick-tile" id="btnMigrate" href="aiyayi://migrate" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">'
-            '<span style="font-size:17px;display:block">📦 迁移</span>'
-            '<span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">老实例配置一键搬家</span>'
-            '</a>')
-        page = page.replace("__TILE_NOTE__", "三入口在 APP 内经原生层完成；浏览器打开时无动作。")
+        # vc66：迁移磁贴退役（置换=配置备份磁贴，静态 HTML 已就位）——旧入口零残留
+        page = page.replace("__MIG_TILE__", "")
+        page = page.replace("__TILE_NOTE__", "两入口在 APP 内经原生层完成；浏览器打开时无动作。")
         return page
 
     def _serve_icon(self, path):
@@ -4234,7 +4291,7 @@ class LauncherHandler(BaseHTTPRequestHandler):
             elif path == "/api/engine/restart/state":
                 self._send_json(api_engine_restart_state())
             elif path == "/api/engine/restart":
-                self._send_json(api_engine_restart(self))
+                self._send_json(api_engine_restart())   # 2026-12-09 修复：签名对齐 def api_engine_restart()（0 参）——vc42 合入时误传 self 致 TypeError
             elif path == "/api/stop":
                 self._send_json(api_stop(self))
             elif path == "/api/exec":
