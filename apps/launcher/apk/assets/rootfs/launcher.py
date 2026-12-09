@@ -3321,36 +3321,43 @@ __MIG_TILE__
   </div>
   <p class="note" id="rsNote" style="display:none"></p>
   <div class="kv" id="kv"></div>
-  <!-- vc69 维护副行（lead 代裁收编）；vc70 升可见度：独立小节带边框+磁贴族存在感（16:46 回访案） -->
-  <div style="border:1px solid #2a3550;border-radius:10px;padding:8px 10px;margin-top:8px;background:#141c2c">
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      <span style="color:#8a93a6;font-size:12px;font-weight:600">引擎维护</span>
-      <span style="color:#8a93a6;font-size:12px" id="ekVer"></span>
-      <button id="btnEkCheck" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550">检查更新</button>
-      <button id="btnEkUpdate" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550" disabled>更新引擎</button>
-    </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
-      <span style="color:#8a93a6;font-size:12px;font-weight:600">插件维护</span>
-      <span style="color:#8a93a6;font-size:12px" id="pkVer"></span>
-      <button id="btnPkCheck" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550">检查更新</button>
-      <button id="btnPkUpdate" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550" disabled>更新插件</button>
-    </div>
-  </div>
-  <p class="note" id="ekNote" style="font-size:10px"></p>
-  <p class="note" id="pkNote" style="font-size:10px">更新流程自动完成：停实例 → pnpm 安装 → 重启 → 验证（失败自动回滚 package.json）。约 30-60 秒。</p>
   <div class="loghead" style="margin-top:10px"><span class="logmeta">自家环境拉起日志（APP 侧事件流）</span><span class="logmeta" id="bootLogCount"></span></div>
   <div class="log" id="bootLog" style="color:#33ff66;background:#0a0f0a;max-height:180px">（暂无事件——APP 内点「拉起环境」后此处实时围观）</div>
 </div>
 </div>
 
-<details class="card">
-  <summary class="loghead"><h2>实例日志与体检</h2><span class="logmeta" id="logMeta"></span></summary>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0;align-items:center">
-    <span style="color:#8a93a6;font-size:11px">体检 <span id="ehVer"></span></span>
-    <button id="btnEhCheck" class="btn ghost" style="padding:4px 8px;font-size:11px">重新体检</button>
+<div class="card">
+  <h2>DSH引擎检查 <span id="ekVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
+  <p class="note">__EK_DESC__</p>
+  <div class="kv" id="ekKv"></div>
+  <div class="actions">
+    <button id="btnEkCheck" class="btn primary">检查更新</button>
+    <button id="btnEkUpdate" class="btn ghost" disabled>更新引擎</button>
   </div>
+  <p class="note" id="ekNote"></p>
+</div>
+
+<div class="card">
+  <h2>dsh-aiyayi 检查 <span id="pkVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
+  <div class="kv" id="pkKv"></div>
+  <div class="actions">
+    <button id="btnPkCheck" class="btn primary">检查更新</button>
+    <button id="btnPkUpdate" class="btn ghost" disabled>更新插件</button>
+  </div>
+  <p class="note" id="pkNote">更新流程自动完成：停实例 → pnpm 安装 → 重启 → 验证（失败自动回滚 package.json）。过程约 30-60 秒。</p>
+</div>
+
+<div class="card">
+  <h2>环境检查 <span id="ehVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
   <div class="kv" id="ehKv"></div>
-  <p class="note" style="font-size:10px">纯只读体检：node 版本 / 磁盘余量 / 内存水位 / 关键端口 / TTS 桥。不装包不更新。</p>
+  <div class="actions">
+    <button id="btnEhCheck" class="btn ghost">重新体检</button>
+  </div>
+  <p class="note">纯只读体检：node 版本 / 磁盘余量 / 内存水位 / 关键端口 / TTS 桥。不装包不更新。</p>
+</div>
+
+<details class="card">
+  <summary class="loghead"><h2>实例日志</h2><span class="logmeta" id="logMeta"></span></summary>
   <pre id="log" class="log">（尚未加载）</pre>
   <div class="actions">
     <button id="btnRefresh" class="btn ghost">刷新日志</button>
@@ -3871,8 +3878,7 @@ function pkRender(s){
   const rows = [['状态', p.step || p.phase]];
   if(p.updated_to) rows.push(['已更新到', p.updated_to]);
   if(p.error) rows.push(['错误', p.error]);
-  // vc69：pkKv 容器随检查卡撤——明细并入 pkNote 副行（弱样式承载）
-  $('pkNote').textContent = rows.map(([k,v]) => k+'：'+v).join(' · ') + (($('pkNote').textContent||'') ? ' | ' + $('pkNote').textContent : '');
+  $('pkKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
   $('btnPkCheck').disabled = running;
   $('btnPkUpdate').disabled = running || !pkTarget || pkTarget === s.local_now;
@@ -3932,8 +3938,7 @@ function ekRender(s){
       : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
   if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
   if(selfMode) rows.push(['更新方式', '引擎=官方 npm registry 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
-  // vc69：ekKv 容器随检查卡撤——明细并入 ekNote 副行（弱样式承载）
-  $('ekNote').textContent = rows.map(([k,v]) => k+'：'+v).join(' · ') + (($('ekNote').textContent||'') ? ' | ' + $('ekNote').textContent : '');
+  $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
   $('btnEkCheck').disabled = running;   // vc54 ②c：self 也开放真对比（本地 vs APP 资产版本）
   // vc56 ①：更新钮就绪=三通道任一有动作（npm 待升级 / gitee 资产在 / rootfs 换代待部署）

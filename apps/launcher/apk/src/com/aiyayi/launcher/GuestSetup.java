@@ -44,6 +44,7 @@ public final class GuestSetup {
         writeBridgeConfig(ctx, rootfs);
         healPatchArray(rootfs);      // r6 裁决②：cordis.patch.yml 自愈兜底（拉起前，r5 环境更新后重试即自愈）
         writePluginDevPatch(rootfs); // selftest 裁决③：插件热挂载开发模式（幂等，每次拉起前重写）
+        writeRemoteJumpPatch(rootfs); // vc71：aiyayi-remote-jump 声明固化（对话页设备标签；client 侧件，源路径式）
         verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
     }
 
@@ -95,6 +96,62 @@ public final class GuestSetup {
                     + "；插件热挂载/迁移内容需重新落位后重试拉取");
         } catch (Throwable t) {
             BootLogFeed.fail("[selfheal] cordis.patch.yml 重置失败 " + t.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * vc71（2026-12-09）：aiyayi-remote-jump 声明固化（生产壳）——对话页设备标签渲染
+     * 插件（client 侧动态扫描件）的挂载声明在生产 3090 的 profiles/web/cordis.patch.yml
+     * 从未存在过（自测壳 vc43 同案同修）。幂等标记块重建（与 writePluginDevPatch 同构），
+     * 源路径式声明（/sdcard bind 已在生产引擎 proot argv 实证，L408 EngineManager.start）。
+     * 源目录缺失时插注释占位+BootLog 可见，绝不静默；写前 validatePatchArrayText 拒带病落盘。
+     */
+    static void writeRemoteJumpPatch(File rootfs) {
+        try {
+            File patchFile = new File(rootfs, "root/.dsh-launch/profiles/web/cordis.patch.yml");
+            final String MARK_BEGIN = "# == panel-remote-jump BEGIN ==\n";
+            final String MARK_END = "# == panel-remote-jump END ==\n";
+            final String SRC = "/sdcard/1/dsh/src/dsh-aiyayi/apps/web-plugin/aiyayi-remote-jump";
+            StringBuilder sb = new StringBuilder();
+            if (patchFile.isFile()) {
+                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(patchFile));
+                String line; boolean skipping = false;
+                while ((line = r.readLine()) != null) {
+                    if (MARK_BEGIN.trim().equals(line.trim())) { skipping = true; continue; }
+                    if (MARK_END.trim().equals(line.trim())) { skipping = false; continue; }
+                    if (!skipping) sb.append(line).append('\n');
+                }
+                r.close();
+            }
+            StringBuilder blk = new StringBuilder();
+            blk.append(MARK_BEGIN);
+            blk.append("# vc71 固化：设备标签渲染插件（client 侧动态扫描件，源路径式挂载）\n");
+            blk.append("# 本块每次拉起幂等重建，勿手删；插件源在 /sdcard（引擎 proot bind 实证）。\n");
+            if (new File(SRC, "package.json").isFile()) {
+                blk.append("- insert:\n");
+                blk.append("  - id: aiyayi-remote-jump\n");
+                blk.append("    name: '").append(SRC).append("'\n");
+            } else {
+                blk.append("# （源目录暂缺：").append(SRC).append("——目录回归后重启自愈）\n");
+                BootLogFeed.fail("[vc71] aiyayi-remote-jump 源目录缺失（" + SRC + "），声明位已留注释占位");
+            }
+            blk.append(MARK_END);
+            sb.append(blk);
+            String check = validatePatchArrayText(sb.toString());
+            if (check != null) {
+                android.util.Log.i("GuestSetup", "remote-jump patch ABORT：拼装结果非数组格式 - " + check);
+                return;
+            }
+            File parent = patchFile.getParentFile();
+            if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(patchFile);
+                fo.write(sb.toString().getBytes("UTF-8"));
+                fo.close();
+            }
+            android.util.Log.i("GuestSetup", "remote-jump patch written (source "
+                    + (new File(SRC, "package.json").isFile() ? "ok" : "missing") + ")");
+        } catch (Throwable t) {
+            android.util.Log.i("GuestSetup", "remote-jump patch FAIL " + t.getClass().getSimpleName());
         }
     }
 
