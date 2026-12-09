@@ -1138,6 +1138,8 @@ public class MainActivity extends Activity {
     // ---- v0.5.6 案2：安装后首启自动重拉（一次性标记，prefs 持久） ----
 
     private static final String K_AUTOLAUNCH_VER = "autoLaunchDoneVer";
+    /** vc47：自动点火钮 tag（autoTapRelaunch 按它命中——文案解耦，生产 69 回炉案同源防）。 */
+    private static final String AUTO_TAP_TAG = "vc70.autoTapRelaunch";
 
     /** 本次安装后首启判定：包 versionCode 与标记不一致=新装/升级后首启。 */
     /** vc44 ④：自动拉起开关（默认关）——读 3091 面板 config.json 的 auto_relaunch
@@ -1214,6 +1216,7 @@ public class MainActivity extends Activity {
 
         final Button go = new Button(this);
         go.setText("修复环境");   // vc21（李浩 14:52 点名）：拉起→修复语义（环境异常时一键修复）
+        go.setTag(AUTO_TAP_TAG);  // vc47：点火器按 tag 命中（文案解耦）
         go.setTextColor(Color.WHITE);
         go.setTextSize(15);
         go.setPadding(0, dp(12), 0, dp(12));
@@ -1268,19 +1271,16 @@ public class MainActivity extends Activity {
 
     /** v0.5.6 案2：安装后首启自动重拉入口（插页就位后替用户点一次，链路同一份）。 */
     private void autoTapRelaunch() {
-        // 找到插页上的两个控件直接触发（showEngineDown 刚 setContentView，控件已就绪）
+        // 找到插页上的点火钮直接触发（showEngineDown 刚 setContentView，控件已就绪）。
+        // vc47 回炉同源防（生产 69 案：按文案找钮在文案改名后静默失灵）——按 tag 命中。
         try {
             android.view.ViewGroup content = findViewById(android.R.id.content);
             android.view.View top = content.getChildAt(0);
             if (top instanceof LinearLayout) {
                 LinearLayout pg = (LinearLayout) top;
-                // 拉起按钮=第一个 Button（构建顺序：go 在 back 前）
                 for (int i = 0; i < pg.getChildCount(); i++) {
                     android.view.View c = pg.getChildAt(i);
-                    if (c instanceof Button && "修复环境".equals(((Button) c).getText().toString())) {
-                        c.performClick();
-                        return;
-                    }
+                    if (AUTO_TAP_TAG.equals(c.getTag())) { c.performClick(); return; }
                 }
             }
         } catch (Exception ignore) {}
