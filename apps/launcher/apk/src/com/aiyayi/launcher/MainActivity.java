@@ -435,27 +435,18 @@ public class MainActivity extends Activity {
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
-                // v0.5.6 案2 三态判：环境死 + rootfs 完整 + 本次安装后首启 → 自动拉起一次
-                //（李浩预期"重装 APP 引擎自动恢复"；只对本机自举环境，绝不滥用到别处）
-                if (isFirstLaunchAfterInstall()) {
-                    markAutoRelaunchDone();
+                // vc69（李浩 16:26 启动改制令）：自动进入=默认态——环境死即自动拉（插页就位后
+                // 替用户点火，成功直进面板；失败错误页带诊断+环境修复钮）。原"首启一次/开关
+                // 默认关"分级退役：auto_relaunch 开关语义反转为 false=也自动（保留兜底逃生口：
+                // 用户显式关掉=回到手点插页），正常路径零点击。
+                boolean autoGo = isFirstLaunchAfterInstall() || autoRelaunchEnabled()
+                        || !autoRelaunchExplicitlyOff();
+                if (isFirstLaunchAfterInstall()) markAutoRelaunchDone();
+                if (autoGo) {
                     runOnUiThread(new Runnable() {
                         @Override public void run() { if (!isFinishing()) showEngineDown(); }
                     });
                     // 插页就位后直接替用户点一次（带进度提示，等效一键但留取消余地）
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() { autoTapRelaunch(); }
-                    });
-                    return;
-                }
-                // vc44 ④：首启自动拉起一次性用完后，非首启场景走用户开关（默认关）——
-                // 开=环境死时也自动替用户点（autoTapRelaunch），关=插页等用户手点。
-                // 开关本体在 3091 控制页设置区（launcher.py PAGE，经 /api/config 落盘，
-                // APP 侧读 config 同款 panel-port.json 目录文件）。
-                if (autoRelaunchEnabled()) {
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() { if (!isFinishing()) showEngineDown(); }
-                    });
                     runOnUiThread(new Runnable() {
                         @Override public void run() { autoTapRelaunch(); }
                     });
@@ -1131,6 +1122,19 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return false; }
     }
 
+    /** vc69：auto_relaunch 是否被用户显式关掉（写 false 进 config=手点模式；文件缺失/
+     * 解析失败=未表态→自动进入默认态）。开关正身仍由 3091 设置区写 config。 */
+    private boolean autoRelaunchExplicitlyOff() {
+        try {
+            File f = new File(getFilesDir(),
+                    "runtime/rootfs/root/workspace/aiyayi-launcher/config.json");
+            if (!f.isFile()) return false;
+            String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+            org.json.JSONObject o = new org.json.JSONObject(s);
+            return o.has("auto_relaunch") && !o.optBoolean("auto_relaunch", false);
+        } catch (Exception e) { return false; }
+    }
+
     private boolean isFirstLaunchAfterInstall() {
         try {
             android.content.SharedPreferences p = getSharedPreferences("engine", MODE_PRIVATE);
@@ -1167,7 +1171,7 @@ public class MainActivity extends Activity {
         page.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("引擎（127.0.0.1:3090）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
+        msg.setText("正在自动进入（vc69 启动改制：环境未运行，正在替你拉起，约 30-60 秒）。\n若下方报错再点「环境修复」；运行时已就位（流量 0）。");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(13);
         msg.setGravity(android.view.Gravity.CENTER);
@@ -1175,7 +1179,7 @@ public class MainActivity extends Activity {
         page.addView(msg);
 
         final Button go = new Button(this);
-        go.setText("拉起环境");
+        go.setText("环境修复");   // vc69：失败兜底钮（自动拉失败时才需要手点；正常路径用户见不到）
         go.setTextColor(Color.WHITE);
         go.setTextSize(15);
         go.setPadding(0, dp(12), 0, dp(12));
