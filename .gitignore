@@ -4,3 +4,5 @@ node_modules/
 apps/launcher/apk/build/
 apps/selftest/apk/build/
 apps/selftest/build-mat/
+__pycache__/
+apps/*/apk/.bak-quarantine/
