@@ -44,7 +44,7 @@ public final class GuestSetup {
         writeBridgeConfig(ctx, rootfs);
         healPatchArray(rootfs);      // r6 裁决②：cordis.patch.yml 自愈兜底（拉起前，r5 环境更新后重试即自愈）
         writePluginDevPatch(rootfs); // selftest 裁决③：插件热挂载开发模式（幂等，每次拉起前重写）
-        writeRemoteJumpPatch(rootfs); // vc43：aiyayi-remote-jump 声明固化（12-09 凌晨 rootfs 重置+迁移回滚丢声明案；幂等重建，每次拉起必在）
+        stripRemoteJumpPatch(rootfs); // 2026-12-10 李浩裁决：设备标签卡套娃有害（面板套面板/云端跳不回），摘除不再回填
         verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
     }
 
@@ -213,52 +213,58 @@ public final class GuestSetup {
     }
 
     /**
-     * vc43（2026-12-09）：aiyayi-remote-jump 声明固化——client 侧设备标签渲染插件的
-     * 挂载声明在 rootfs 重置+旧迁移包回滚中丢失，且每次配置重写都会再丢。修法与
-     * writePluginDevPatch 同构：标记块幂等重建（剥旧块→重插），源路径式声明
-     * （client 侧动态扫描件，无需 pnpm 安装）。源目录缺失时插注释占位+BootLog 可见，
-     * 绝不静默。判据：重启后声明仍在 + boot 图能见插件加载。
+     * 2026-12-10 李浩裁决：aiyayi-remote-jump 设备标签卡定性为套娃有害，摘除不再回填。
+     * 原 vc43 声明固化器改为清理器：本机 3092 实报「面板/本页/跨机」入口——
+     * ①「‹ 面板」返回钮（order 51）在 DSH 页里开娅伊面板=面板套面板，再点「进入 DSH」
+     * 标签套标签；②3093 /api/remote/devices 清单混入云端账号页（dsh.r2049.cn/app，
+     * same:false）→「跨机」标签 window.open 云端管理页回不来；③与 3090 家机 GUI 互跳
+     * 的既有面板侧标签条职责重叠、双入口漂移。设计意图（remote-devices-jump 方案
+     * §4.2 一期 + Q3 §4.3 PanelBackRow）是好的，但形态错了：只摘不修，正确形态
+     * （面板侧单向跳 DSH，DSH 侧零回跳钮）留给后续重设计。保留 resolveEntryFile
+     * （writePluginDevPatch 仍用）。摘除走行级判定而非整段跳过：标记块内可能住着
+     * 别人的活配置（2026-12-10 实证：selftest-remote-jump 标记块内被并发写入
+     * ds-harness-remote 整段配置），只摘 remote-jump 专属行（标记线/块内旧自述注释/
+     * 其 insert 块/散落 name 行），其余行原样保留；摘完 validatePatchArrayText 拒带病落盘。
      */
-    static void writeRemoteJumpPatch(File rootfs) {
+    static void stripRemoteJumpPatch(File rootfs) {
         try {
             File patchFile = new File(rootfs, "root/.dsh-launch/profiles/web/cordis.patch.yml");
-            final String MARK_BEGIN = "# == selftest-remote-jump BEGIN ==\n";
-            final String MARK_END = "# == selftest-remote-jump END ==\n";
-            final String SRC = "/sdcard/1/dsh/src/dsh-aiyayi/apps/web-plugin/aiyayi-remote-jump";
+            if (!patchFile.isFile()) return; // 无文件=首轮解包还没落，无病可治
             StringBuilder sb = new StringBuilder();
-            if (patchFile.isFile()) {
-                java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(patchFile));
-                String line; boolean skipping = false;
-                while ((line = r.readLine()) != null) {
-                    if (MARK_BEGIN.trim().equals(line.trim())) { skipping = true; continue; }
-                    if (MARK_END.trim().equals(line.trim())) { skipping = false; continue; }
-                    if (!skipping) sb.append(line).append('\n');
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(patchFile));
+            String line; boolean inRegion = false;
+            String pendingInsert = null; // 未决 "- insert:" 序头：等首个 item 判定归属再落笔
+            while ((line = r.readLine()) != null) {
+                String t = line.trim();
+                if ("# == panel-remote-jump BEGIN ==".equals(t) || "# == selftest-remote-jump BEGIN ==".equals(t)) {
+                    if (pendingInsert != null) { sb.append(pendingInsert).append('\n'); pendingInsert = null; }
+                    inRegion = true; continue;
                 }
-                r.close();
-            }
-            StringBuilder blk = new StringBuilder();
-            blk.append(MARK_BEGIN);
-            blk.append("# vc43 固化：设备标签渲染插件（client 侧动态扫描件，源路径式挂载）\n");
-            blk.append("# 12-09 凌晨 rootfs 重置+迁移回滚丢声明案——本块每次拉起幂等重建，勿手删。\n");
-            if (new File(SRC, "package.json").isFile()) {
-                String entry = resolveEntryFile(new File(SRC)); // vc50-diag：入口文件形，目录形导入炸案
-                if (entry != null) {
-                    blk.append("- insert:\n");
-                    blk.append("  - id: aiyayi-remote-jump\n");
-                    blk.append("    name: '").append(entry).append("'\n");
-                } else {
-                    blk.append("# （入口解析失败：").append(SRC).append("——修 package.json 后重启自愈）\n");
-                    BootLogFeed.fail("[vc50-diag] aiyayi-remote-jump 入口解析失败（" + SRC + "），声明位已留注释占位");
+                if ("# == panel-remote-jump END ==".equals(t) || "# == selftest-remote-jump END ==".equals(t)) {
+                    inRegion = false; continue;
                 }
-            } else {
-                blk.append("# （源目录暂缺：").append(SRC).append("——目录回归后重启自愈）\n");
-                BootLogFeed.fail("[vc43] aiyayi-remote-jump 源目录缺失（" + SRC + "），声明位已留注释占位");
+                if (inRegion && t.startsWith("#") && !t.contains("stripped")) continue; // 块内旧自述注释随块摘
+                if (t.startsWith("- insert:")) {
+                    if (pendingInsert != null) sb.append(pendingInsert).append('\n'); // 相邻双序头（异常态）先落前一个
+                    pendingInsert = line;
+                    continue;
+                }
+                if (t.startsWith("- id: aiyayi-remote-jump")) {
+                    pendingInsert = null; // 该 insert 块属于 remote-jump：连同待定序头整块摘除
+                    sb.append("# [stripped 2026-12-10] aiyayi-remote-jump 套娃摘除（裁决见 GuestSetup.stripRemoteJumpPatch javadoc）\n");
+                    continue;
+                }
+                if (pendingInsert != null) { sb.append(pendingInsert).append('\n'); pendingInsert = null; }
+                if (t.contains("aiyayi-remote-jump") && t.startsWith("name:")) {
+                    continue; // 散落的 remote-jump name 行（保险位，正常应已被整块摘除）
+                }
+                sb.append(line).append('\n');
             }
-            blk.append(MARK_END);
-            sb.append(blk);
+            if (pendingInsert != null) sb.append(pendingInsert).append('\n');
+            r.close();
             String check = validatePatchArrayText(sb.toString());
             if (check != null) {
-                android.util.Log.i("GuestSetup", "remote-jump patch ABORT：拼装结果非数组格式 - " + check);
+                android.util.Log.i("GuestSetup", "remote-jump strip ABORT：摘后非数组格式 - " + check);
                 return; // 拒绝写入（保留原文件），绝不带病落盘
             }
             File parent = patchFile.getParentFile();
@@ -267,10 +273,9 @@ public final class GuestSetup {
                 fo.write(sb.toString().getBytes("UTF-8"));
                 fo.close();
             }
-            android.util.Log.i("GuestSetup", "remote-jump patch written (source "
-                    + (new File(SRC, "package.json").isFile() ? "ok" : "missing") + ")");
+            android.util.Log.i("GuestSetup", "remote-jump patch stripped (suspect rows removed)");
         } catch (Throwable t) {
-            android.util.Log.i("GuestSetup", "remote-jump patch FAIL " + t.getClass().getSimpleName());
+            android.util.Log.i("GuestSetup", "remote-jump strip FAIL " + t.getClass().getSimpleName());
         }
     }
 
