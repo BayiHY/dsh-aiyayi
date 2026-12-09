@@ -1398,7 +1398,12 @@ def api_instance_url(target=None):
             return {"ok": False, "target": "runtime", "runtime_alive": False,
                     "port": _rt.get("port", 3090),
                     "error": "runtime-url.json 有账本但 3090 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」"}
-        # 账本缺失/无 token→回落旧日志解析口径（保底留档）。
+        # 账本缺失/无 token→先看 3090 实活（vc67 诚实文案：面板重启窗口账本未就绪是
+        # 常态真空，如实报"在运行但账本未就绪"，不再误导用户去点「拉起环境」）。
+        if _tcp_alive(3090, 1.2):
+            return {"ok": False, "target": "runtime", "runtime_alive": "unknown",
+                    "port": 3090,
+                    "error": "引擎 3090 在运行，但地址账本未就绪（面板刚重启）——稍候几秒再点朗读"}
         # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
         # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
         # token。判据=日志里出现 3090 端口的 dsh web 行（新环境专用端口）。
@@ -3184,6 +3189,11 @@ footer .legacy{color:#5b6472;font-size:10px;text-decoration:underline}
 .rh-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #3a4a5f;background:#1a2230;color:#e8eaed;font-size:14px;margin-bottom:8px;box-sizing:border-box;-webkit-appearance:none;appearance:none}
 body.view-dsh{max-width:none;padding:8px}
 body.view-dsh #viewConsole{display:none}
+/* vc67：独立操作页（/bk /tts）可见性——body 类单一路径控制，页间互斥 */
+body.view-bk #viewConsole,body.view-bk #viewDsh,body.view-bk #viewTts{display:none!important}
+body.view-tts #viewConsole,body.view-tts #viewDsh,body.view-tts #viewBk{display:none!important}
+body.view-bk #viewBk{display:flex;flex-direction:column;height:calc(100vh - 16px)}
+body.view-tts #viewTts{display:flex;flex-direction:column;height:calc(100vh - 16px)}
 /* vc30 ②（追一天终局修）：对话视图下 body 直接子元素里除 #viewDsh 外一律不渲染——
    不依赖 JS 摘挂时序/状态记忆/实机路径差异，纯 CSS 封死全部可能（含未来新增区块）。
    #tabMenu 浮层菜单单列豁免。 */
@@ -3209,6 +3219,48 @@ body.view-console #viewDsh{display:none}
   </div>
   <div class="tabwrap" id="tabWrap"></div>
 </div>
+<!-- vc67：配置备份独立操作页（磁贴点击跳转，页头返回同 dshbar 先例；系统返回键走 pushState 路由） -->
+<div id="viewBk" hidden>
+  <div class="dshbar">
+    <button class="back" data-back="console" aria-label="回控制台">←</button>
+    <div class="tabbar"><button class="tab active">⚙ 配置备份</button></div>
+  </div>
+  <div class="tabwrap" style="padding:10px 2px">
+    <div class="card" style="border:1px solid #2a3550">
+      <p class="note" id="bkNotePage">DSH 配置（凭证/插件配置/模型配置/账号态）导出成迁移包，落 /sdcard/aiyayi/backup/dsh-config/。★ 包含凭据，勿外传；还原会覆盖当前配置（原件自动备份 .pre-bk-*）并需重启引擎生效。</p>
+      <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <button id="btnBkBackup" class="btn primary" style="padding:10px 6px">💾 备份现在</button>
+        <button id="btnBkRestore" class="btn ghost" style="padding:10px 6px">♻ 还原选中包</button>
+      </div>
+      <div class="actions" style="margin-top:8px">
+        <button id="btnBkPrompt" class="btn ghost" style="padding:10px 6px;width:100%">📋 复制导出提示词</button>
+      </div>
+      <select id="bkPackSel" style="width:100%;margin-top:8px;background:#141c2c;color:#e8eaed;border:1px solid #2a3550;border-radius:8px;padding:8px;font-size:13px"></select>
+      <p class="note" id="bkDetail" style="margin-top:6px">加载中…</p>
+    </div>
+  </div>
+</div>
+<!-- vc67：朗读测试独立操作页（检查/状态/深链出口） -->
+<div id="viewTts" hidden>
+  <div class="dshbar">
+    <button class="back" data-back="console" aria-label="回控制台">←</button>
+    <div class="tabbar"><button class="tab active">🔊 朗读测试</button></div>
+  </div>
+  <div class="tabwrap" style="padding:10px 2px">
+    <div class="card" style="border:1px solid #2a3550">
+      <p class="note">edgeTTS 桥（52123）状态与合成试听。磁贴「🔊 朗读」=打开 DSH 对话页听语音；这里只做桥检查与试听，拉起/安装归自测面板 3093。</p>
+      <p class="note" id="ttsPageState" style="margin-top:6px">状态检测中…</p>
+      <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <button id="btnTtsCheck" class="btn primary" style="padding:10px 6px">🔍 检查桥状态</button>
+        <button id="btnTtsTry" class="btn ghost" style="padding:10px 6px">▶ 试听一句</button>
+      </div>
+      <div class="actions" style="margin-top:8px">
+        <a class="btn ghost" id="btnTtsOpen" href="aiyayi://read" style="padding:10px 6px;text-align:center;display:block">📖 打开 DSH 对话页（听全文）</a>
+      </div>
+      <audio id="ttsAudio" controls style="width:100%;margin-top:10px;display:none"></audio>
+    </div>
+  </div>
+</div>
 <div id="viewConsole">
 <header>
   <div class="titles"><h1>娅伊面板</h1><p class="sub">aiyayi-launcher · 我们自己的壳</p></div>
@@ -3233,11 +3285,15 @@ body.view-console #viewDsh{display:none}
     <span style="font-size:17px;display:block">🔊 朗读</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px" id="ttsTileState">edgeTTS 状态…</span>
   </a>
+  <a class="btn ghost quick-tile" id="btnTtsTile" href="/tts" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+    <span style="font-size:17px;display:block">🎤 朗读测试</span>
+    <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">检查 / 试听 / 状态</span>
+  </a>
   <a class="btn ghost quick-tile" id="btnAdb" href="aiyayi://adb" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">🛠 手机调试</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">配对 / 连接 / 保活</span>
   </a>
-  <a class="btn ghost quick-tile" id="btnBkTile" href="#bkCard" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
+  <a class="btn ghost quick-tile" id="btnBkTile" href="/bk" style="border:1px solid #2a3550;background:#141c2c;border-radius:10px;padding:12px 10px;text-align:center">
     <span style="font-size:17px;display:block">💾 配置备份</span>
     <span style="display:block;color:#8a93a6;font-size:11px;margin-top:3px">备份 / 还原 / 导出提示词</span>
   </a>
@@ -3564,6 +3620,34 @@ async function ttsTileRefresh(){
   } catch(e){ el.textContent = 'edgeTTS 状态获取失败'; }
 }
 ttsTileRefresh();
+// vc67：朗读测试独立页（检查/试听；桥数据源=/api/tts/status 同磁贴副行）
+async function ttsPageRefresh(){
+  const el = $('ttsPageState');
+  if (!el) return;
+  try{
+    const j = await jfetch('/api/tts/status');
+    const icon = j.state === 'ok' ? '🟢' : (j.state === 'degraded' ? '🟡' : '🔴');
+    el.textContent = icon + (j.state === 'ok'
+      ? ('edgeTTS 桥运行中' + (j.pid ? ' · pid=' + j.pid : '') + '（52123 /health ok）')
+      : (j.state === 'degraded' ? 'edgeTTS 合成异常（桥活着但合成失败）' : 'edgeTTS 未运行（拉起/安装归自测面板 3093）'));
+  }catch(e){ el.textContent = '状态获取失败：' + e.message; }
+}
+$('btnTtsCheck').onclick = () => { $('ttsPageState').textContent = '检测中…'; ttsPageRefresh(); };
+$('btnTtsTry').onclick = async () => {
+  const au = $('ttsAudio'); const b = $('btnTtsTry');
+  b.disabled = true; b.textContent = '合成中…';
+  try{
+    const j = await jfetch('/api/tts/status');
+    if(!(j.synth && j.synth.ok)) throw new Error(j.message || '合成不可用');
+    const r = await fetch('http://127.0.0.1:52123/tts?text=%E6%9C%97%E8%AF%BB%E6%B5%8B%E8%AF%95%EF%BC%8C%E5%A8%85%E4%BC%8A%E9%9D%A2%E6%9D%BF%E4%B8%80%E5%88%87%E6%AD%A3%E5%B8%B8');
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    au.src = URL.createObjectURL(blob);
+    au.style.display = ''; au.play();
+    $('ttsPageState').textContent = '✅ 试听音频已就绪（桥合成正常）';
+  }catch(e){ toast('试听失败：' + e.message); }
+  b.disabled = false; b.textContent = '▶ 试听一句';
+};
 async function dshOpenLocal(quiet){
   if (!instRunning) { if(!quiet) toast('实例未运行：先「启动实例」再打开'); return false; }   // 置灰拦截保留
   // vc37：自家环境活性现查（instance_url 默认分支已 3090 优先，runtime_alive 如实带出）
@@ -3617,8 +3701,10 @@ async function dshIframeRefresh(){
 // 摘挂引用保存在模块级，避免重复摘挂与引用丢失。
 let __vcConsoleNode = null;
 function showView(v){
-  document.body.className = 'view-' + v;   // 单一路径设 body 类：进入任一视图时另一视图的类必被清除
+  document.body.className = 'view-' + v;   // 单一路径设 body 类：进入任一视图时其他视图的类必被清除
   $('viewDsh').hidden = v !== 'dsh';
+  const vb = $('viewBk'); if (vb) vb.hidden = v !== 'bk';
+  const vt = $('viewTts'); if (vt) vt.hidden = v !== 'tts';
   const vc = $('viewConsole');
   if (v === 'dsh') {
     // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
@@ -3653,12 +3739,22 @@ function __vcSetHidden(el){   // vc29 ③：console 可见性统一出口（disp
 function navigate(v, push){
   showView(v);
   if(push !== false){
-    const url = v === 'dsh' ? '/dsh' : '/';
+    const url = ({dsh:'/dsh', bk:'/bk', tts:'/tts'})[v] || '/';
     try{ history.pushState({view: v}, '', url); }catch(e){}
   }
 }
 $('btnBackConsole').onclick = () => { if(history.state && history.state.view === 'dsh') history.back(); else navigate('console'); };
-window.addEventListener('popstate', (e) => showView((e.state && e.state.view) || (location.pathname === '/dsh' ? 'dsh' : 'console')));
+// vc67：独立页返回条（data-back 统一出口）+ 磁贴入口跳转
+document.querySelectorAll('.back[data-back="console"]').forEach(b => {
+  b.onclick = () => { if(history.state && history.state.view) history.back(); else navigate('console'); };
+});
+$('btnBkTile').onclick = (e) => { e.preventDefault(); navigate('bk'); };
+$('btnTtsTile').onclick = (e) => { e.preventDefault(); navigate('tts'); ttsPageRefresh(); };
+window.addEventListener('popstate', (e) => {
+  const v = (e.state && e.state.view) || ({'/dsh':'dsh','/bk':'bk','/tts':'tts'}[location.pathname] || 'console');
+  showView(v);
+  if (v === 'tts') ttsPageRefresh();
+});
 // ===== 远程主机（数据源：APP 原生层同步；本批起无手动添加 UI）=====
 let remoteHosts = [];
 async function rhLoad(){
@@ -4232,7 +4328,7 @@ class LauncherHandler(BaseHTTPRequestHandler):
             path = urlparse(self.path).path
             if path == "/":
                 self._send_html(self._render_page())
-            elif path == "/dsh":
+            elif path in ("/dsh", "/bk", "/tts"):
                 self._send_html(self._render_page())
             elif path == "/api/status":
                 self._send_json(api_status())

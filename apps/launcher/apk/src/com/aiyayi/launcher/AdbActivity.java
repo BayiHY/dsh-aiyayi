@@ -55,13 +55,26 @@ public class AdbActivity extends Activity {
         int pad = dp(16);
         root.setPadding(pad, pad, pad, pad);
 
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        android.widget.Button backBtn = new android.widget.Button(this);
+        backBtn.setText("←");
+        backBtn.setTextColor(FG);
+        backBtn.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        backBtn.setTextSize(20);
+        backBtn.setPadding(dp(2), 0, dp(10), 0);
+        backBtn.setOnClickListener(v -> finish());   // vc67：页头返回（系统返回键本就 finish，双保险）
+        head.addView(backBtn);
         TextView title = new TextView(this);
         title.setText("手机调试（ADB）");
         title.setTextColor(FG);
         title.setTextSize(20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(4), 0, dp(12));
-        root.addView(title);
+        head.addView(title, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(head);
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(buildCard());
