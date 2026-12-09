@@ -11,7 +11,8 @@
  *  5. mode 传其他值 → 走默认行为（不炸）。
  *
  * P2 验四件事：
- *  6. 每次 recall 追加一行 jsonl 到 <记忆根>/logs/recall-usage.jsonl：
+ *  6. 每次 recall 追加一行 jsonl 到 <记忆根>/logs/recall-usage-<设备标识>.jsonl
+ *     （R2-1 按设备分档：DSH_WEB_URL 端口 > DSH_PORT > hostname）：
  *     ts/query/count/hits[{where,time}]/adopted 留空位；
  *  7. 红线：recall 前后 memory.md 与 memories/ 的内容与清单一字不动（日志绝不写正文）；
  *  8. 轮转：文件超 256KB → 转 .old（同目标只留最新一份），新文件从 1 行起；
@@ -26,6 +27,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
 const libUrl = (file) => pathToFileURL(join(HERE, '..', 'lib', file)).href
+
+// R2-1（2026-12-09 追加）：设备标签显式定档——清掉继承的 DSH_WEB_URL，用 DSH_PORT
+// 控制本测试的"设备身份"（4123），两设备场景再切 8080/3090。deviceTag 每次调用
+// 现读环境变量，切档即生效。
+delete process.env.DSH_WEB_URL
+process.env.DSH_PORT = '4123'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'aiyayi-recall-tl-'))
 const root = join(sandbox, 'root')
@@ -143,7 +150,7 @@ check('P1 mode 未知值：走默认行为', JSON.stringify(Object.keys(weird).s
 // ═══ P2 ═══
 
 // (6) 日志文件：三次调用三行，字段齐、adopted 留空位。
-const logFile = join(root, 'logs', 'recall-usage.jsonl')
+const logFile = join(root, 'logs', 'recall-usage-4123.jsonl')
 check('P2 日志：文件落在记忆根 logs/ 下', existsSync(logFile), logFile)
 const logLines = readFileSync(logFile, 'utf8').trim().split('\n')
 check('P2 日志：三次调用三行 jsonl', logLines.length === 3, `行数=${logLines.length}`)
@@ -186,6 +193,26 @@ rmSync(join(root, 'logs'), { recursive: true, force: true })
 writeFileSync(join(root, 'logs'), 'not-a-dir', 'utf8')
 const degraded = await recall({ query: '时间线测试', limit: 3 })
 check('P2 降级：logs/ 坏掉时 recall 照常返回', degraded.total === 3 && Array.isArray(degraded.entries), `total=${degraded.total}`)
+
+// ═══ R2-1 追加：两台模拟设备写各自文件互不干扰 ═══
+// 场景：3090（家里机）与 8080（另一台）先后对同一记忆根 recall——各写各档、互不掺行；
+// 同时实锤文件名优先级 DSH_WEB_URL 端口 > DSH_PORT。
+rmSync(join(root, 'logs'), { recursive: true, force: true })
+check('R2-1 前置：无 DSH_WEB_URL 时用 DSH_PORT（4123）', existsSync(join(root, 'logs', 'recall-usage-4123.jsonl')) === false)
+await recall({ query: '分档探针A', limit: 1 })
+check('R2-1 分档：本机档 recall-usage-4123.jsonl 生成', existsSync(join(root, 'logs', 'recall-usage-4123.jsonl')))
+const linesA = readFileSync(join(root, 'logs', 'recall-usage-4123.jsonl'), 'utf8').trim().split('\n')
+check('R2-1 分档：本机档 1 行且 query 对', linesA.length === 1 && JSON.parse(linesA[0]).query === '分档探针A', `行数=${linesA.length}`)
+process.env.DSH_WEB_URL = 'http://127.0.0.1:8080'
+await recall({ query: '分档探针B', limit: 1 })
+check('R2-1 优先级：DSH_WEB_URL 端口（8080）压过 DSH_PORT', existsSync(join(root, 'logs', 'recall-usage-8080.jsonl')))
+const linesB = readFileSync(join(root, 'logs', 'recall-usage-8080.jsonl'), 'utf8').trim().split('\n')
+check('R2-1 隔离：8080 档 1 行（B 没写进 4123 档）', linesB.length === 1 && JSON.parse(linesB[0]).query === '分档探针B', `行数=${linesB.length}`)
+check('R2-1 隔离：4123 档仍是 1 行（A 没被 B 污染）', readFileSync(join(root, 'logs', 'recall-usage-4123.jsonl'), 'utf8').trim().split('\n').length === 1)
+const logsDir = readdirSync(join(root, 'logs')).sort()
+check('R2-1 隔离：logs/ 里只有两台设备各自的档', JSON.stringify(logsDir) === JSON.stringify(['recall-usage-4123.jsonl', 'recall-usage-8080.jsonl']), JSON.stringify(logsDir))
+delete process.env.DSH_WEB_URL
+process.env.DSH_PORT = '4123'
 
 // ── 收尾 ──
 rmSync(sandbox, { recursive: true, force: true })
