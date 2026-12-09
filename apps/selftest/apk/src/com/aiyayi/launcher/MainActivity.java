@@ -455,24 +455,12 @@ public class MainActivity extends Activity {
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
-                // v0.5.6 案2 三态判：环境死 + rootfs 完整 + 本次安装后首启 → 自动拉起一次
-                //（李浩预期"重装 APP 引擎自动恢复"；只对本机自举环境，绝不滥用到别处）
-                if (isFirstLaunchAfterInstall()) {
-                    markAutoRelaunchDone();
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() { if (!isFinishing()) showEngineDown(); }
-                    });
-                    // 插页就位后直接替用户点一次（带进度提示，等效一键但留取消余地）
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() { autoTapRelaunch(); }
-                    });
-                    return;
-                }
-                // vc44 ④：首启自动拉起一次性用完后，非首启场景走用户开关（默认关）——
-                // 开=环境死时也自动替用户点（autoTapRelaunch），关=插页等用户手点。
-                // 开关本体在 3091 控制页设置区（launcher.py PAGE，经 /api/config 落盘，
-                // APP 侧读 config 同款 panel-port.json 目录文件）。
-                if (autoRelaunchEnabled()) {
+                // vc46（李浩 16:26 启动改制令，同生产 vc69）：自动进入=默认态——本壳 vc22 B
+                // 起就是 opt-out 默认开，此处语义对齐生产（显式 false=手点模式）。
+                boolean autoGo = isFirstLaunchAfterInstall() || autoRelaunchEnabled()
+                        || !autoRelaunchExplicitlyOff();
+                if (isFirstLaunchAfterInstall()) markAutoRelaunchDone();
+                if (autoGo) {
                     runOnUiThread(new Runnable() {
                         @Override public void run() { if (!isFinishing()) showEngineDown(); }
                     });
@@ -1168,6 +1156,19 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return true; }   // vc22 B：读失败同样按默认开
     }
 
+    /** vc46（对齐生产 vc69）：auto_relaunch 是否被用户显式关掉（写 false=手点模式）。
+     *  本壳 vc22 B 起默认开，此函数与 opt-out 语义一致：显式 false 才算关。 */
+    private boolean autoRelaunchExplicitlyOff() {
+        try {
+            File f = new File(getFilesDir(),
+                    "runtime/rootfs/root/workspace/aiyayi-launcher/config.json");
+            if (!f.isFile()) return false;
+            String s = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+            org.json.JSONObject o = new org.json.JSONObject(s);
+            return o.has("auto_relaunch") && !o.optBoolean("auto_relaunch", true);
+        } catch (Exception e) { return false; }
+    }
+
     private boolean isFirstLaunchAfterInstall() {
         try {
             android.content.SharedPreferences p = getSharedPreferences("engine", MODE_PRIVATE);
@@ -1204,7 +1205,7 @@ public class MainActivity extends Activity {
         page.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("引擎（127.0.0.1:3092）没在跑——覆盖安装或杀进程后需要重新拉起。\n运行时已就位（流量 0），约 30-60 秒，完成后自动进面板。");
+        msg.setText("正在自动进入（vc46 启动改制：环境未运行，正在替你拉起，约 30-60 秒）。\n若下方报错再点「修复环境」；运行时已就位（流量 0）。");
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(13);
         msg.setGravity(android.view.Gravity.CENTER);

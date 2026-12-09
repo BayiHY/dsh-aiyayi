@@ -3647,14 +3647,6 @@ __MIG_TILE__
 </div>
 <p class="note" style="margin:0 0 12px;font-size:11px;color:#666">__TILE_NOTE__</p>
 
-<div class="card" id="bkCard" style="border:1px solid #2a3550">
-  <h2>⚙ 备份配置 <span style="color:#8a93a6;font-size:12px;font-weight:500">独立页入口</span></h2>
-  <p class="note">备份/还原/导出提示词已移至独立操作页——点磁贴「💾 备份配置」或下方按钮直达。</p>
-  <div class="actions">
-    <a class="btn primary" id="btnBkGotoPage" href="/bk" style="text-align:center">⚙ 打开备份配置页</a>
-  </div>
-</div>
-
 <div class="card" id="ttsCard" style="display:none;border:1px solid #2a3550">
   <h2>edgeTTS 服务管理 <span id="ttsBadge" style="color:#8a93a6;font-size:12px;font-weight:500">…</span></h2>
   <p class="note" id="ttsDetail">检测中…</p>
@@ -3670,27 +3662,6 @@ __MIG_TILE__
   <p class="note" style="font-size:10px;margin-top:8px">红线：检测/拉起/安装只作用于 edgeTTS 桥（127.0.0.1:52123）；绝不杀已有实例，3080 引擎不掺和。</p>
 </div>
 
-<div class="card" style="border:1px solid #2a3550">
-  <h2>远程访问 <span id="rhCount" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <p class="note">绑定 Remote 账号在 APP 原生层完成（登录后设备自动出现在「进入 DSH」标签条；浏览器打开面板时提示回 APP）。磁贴「🌐 远程访问」=同一入口（vc45 磁贴化）。</p>
-  <div class="actions">
-    <a class="btn primary" id="btnBindRemote" href="aiyayi://account">绑定 Remote 账号</a>
-    <script>/* vc44 ⑤A：浏览器点绑定→引导回 APP（网页授权无人收割=今天根因，宁引导不白跳） */
-    (function(){
-      var a=document.getElementById('btnBindRemote');
-      if(!a) return;
-      a.addEventListener('click', function(ev){
-        var ua = navigator.userAgent;
-        var isAppWebView = (ua.indexOf('; wv)') >= 0); // Android WebView UA 特征 "; wv)"（避开正则转义）
-        if(!isAppWebView){
-          ev.preventDefault();
-          alert('请在「娅伊面板」APP 内完成账号绑定（浏览器网页授权无法回收令牌）');
-        }
-      });
-    })();</script>
-  </div>
-</div>
-
 <div class="card">
   <h2>DeepSeek Harness 引擎实例（端口 <span id="port">…</span>）</h2>
   <div class="status off" id="status">加载中…</div>
@@ -3701,43 +3672,30 @@ __MIG_TILE__
   </div>
   <p class="note" id="rsNote" style="display:none"></p>
   <div class="kv" id="kv"></div>
+  <!-- vc46 维护副行（lead 代裁：DSH引擎/插件两检查卡撤卡收编，样式弱于主状态行） -->
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center">
+    <span style="color:#8a93a6;font-size:11px">引擎 <span id="ekVer"></span></span>
+    <button id="btnEkCheck" class="btn ghost" style="padding:4px 8px;font-size:11px">检查更新</button>
+    <button id="btnEkUpdate" class="btn ghost" style="padding:4px 8px;font-size:11px" disabled>更新引擎</button>
+    <span style="color:#8a93a6;font-size:11px">插件 <span id="pkVer"></span></span>
+    <button id="btnPkCheck" class="btn ghost" style="padding:4px 8px;font-size:11px">检查更新</button>
+    <button id="btnPkUpdate" class="btn ghost" style="padding:4px 8px;font-size:11px" disabled>更新插件</button>
+  </div>
+  <p class="note" id="ekNote" style="font-size:10px"></p>
+  <p class="note" id="pkNote" style="font-size:10px">更新流程自动完成：停实例 → pnpm 安装 → 重启 → 验证（失败自动回滚 package.json）。约 30-60 秒。</p>
   <div class="loghead" style="margin-top:10px"><span class="logmeta">自家环境拉起日志（APP 侧事件流）</span><span class="logmeta" id="bootLogCount"></span></div>
   <div class="log" id="bootLog" style="color:#33ff66;background:#0a0f0a;max-height:180px">（暂无事件——APP 内点「拉起环境」后此处实时围观）</div>
 </div>
 </div>
 
-<div class="card">
-  <h2>DSH引擎检查 <span id="ekVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <p class="note">__EK_DESC__</p>
-  <div class="kv" id="ekKv"></div>
-  <div class="actions">
-    <button id="btnEkCheck" class="btn primary">检查更新</button>
-    <button id="btnEkUpdate" class="btn ghost" disabled>更新引擎</button>
-  </div>
-  <p class="note" id="ekNote"></p>
-</div>
-
-<div class="card">
-  <h2>dsh-aiyayi 检查 <span id="pkVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <div class="kv" id="pkKv"></div>
-  <div class="actions">
-    <button id="btnPkCheck" class="btn primary">检查更新</button>
-    <button id="btnPkUpdate" class="btn ghost" disabled>更新插件</button>
-  </div>
-  <p class="note" id="pkNote">更新流程自动完成：停实例 → pnpm 安装 → 重启 → 验证（失败自动回滚 package.json）。过程约 30-60 秒。</p>
-</div>
-
-<div class="card">
-  <h2>环境检查 <span id="ehVer" style="color:#5b9bd5;font-size:12px;font-weight:500"></span></h2>
-  <div class="kv" id="ehKv"></div>
-  <div class="actions">
-    <button id="btnEhCheck" class="btn ghost">重新体检</button>
-  </div>
-  <p class="note">纯只读体检：node 版本 / 磁盘余量 / 内存水位 / 关键端口 / TTS 桥。不装包不更新。</p>
-</div>
-
 <details class="card">
-  <summary class="loghead"><h2>实例日志</h2><span class="logmeta" id="logMeta"></span></summary>
+  <summary class="loghead"><h2>实例日志与体检</h2><span class="logmeta" id="logMeta"></span></summary>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0;align-items:center">
+    <span style="color:#8a93a6;font-size:11px">体检 <span id="ehVer"></span></span>
+    <button id="btnEhCheck" class="btn ghost" style="padding:4px 8px;font-size:11px">重新体检</button>
+  </div>
+  <div class="kv" id="ehKv"></div>
+  <p class="note" style="font-size:10px">纯只读体检：node 版本 / 磁盘余量 / 内存水位 / 关键端口 / TTS 桥。不装包不更新。</p>
   <pre id="log" class="log">（尚未加载）</pre>
   <div class="actions">
     <button id="btnRefresh" class="btn ghost">刷新日志</button>
@@ -4284,8 +4242,7 @@ function tabRender(){
     b.oncontextmenu = (ev) => { ev.preventDefault(); tabLongPressMenu(t, b); };   // 桌面右键等效
     bar.appendChild(b);
   });
-  const cnt = $('rhCount');
-  if(cnt) cnt.textContent = TABS.length > 1 ? ('已绑定 ' + (TABS.length - 1) + ' 台') : '';
+  // vc46：控制台"绑定 Remote 账号"说明卡已删（磁贴化）——rhCount 随卡退役，有 null 卫无需改
 }
 async function tabLongPressMenu(t, btn){
   let url = t.url;
@@ -4390,7 +4347,8 @@ function pkRender(s){
   const rows = [['状态', p.step || p.phase]];
   if(p.updated_to) rows.push(['已更新到', p.updated_to]);
   if(p.error) rows.push(['错误', p.error]);
-  $('pkKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
+  // vc69：pkKv 容器随检查卡撤——明细并入 pkNote 副行（弱样式承载）
+  $('pkNote').textContent = rows.map(([k,v]) => k+'：'+v).join(' · ') + (($('pkNote').textContent||'') ? ' | ' + $('pkNote').textContent : '');
   const running = p.phase === 'running';
   $('btnPkCheck').disabled = running;
   $('btnPkUpdate').disabled = running || !pkTarget || pkTarget === s.local_now;
@@ -4464,7 +4422,8 @@ function ekRender(s){
       : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
   if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
   if(selfMode) rows.push(['更新方式', '引擎=官方 npm registry 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
-  $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
+  // vc69：ekKv 容器随检查卡撤——明细并入 ekNote 副行（弱样式承载）
+  $('ekNote').textContent = rows.map(([k,v]) => k+'：'+v).join(' · ') + (($('ekNote').textContent||'') ? ' | ' + $('ekNote').textContent : '');
   const running = p.phase === 'running';
   $('btnEkCheck').disabled = running;   // vc54 ②c：self 也开放真对比（本地 vs APP 资产版本）
   // vc56 ①：更新钮就绪=三通道任一有动作（npm 待升级 / gitee 资产在 / rootfs 换代待部署）
