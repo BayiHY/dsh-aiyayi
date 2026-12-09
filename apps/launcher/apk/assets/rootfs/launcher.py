@@ -3321,14 +3321,20 @@ __MIG_TILE__
   </div>
   <p class="note" id="rsNote" style="display:none"></p>
   <div class="kv" id="kv"></div>
-  <!-- vc69 维护副行（lead 代裁：DSH引擎/插件两检查卡撤卡收编，样式弱于主状态行） -->
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center">
-    <span style="color:#8a93a6;font-size:11px">引擎 <span id="ekVer"></span></span>
-    <button id="btnEkCheck" class="btn ghost" style="padding:4px 8px;font-size:11px">检查更新</button>
-    <button id="btnEkUpdate" class="btn ghost" style="padding:4px 8px;font-size:11px" disabled>更新引擎</button>
-    <span style="color:#8a93a6;font-size:11px">插件 <span id="pkVer"></span></span>
-    <button id="btnPkCheck" class="btn ghost" style="padding:4px 8px;font-size:11px">检查更新</button>
-    <button id="btnPkUpdate" class="btn ghost" style="padding:4px 8px;font-size:11px" disabled>更新插件</button>
+  <!-- vc69 维护副行（lead 代裁收编）；vc70 升可见度：独立小节带边框+磁贴族存在感（16:46 回访案） -->
+  <div style="border:1px solid #2a3550;border-radius:10px;padding:8px 10px;margin-top:8px;background:#141c2c">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <span style="color:#8a93a6;font-size:12px;font-weight:600">引擎维护</span>
+      <span style="color:#8a93a6;font-size:12px" id="ekVer"></span>
+      <button id="btnEkCheck" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550">检查更新</button>
+      <button id="btnEkUpdate" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550" disabled>更新引擎</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+      <span style="color:#8a93a6;font-size:12px;font-weight:600">插件维护</span>
+      <span style="color:#8a93a6;font-size:12px" id="pkVer"></span>
+      <button id="btnPkCheck" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550">检查更新</button>
+      <button id="btnPkUpdate" class="btn ghost" style="padding:7px 10px;font-size:12px;border:1px solid #2a3550" disabled>更新插件</button>
+    </div>
   </div>
   <p class="note" id="ekNote" style="font-size:10px"></p>
   <p class="note" id="pkNote" style="font-size:10px">更新流程自动完成：停实例 → pnpm 安装 → 重启 → 验证（失败自动回滚 package.json）。约 30-60 秒。</p>

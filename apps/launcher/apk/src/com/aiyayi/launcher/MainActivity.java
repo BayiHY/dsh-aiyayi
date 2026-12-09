@@ -1107,6 +1107,8 @@ public class MainActivity extends Activity {
     // ---- v0.5.6 案2：安装后首启自动重拉（一次性标记，prefs 持久） ----
 
     private static final String K_AUTOLAUNCH_VER = "autoLaunchDoneVer";
+    /** vc70：自动点火钮 tag（autoTapRelaunch 按它命中——文案解耦，69 回炉案修复）。 */
+    private static final String AUTO_TAP_TAG = "vc70.autoTapRelaunch";
 
     /** 本次安装后首启判定：包 versionCode 与标记不一致=新装/升级后首启。 */
     /** vc44 ④：自动拉起开关（默认关）——读 3091 面板 config.json 的 auto_relaunch
@@ -1180,6 +1182,7 @@ public class MainActivity extends Activity {
 
         final Button go = new Button(this);
         go.setText("环境修复");   // vc69：失败兜底钮（自动拉失败时才需要手点；正常路径用户见不到）
+        go.setTag(AUTO_TAP_TAG);  // vc70：点火器按 tag 命中（文案解耦——69 回炉案根因）
         go.setTextColor(Color.WHITE);
         go.setTextSize(15);
         go.setPadding(0, dp(12), 0, dp(12));
@@ -1234,19 +1237,18 @@ public class MainActivity extends Activity {
 
     /** v0.5.6 案2：安装后首启自动重拉入口（插页就位后替用户点一次，链路同一份）。 */
     private void autoTapRelaunch() {
-        // 找到插页上的两个控件直接触发（showEngineDown 刚 setContentView，控件已就绪）
+        // 找到插页上的点火钮直接触发（showEngineDown 刚 setContentView，控件已就绪）。
+        // vc70 回炉（李浩 16:42 实测 69 停在修复页案）：按文案"拉起环境"找钮——69 把文案
+        // 改成「环境修复」后此处永远 miss → 自动点火静默失灵。修法=View.setTag(AUTO_TAP_TAG)
+        // 解耦文案（设置钮时打 tag，此处按 tag 命中），文案再改也不伤点火链。
         try {
             android.view.ViewGroup content = findViewById(android.R.id.content);
             android.view.View top = content.getChildAt(0);
             if (top instanceof LinearLayout) {
                 LinearLayout pg = (LinearLayout) top;
-                // 拉起按钮=第一个 Button（构建顺序：go 在 back 前）
                 for (int i = 0; i < pg.getChildCount(); i++) {
                     android.view.View c = pg.getChildAt(i);
-                    if (c instanceof Button && "拉起环境".equals(((Button) c).getText().toString())) {
-                        c.performClick();
-                        return;
-                    }
+                    if (AUTO_TAP_TAG.equals(c.getTag())) { c.performClick(); return; }
                 }
             }
         } catch (Exception ignore) {}
