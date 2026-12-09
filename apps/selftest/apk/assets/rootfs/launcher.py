@@ -4353,8 +4353,7 @@ function pkRender(s){
   const rows = [['状态', p.step || p.phase]];
   if(p.updated_to) rows.push(['已更新到', p.updated_to]);
   if(p.error) rows.push(['错误', p.error]);
-  // vc69：pkKv 容器随检查卡撤——明细并入 pkNote 副行（弱样式承载）
-  $('pkNote').textContent = rows.map(([k,v]) => k+'：'+v).join(' · ') + (($('pkNote').textContent||'') ? ' | ' + $('pkNote').textContent : '');
+  $('pkKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
   $('btnPkCheck').disabled = running;
   $('btnPkUpdate').disabled = running || !pkTarget || pkTarget === s.local_now;
@@ -4428,8 +4427,7 @@ function ekRender(s){
       : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
   if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
   if(selfMode) rows.push(['更新方式', '引擎=官方 npm registry 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
-  // vc69：ekKv 容器随检查卡撤——明细并入 ekNote 副行（弱样式承载）
-  $('ekNote').textContent = rows.map(([k,v]) => k+'：'+v).join(' · ') + (($('ekNote').textContent||'') ? ' | ' + $('ekNote').textContent : '');
+  $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
   $('btnEkCheck').disabled = running;   // vc54 ②c：self 也开放真对比（本地 vs APP 资产版本）
   // vc56 ①：更新钮就绪=三通道任一有动作（npm 待升级 / gitee 资产在 / rootfs 换代待部署）
