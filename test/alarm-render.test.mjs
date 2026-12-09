@@ -93,9 +93,10 @@ check('只有陈迹时整行不注入', t2 === '', t2)
 writeFileSync(store, JSON.stringify({ tables: { tasks: {} } }), 'utf8')
 check('无任务返回空串', renderAlarms(SESSION, NOW) === '')
 
-// 5. store 不存在 → 空串、不抛
+// 5. store 损坏 → 不再静默当没闹钟（1.30.5 A1 分级告警）：显式 [闹钟·读取异常] 行
 writeFileSync(store, 'not json at all', 'utf8')
-check('坏 store 静默为空', renderAlarms(SESSION, NOW) === '')
+const brokenLine = renderAlarms(SESSION, NOW)
+check('坏 store → 显式读取异常行', brokenLine.startsWith('[闹钟·读取异常]'), brokenLine)
 
 console.log(ok ? '\nALL PASS' : '\nSOME FAILED')
 process.exit(ok ? 0 : 1)
