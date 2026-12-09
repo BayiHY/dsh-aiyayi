@@ -4210,6 +4210,46 @@ async function rhLoad(){
 let TABS = [];
 const IFRAMES = {};
 const isSameMachine = (u) => { try { return new URL(u).hostname === location.hostname; } catch(e){ return false; } };
+// vc50：跨网标签直开家机 DSH —— LoopbackPreview 起桥链（launcher-patch 内容⑤）。
+// 「账号设备（APP 内查看）」标签（AccountActivity 登录后 syncRemoteHostToPanel 写入
+// remote_hosts 的占位项，url=官方云 app 页带 token）改直开：面板代理发 3092 官方
+// ds-harness-remote control RPC（settings.development.set 幂等预配置家机端口白名单
+// + preview.open）→ 拿官方 LoopbackPreview 本机 URL（http://dsh-<48hex>.localhost:<口>/，
+// 家机完整 DSH GUI 经 Noise 隧道）→ location.href 真导航（壳返回键天然回面板）。
+// 不再去官方云 remote 管理页。前置=3092 已绑定账号且连上家机（bind 授权窗负责），
+// 未就绪一律 toast 明示错误不静默。
+let bridgeBusy = false;
+async function bridgeOpen(){
+  if (bridgeBusy) { toast('正在开桥，稍候…'); return; }
+  bridgeBusy = true;
+  try {
+    toast('正在连家机起桥…');
+    const r = await fetch('/api/remote/bridge/open', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+    if (j.ok && j.url) {
+      toast('桥已起，跳转家机界面…');
+      setTimeout(() => { location.href = j.url; }, 400);   // 真导航：返回键可回面板
+      return;
+    }
+    const err = String(j.error || ('HTTP ' + r.status));
+    // 12-09 活体实测：control 路由把 ClientModeError 的 code 吞成 internal、原文落
+    // message（"Connect to a Remote Host first."）——映射必须 code+message 双匹配。
+    if (err.indexOf('TRANSPORT_CLOSED') >= 0 || err.indexOf('Connect to a Remote Host') >= 0) {
+      toast('尚未连接家机：先在控制台「账号设备」绑定账号，等家机在线后再点。');
+    } else if (err.indexOf('LOOPBACK_PORT_DENIED') >= 0 || err.indexOf('port denied') >= 0) {
+      toast('家机未放行 3090 端口：等首次配置自动下发（下次点标签生效）。');
+    } else if (err.indexOf('ACCOUNT_AUTH_REQUIRED') >= 0 || err.indexOf('no-token') >= 0) {
+      toast('3092 尚未绑定账号：先到控制台「账号设备」完成绑定。');
+    } else {
+      toast('开桥失败：' + err.slice(0, 80));
+    }
+  } catch(e) {
+    toast('开桥失败：' + String(e && e.message || e).slice(0, 80));
+  } finally { bridgeBusy = false; }
+}
+const isHomeTab = (t) => !!(t && t.type === 'remote' && typeof t.name === 'string' && t.name.indexOf('账号设备') === 0);
+
 async function tabsInit(){
   let showOff = false, hosts = [];
   try{
@@ -4234,6 +4274,7 @@ function tabRender(){
     const b = document.createElement('button');
     b.className = 'tab'; b.dataset.id = t.id;
     b.textContent = t.name + (t.type === 'remote' && !t.same ? ' ↗' : '');
+    if (isHomeTab(t)) { b.textContent = '家机 DSH · 直开'; b.title = '经 LoopbackPreview 桥直开家里机的 DSH 界面（返回键回面板）'; }
     b.onclick = () => tabActivate(t.id);
     // vc20：长按标签→菜单（在外部浏览器打开/取消）。外开 URL=该 tab 的 t.url（面板页
     // 自身即管理页无 token 需求；local tab 未激活时可能为 null，现取 /api/instance_url）。
@@ -4255,6 +4296,7 @@ async function tabLongPressMenu(t, btn){
   if (!url && t.type === 'local') {
     try{ const j = await jfetch('/api/instance_url'); url = j.url; t.url = j.url; }catch(e){}
   }
+  if (isHomeTab(t)) { toast('点一下标签即可直开家机界面（无需长按）'); return; }   // vc50
   if (t.type === 'remote' && !t.same) { toast('跨机标签走新开窗口，无需外开'); return; }
   // vc30（李浩 19:28 体验反馈）：三态级联 confirm 要连点取消、交互差——改**一次长按弹
   // 自绘浮层菜单**（四项一次可见一次可选：复制/刷新/浏览器打开/关闭），点外处消失。
@@ -4302,6 +4344,7 @@ function tabMenuDismiss(){
 }
 async function tabActivate(id){
   const t = TABS.find(x => x.id === id); if(!t) return;
+  if (isHomeTab(t)) { bridgeOpen(); return; }   // vc50：家机标签=起桥直开，不去官方云管理页
   if(t.type === 'remote' && !t.same){ window.open(t.url, '_blank', 'noopener'); return; }
   if((t.type === 'local' || t.type === 'official') && !t.url){
     try{ if(t.type === 'local'){ const j = await jfetch('/api/instance_url'); t.url = j.url; } }catch(e){ toast('实例地址获取失败：'+e.message); return; }
