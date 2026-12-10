@@ -71,6 +71,36 @@ test("含星号算术不被误伤（2 * 3 / 2 ** 3）", () => {
 	assert.equal(cleanForSpeech("算 2 ** 3 和 2 * 3 * 4"), "算 2 ** 3 和 2 * 3 * 4");
 });
 
+// ---- 星号不出声（1.30.7）：代码片段与中文邻接的孤立双星残留 ----
+// 金样本（李浩 2026-12-10 08:50 实听：朗读把字面 ** 念成"星号星号"）逐字入断言。
+test("金样本：code span 内字面 ** 不再念出来", () => {
+	assert.equal(
+		cleanForSpeech("是听到 `**` 两个连着（成对的 markdown 加粗符号残留）"),
+		"是听到 两个连着（成对的 markdown 加粗符号残留）",
+	);
+});
+
+test("code span 内星号记号随反引号一起剥，普通内容照念", () => {
+	assert.equal(cleanForSpeech("用 `a**b` 表示"), "用 ab 表示");
+	assert.equal(cleanForSpeech("`代码 *斜* 里`外"), "代码 斜 里外");
+	assert.equal(cleanForSpeech("用 `console.log` 打印"), "用 console.log 打印");
+});
+
+test("中文邻接与行首的孤立 ** 剥掉", () => {
+	assert.equal(cleanForSpeech("话**说"), "话说");
+	assert.equal(cleanForSpeech("，** 两个连着"), "， 两个连着");
+	assert.equal(cleanForSpeech("** 开头残留"), "开头残留");
+	assert.equal(cleanForSpeech("** 重点"), "重点");
+});
+
+test("算术星号回归：幂/乘邻接运算数不误伤", () => {
+	assert.equal(cleanForSpeech("3**4=48"), "3**4=48");
+	assert.equal(cleanForSpeech("x**2 次方"), "x**2 次方");
+	assert.equal(cleanForSpeech("2*3**4"), "2*3**4");
+	assert.equal(cleanForSpeech("2 *** 3"), "2 *** 3");
+	assert.equal(cleanForSpeech("hello ** world"), "hello ** world");
+});
+
 test("围栏代码块整块不念，图片记号去掉", () => {
 	assert.equal(cleanForSpeech("前```js\nsecret()\n```后"), "前 后");
 	assert.equal(stripMarkdown("![截图](https://x/y.png)看图"), "看图");
