@@ -49,6 +49,7 @@ writeFileSync(store, JSON.stringify({
 
 process.env.DSH_SCHEDULE_STORE = store
 process.env.AIYAYI_HOME = tmp
+process.env.AIYAYI_ALARM_LEDGER = join(tmp, 'alarms.json') // 显式隔离：防真机指路文件把正本读进断言（1.30.5 A2 合并逻辑的沙盘纪律）
 
 const mod = await import('../lib/presence.js')
 const { readOwnAlarms, renderAlarms } = mod.__testing

@@ -24,6 +24,7 @@ const OTHER = 'session-e5f6a7b8-1111-2222-3333-444444444444'   // 别处（比�
 
 process.env.DSH_SCHEDULE_STORE = store
 process.env.AIYAYI_HOME = tmp
+process.env.AIYAYI_ALARM_LEDGER = join(tmp, 'alarms.json') // 显式隔离：防真机指路文件把正本读进断言（1.30.5 A2 合并逻辑的沙盘纪律）
 
 const mod = await import('../lib/presence.js')
 const { renderAlarmAnomalies, shortSessionId } = mod.__testing
