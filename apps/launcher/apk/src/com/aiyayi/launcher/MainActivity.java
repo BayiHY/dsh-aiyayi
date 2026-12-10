@@ -265,6 +265,17 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
         s.setMediaPlaybackRequiresUserGesture(false);
+        // vc75 修（2026-12-10 对照试验定位）：熄屏后正在播的 audio 不断，但 Chromium 把
+        // 渲染器冻结连带 TTS 队列推进链（哨兵 timer/pump）停摆，下一句不接（亮屏即恢复）。
+        // 本机实证（2026-12-10）：WebView 沙盒渲染进程在熄屏时被冻结（u0_i9717/i9718
+        // SandboxedProcessService 进程存在），setRendererPriorityPolicy 是 Android 暴露给
+        // WebView 的唯一渲染器优先级闸口。IMPORTANT + waivedWhenNotVisible=true：
+        // 不可见时渲染器仍保活不冻结，音频链（TTS 队列）持续推进。
+        // 注：简报原写的 RENDERER_PRIORITY_IMPORTANT_FOR_AUDIO 在 AOSP 不存在
+        // （WebView.java 只有 WAIVED/BOUND/IMPORTANT 三值），IMPORTANT 是
+        // API 26+ 渲染器最高保活档，本壳 minSdk=26 免版本闸。
+        mWebView.setRendererPriorityPolicy(
+                WebView.RENDERER_PRIORITY_IMPORTANT, true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         // vc35 麦克风双管（移植自 selftest vc33/35，production 对齐件）：getUserMedia
         // 授权链——RECORD_AUDIO 已授予只 grant 音频捕获；未授予 deny+系统弹窗，
