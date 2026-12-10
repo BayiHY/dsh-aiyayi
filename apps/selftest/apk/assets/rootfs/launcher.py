@@ -3582,6 +3582,8 @@ body.view-tts #viewTts{display:flex;flex-direction:column;height:calc(100vh - 16
         <button id="btnBkPrompt" class="btn ghost" style="padding:10px 6px;width:100%">📋 复制导出提示词</button>
       </div>
       <select id="bkPackSel" style="width:100%;margin-top:8px;background:#141c2c;color:#e8eaed;border:1px solid #2a3550;border-radius:8px;padding:8px;font-size:13px"></select>
+      <p class="note" id="bkBadge" style="margin-top:6px"></p>
+      <p class="note" id="bkNote" style="margin-top:4px"></p>
       <p class="note" id="bkDetail" style="margin-top:6px">加载中…</p>
     </div>
   </div>
@@ -4716,31 +4718,64 @@ async function bkRefresh(){
     }
   }catch(e){ $('bkDetail').textContent = '读取失败：' + e.message; }
 }
+// vc76 反馈堵洞（2026-12-10 诊断：confirm/alert 在 WebView 被静默吞掉=点按钮零反应）：
+// 二次确认走面板内 DOM 态（首点变「确认…？」文案，5s 超时/切页/点别处复位），反馈写卡片。
+let _bkArm = null;   // {btn, timer}
+function bkDisarm(){
+  if (_bkArm){
+    clearTimeout(_bkArm.timer);
+    _bkArm.btn.textContent = _bkArm.orig;
+    _bkArm = null;
+  }
+}
+function bkArm(btn, orig, exec){
+  if (_bkArm && _bkArm.btn === btn && btn.textContent.indexOf('确认') === 0){
+    bkDisarm();           // 第二次点击=真执行
+    exec();
+    return;
+  }
+  bkDisarm();             // 点别的按钮=前一只复位
+  btn.textContent = '确认' + orig.slice(orig.indexOf(' ')+1) + '？';
+  _bkArm = {btn, orig, timer: setTimeout(bkDisarm, 5000)};
+}
+// 点页面任意处（按钮自身除外）= 立即复位待确认态
+document.addEventListener('click', (e) => {
+  if (_bkArm && e.target !== _bkArm.btn) bkDisarm();
+}, true);
+function bkMsg(text, tone){   // 反馈进卡片文本（alert 替代）；tone: ok|err|null
+  const det = $('bkDetail');
+  det.style.color = tone === 'ok' ? '#3ddc84' : (tone === 'err' ? '#ff5c5c' : '#8a93a6');
+  det.textContent = text;
+}
 $('btnBkBackup').onclick = async () => {
   const b = $('btnBkBackup');
-  if(!confirm('备份当前 DSH 配置成迁移包？\\n（含凭据，落 /sdcard/aiyayi/backup/dsh-config/，勿外传）')) return;
-  b.disabled = true; b.textContent = '备份中…';
-  try{
-    const j = await (await fetch('/api/backup/create', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'})).json();
-    if(!j.ok) alert('备份失败：' + (j.error||'?'));
-  }catch(e){ alert('请求失败：' + e.message); }
-  setTimeout(bkRefresh, 800);
-  setTimeout(bkRefresh, 2500);
-  b.disabled = false; b.textContent = '💾 备份现在';
+  bkArm(b, '💾 备份现在', async () => {
+    b.disabled = true; b.textContent = '备份中…';
+    bkMsg('备份中…（后台执行，含凭据，落 /sdcard/aiyayi/backup/dsh-config/）');
+    try{
+      const j = await (await fetch('/api/backup/create', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'})).json();
+      bkMsg(j.ok ? (j.message || '备份已启动') : ('备份失败：' + (j.error||'?')), j.ok ? 'ok' : 'err');
+    }catch(e){ bkMsg('请求失败：' + e.message, 'err'); }
+    setTimeout(bkRefresh, 800);
+    setTimeout(bkRefresh, 2500);
+    b.disabled = false; b.textContent = '💾 备份现在';
+  });
 };
 $('btnBkRestore').onclick = async () => {
-  const name = $('bkPackSel').value;
-  if(!name){ alert('没有可选的备份包'); return; }
-  if(!confirm('还原 ' + name + '？\\n将覆盖当前 DSH 配置（凭证/插件/模型/账号态），原件自动备份，重启引擎后生效。')) return;
   const b = $('btnBkRestore');
-  b.disabled = true; b.textContent = '还原中…';
-  try{
-    const j = await (await fetch('/api/backup/restore', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})})).json();
-    if(!j.ok) alert('还原失败：' + (j.error||'?'));
-  }catch(e){ alert('请求失败：' + e.message); }
-  setTimeout(bkRefresh, 800);
-  setTimeout(bkRefresh, 3000);
-  b.disabled = false; b.textContent = '♻ 还原选中包';
+  const name = $('bkPackSel').value;
+  if(!name){ bkMsg('没有可选的备份包——先「备份现在」或把包放进备份目录', 'err'); return; }
+  bkArm(b, '♻ 还原选中包', async () => {
+    b.disabled = true; b.textContent = '还原中…';
+    bkMsg('还原中…（' + name + '，将覆盖当前配置，原件自动备份，重启引擎后生效）');
+    try{
+      const j = await (await fetch('/api/backup/restore', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name})})).json();
+      bkMsg(j.ok ? (j.message || '还原已启动') : ('还原失败：' + (j.error||'?')), j.ok ? 'ok' : 'err');
+    }catch(e){ bkMsg('请求失败：' + e.message, 'err'); }
+    setTimeout(bkRefresh, 800);
+    setTimeout(bkRefresh, 3000);
+    b.disabled = false; b.textContent = '♻ 还原选中包';
+  });
 };
 // vc43 导出提示词（李浩 13:21 定案）：复制一段自足提示词，粘给任意 DSH 实例的对话，
 // 对方按提示词自助导出本面板可导入还原的配置包。内容以现役金本实勘契约为准
