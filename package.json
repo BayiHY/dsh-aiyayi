@@ -60,6 +60,7 @@
     "lib/precompact.js",
     "lib/manuals.js",
     "lib/client.js",
+    "lib/dashboard-autostart.js",
     "manuals/",
     "lib/toolkit.js",
     "lib/toolkit-async.js",
