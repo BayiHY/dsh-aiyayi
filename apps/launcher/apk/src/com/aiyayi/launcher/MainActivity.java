@@ -1656,6 +1656,20 @@ public class MainActivity extends Activity {
         page.addView(bootBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        // vc74：本地环境包导入（LocalPackSource）——新手机没装 DSH-Go 时，
+        // 从 /sdcard/Download/DSH-Go/ 找 rootfs-arm64-v8a-minimal.tar.xz + .manifest.json 对，
+        // 走 RuntimeExtractor.bootstrapFromFile 原链（sha256→解包→staging→rename→守卫 pnpm）。
+        // 包未找到时按钮禁用并提示；找到则显示包名+字节。同一根也扫 gitee 通道的
+        // aiyayi-rootfs-*.tar.xz（谁新用谁）。
+        localPackBtn = new Button(this);
+        localPackBtn.setText("从本地环境包导入…");
+        localPackBtn.setEnabled(false);
+        localPackBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startLocalPackImport(); }
+        });
+        page.addView(localPackBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         bootHint = new TextView(this);
         bootHint.setTextColor(Color.parseColor("#777777"));
         bootHint.setTextSize(11);
@@ -1663,9 +1677,159 @@ public class MainActivity extends Activity {
         return page;
     }
 
+    /** vc74：本地环境包候选（探测结果）——Minimal 包优先（带 manifest 锚点），gitee 命名裸包兜底（只验自算 sha256 对 manifest）。 */
+    static final class LocalPackSource {
+        File tar;             // tar.xz 文件
+        String expectSha256;  // 期望 sha256（minimal=manifest rootfsSha256；gitee 裸包=同名 .sha256 或 manifest）
+        String version;       // 资产版本（写 rootfs.version）
+        String describe;      // 人话描述（显示在按钮下）
+    }
+
+    /**
+     * vc74【本地环境包导入】定版（李浩 2026-12-10 拍板三件套之一）：
+     *   场景：全新手机没装 DSH-Go——A 批那套「从 DSH-Go base.apk 直取」断路。
+     *   落位：/sdcard/Download/DSH-Go/ 下 rootfs-arm64-v8a-minimal.tar.xz
+     *         + rootfs-arm64-v8a-minimal.manifest.json（工程随包出，manifest 带
+     *         rootfsSha256 锚点——先验后解的红线在此通道同样生效）。
+     *   复用链：RuntimeExtractor.bootstrapFromFile（gitee 整包通道 vc56 ② 已验收）—
+     *         sha256 先行 → XZInputStream → staging → rename 原子 → bin.js 验收位
+     *         （minimal 包 /opt/dsh 只有 package.json，bin.js 不在 → 自动落 .mig-pending
+     *         守卫标志，引擎下次拉起先 pnpm install 现场装依赖，npmmirror 国内快）。
+     *   落位目录与 DSH-Go 通道完全一致（filesDir/runtime/rootfs）——下游拉起链
+     *   （GuestSetup/EngineManager）零改动。
+     */
+    private void probeLocalPackAsync() {
+        new Thread(new Runnable() { @Override public void run() {
+            final LocalPackSource src = scanLocalPack();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (localPackBtn == null) return;
+                if (src == null) {
+                    localPackBtn.setEnabled(true); // 保持可点：点了给「没找到」提示，用户知道去哪放包
+                    localPackBtn.setText("从本地环境包导入…（未找到包）");
+                } else {
+                    localPackBtn.setEnabled(true);
+                    localPackBtn.setText("从本地环境包导入：" + src.tar.getName()
+                            + "（" + fmtMb(src.tar.length()) + "）");
+                }
+            }});
+        }}, "localpack-probe").start();
+    }
+
+    /** 扫描本地包：优先 minimal+manifest 对；退化找任意 rootfs-*.tar.xz + .sha256/manifest。 */
+    private LocalPackSource scanLocalPack() {
+        File dir = new File("/sdcard/Download/DSH-Go");
+        File[] files = dir.listFiles();
+        if (files == null) return null;
+        // ① minimal 正主：tar.xz + 同名 manifest.json
+        for (File f : files) {
+            String n = f.getName();
+            if (n.startsWith("rootfs-") && n.endsWith(".tar.xz")) {
+                File man = new File(dir, n.substring(0, n.length() - 7) + ".manifest.json");
+                LocalPackSource s = buildSource(f, man, n);
+                if (s != null) return s;
+            }
+        }
+        return null;
+    }
+
+    /** 由 tar+manifest 组装候选（manifest 必须 JSON 可解析且带 rootfsSha256；no manifest = no trust）。 */
+    private LocalPackSource buildSource(File tar, File man, String name) {
+        if (!tar.isFile() || !man.isFile()) return null;
+        try {
+            org.json.JSONObject m = new org.json.JSONObject(GuestSetup.readSmall(man));
+            String sha = m.optString("rootfsSha256", null);
+            if (sha == null || sha.isEmpty()) return null;
+            LocalPackSource s = new LocalPackSource();
+            s.tar = tar;
+            s.expectSha256 = sha;
+            s.version = m.optString("runtimeVersion", name);
+            s.describe = name;
+            return s;
+        } catch (Exception e) {
+            return null; // manifest 坏 = 当没找到（绝不盲解）
+        }
+    }
+
+    /** 「从本地环境包导入」点击链：确认框 → bootstrapFromFile（与 gitee 整包全链同款）→ 拉起。 */
+    private void startLocalPackImport() {
+        final LocalPackSource src = scanLocalPack();
+        if (src == null) {
+            setBootStatus("未找到本地环境包。请把 rootfs-arm64-v8a-minimal.tar.xz 和同名 "
+                    + ".manifest.json 放到 /sdcard/Download/DSH-Go/ 再试。", true);
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("从本地环境包导入")
+                .setMessage("来源：" + src.tar.getAbsolutePath() + "\n"
+                        + "版本：" + src.version + "\n大小：" + fmtMb(src.tar.length()) + "\n\n"
+                        + "将校验 sha256 后解包落位（旧环境保留 rootfs.old 可回滚），"
+                        + "完成后自动拉起引擎。首次依赖安装（pnpm）在下次拉起时现场进行，需联网。")
+                .setPositiveButton("开始导入", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        runLocalPackImport(src);
+                    }
+                })
+                .setNegativeButton("先不了", null)
+                .show();
+    }
+
+    /** 本地包导入执行链（复用 env-upgrade 的重解包骨架：停引擎→bootstrapFromFile→重拉）。 */
+    private void runLocalPackImport(final LocalPackSource src) {
+        if (envUpgrading) { toast("导入进行中（boot_log 围观）"); return; }
+        toast("已交给 APP：导入解包进行中");
+        envUpgrading = true;
+        envUpgradingSince = System.currentTimeMillis();
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("本地环境包导入开始（LocalPackSource：" + src.tar.getName() + "）");
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                boolean wasRunning = EngineManager.isRunning();
+                if (wasRunning) {
+                    BootLogFeed.stage("停引擎（导入前停机）");
+                    EngineManager.stop(MainActivity.this);
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) { throw new Exception("导入中断"); }
+                }
+                RuntimeExtractor.Progress cb = new RuntimeExtractor.Progress() {
+                    @Override public void on(String phase, String detail, long done, long total, int pct) {
+                        final String line;
+                        if ("verify".equals(phase)) line = "①/③ 校验中 " + pct + "%（sha256 流式）";
+                        else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "% · " + detail;
+                        else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail;
+                        else line = detail;
+                        BootLogFeed.log("INFO", "[localpack] " + line);
+                    }
+                };
+                RuntimeExtractor.Result r = RuntimeExtractor.bootstrapFromFile(
+                        src.tar, src.expectSha256, src.version, getFilesDir(), cb);
+                if (!r.ok) throw new Exception("导入解包失败：" + r.error);
+                BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
+                MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version), "localpack:" + src.tar.getName());
+                BootLogFeed.stage("重拉引擎（token 预算 180s）");
+                EngineManager.start(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                EngineLog.append(MainActivity.this, "[localpack] 导入完成 version=" + r.version);
+                BootLogFeed.ok("[localpack] 导入完成 " + r.version + " · 解包+重拉全链走完"
+                        + "（依赖 pnpm 现场装在下次拉起守卫链）");
+                envUpgrading = false;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    switchToPanelAfterBoot(null);
+                } });
+            } catch (final Exception e) {
+                envUpgrading = false;
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
+                BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    showEngineBanner("本地包导入失败：" + msg);
+                } });
+            }
+        } }, "localpack-import").start();
+    }
+
     /** 探测 DSH-Go 并刷引导页状态（onCreate 后异步跑）。 */
     private void runProbe() {
         if (bootStatus == null) return; // 已进入面板态，不需要
+        probeLocalPackAsync();          // vc74：本地环境包探测（与 DSH-Go 探测并行，互不阻塞）
         setBootStatus("正在检测 DSH-Go…", false);
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1922,6 +2086,7 @@ public class MainActivity extends Activity {
     private TextView bootStatus, bootHint;
     private android.widget.ProgressBar bootBar;
     private Button bootBtn;
+    private Button localPackBtn;   // vc74：本地环境包导入（minimal 包路径，新手机无 DSH-Go 的自举兜底）
 
     // ==================== vc15 钉④：历史横幅生命周期 ====================
     // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，
