@@ -6,3 +6,6 @@ apps/selftest/apk/build/
 apps/selftest/build-mat/
 __pycache__/
 apps/*/apk/.bak-quarantine/
+dev-ledger/
+*.tgz
+DEPLOY.md.bak-*
