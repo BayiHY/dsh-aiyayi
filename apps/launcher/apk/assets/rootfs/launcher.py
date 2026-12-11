@@ -27,6 +27,9 @@ aiyayi-launcher · 娅伊面板 —— 极轻量 DSH 引擎启动器（我们自
 
 import hashlib
 import glob
+# 2026-12-08 账本持久化：remote_hosts 正本文件（/root/.dsh-launch 为 panel-ledger
+# bind 目录，在 APP 侧 config.json 重写手覆盖范围之外，重启不丢）。
+REMOTE_HOSTS_PERSIST = "/root/.dsh-launch/remote-hosts-persist.json"
 import json
 import os
 import re
@@ -249,18 +252,55 @@ class PngIcon:
 # 3. 配置
 # ======================================================================
 
+def _merge_remote_hosts_persist(cfg):
+    """账本持久化合并（2026-12-08 治本补丁）：remote_hosts 以 PERSIST 文件为准
+    并入内存配置。背景：启动链 APP 侧重写手（GuestSetup.deployLauncher /
+    EngineManager.startPanel writePanelConfig）每次启动会无条件重写 config.json，
+    把 remote_hosts 抹回空（2026-12-08 17:31/18:03 两次实证）。
+    合并规则：PERSIST 与 config 按 url 去重合并，PERSIST 条目优先（setdefault
+    反向），config 独有条目保留；PERSIST 缺失/损坏时静默跳过不阻塞启动。
+    vc78 摘除账号设备占位：PERSIST 里 name 以"账号设备"开头的占位条目一律
+    清洗跳过（历史残留防复活）。load_config 全部 return 路径（引导/损坏回退/
+    正常合并）都过本函数。"""
+    try:
+        with open(REMOTE_HOSTS_PERSIST, "r", encoding="utf-8") as _pf:
+            _persist = json.load(_pf)
+    except Exception:
+        return cfg
+    _m = {h.get("url"): h for h in (cfg.get("remote_hosts") or []) if isinstance(h, dict)}
+    for _h in (_persist.get("remote_hosts") or []):
+        if not isinstance(_h, dict):
+            continue
+        if str(_h.get("name") or "").startswith("账号设备"):   # vc78 摘除：占位条目账本清洗
+            continue
+        _u = _h.get("url")
+        if not _u or not isinstance(_u, str):
+            continue
+        if _u in _m:
+            _m[_u] = _h
+        else:
+            _m.setdefault(_u, _h)
+    cfg["remote_hosts"] = list(_m.values())
+    return cfg
+
+
 def load_config():
     if not os.path.exists(CONFIG_PATH):
-        save_config(DEFAULT_CONFIG)
-        return dict(DEFAULT_CONFIG)
+        # 2026-12-08 账本持久化：引导路径先合并 PERSIST 再落盘——
+        # 若先写空账本再读，会把 PERSIST 也抹掉（顺序不能反）。
+        _boot = _merge_remote_hosts_persist(dict(DEFAULT_CONFIG))
+        save_config(_boot)
+        return dict(_boot)
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     except (json.JSONDecodeError, OSError):
-        return dict(DEFAULT_CONFIG)
+        # 2026-12-08 账本持久化：损坏回退路径同样从 PERSIST 恢复账本。
+        return dict(_merge_remote_hosts_persist(dict(DEFAULT_CONFIG)))
     merged = dict(DEFAULT_CONFIG)
     merged.update({k: v for k, v in cfg.items() if k in DEFAULT_CONFIG})
-    return merged
+    merged.setdefault("remote_hosts", [])
+    return _merge_remote_hosts_persist(merged)
 
 
 def save_config(cfg):
@@ -269,6 +309,15 @@ def save_config(cfg):
         json.dump(cfg, f, ensure_ascii=False, indent=2)
         f.write("\n")
     os.replace(tmp, CONFIG_PATH)
+    # 2026-12-08 账本持久化回写：config.json 任何一次合法写入都同步落
+    # PERSIST（/root/.dsh-launch bind 目录，APP 侧重写手覆盖范围之外），
+    # 下次启动被抹后 load_config 从这里合并恢复。失败静默不阻塞配置主流程。
+    try:
+        with open(REMOTE_HOSTS_PERSIST, "w", encoding="utf-8") as _pf:
+            json.dump({"remote_hosts": cfg.get("remote_hosts") or []},
+                      _pf, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def _is_second_instance_cmd(cmd, port=3082):
@@ -3758,7 +3807,10 @@ async function tabsInit(){
     showOff = j.config.show_official_tab === true;
   }catch(e){ toast('标签数据读取失败：'+e.message); }
   TABS = [{id:'local', name:'自家环境(3090)', type:'local', url:null, same:true}];
-  hosts.forEach(h => TABS.push({id:'remote:'+h.url, name:h.name, type:'remote', url:h.url, same:isSameMachine(h.url)}));
+  hosts.forEach(h => {   // vc78 摘除账号设备占位：写死占位条目兜底丢弃，不建签
+    if (h && typeof h.name === 'string' && h.name.indexOf('账号设备') === 0) return;
+    TABS.push({id:'remote:'+h.url, name:h.name, type:'remote', url:h.url, same:isSameMachine(h.url)});
+  });
   if(showOff){
     const ou = 'http://127.0.0.1:3080/';
     TABS.push({id:'official', name:'官方实例', type:'official', url:ou, same:isSameMachine(ou)});

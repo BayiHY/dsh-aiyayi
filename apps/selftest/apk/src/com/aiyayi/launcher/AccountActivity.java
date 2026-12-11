@@ -614,36 +614,11 @@ public class AccountActivity extends Activity {
         }, "aiyayi-devices").start();
     }
 
-    /** vc44 ⑧：面板展示闭环——登录成功后把"账号设备"入口同步进 3091 面板 remote_hosts
-     *  （标签条显示，点开=官方云控制台设备页；设备详情留 APP 原生页）。失败静默不挡登录。 */
+    /** vc44 ⑧：面板展示闭环——登录成功后把"账号设备"入口同步进面板 remote_hosts。
+     *  vc78 摘除账号设备占位同步（李浩 12-11 拍板）：占位桥全线退役（panel 侧 vc78），
+     *  标签条只渲染 remote 设备真实条目；调用点保留（最小 diff），本函数停用为空。 */
     private void syncRemoteHostToPanel(final String access) {
-        final AccountActivity self = this;
-        final String url = "https://dsh.r2049.cn/app?token=" + access;
-        new Thread(new Runnable() { @Override public void run() {
-            try {
-                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                        new java.net.URL("http://127.0.0.1:3093/api/config").openConnection();
-                c.setConnectTimeout(2500);
-                c.setReadTimeout(4000);
-                c.setRequestMethod("POST");
-                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                c.setDoOutput(true);
-                String body = Json.write(java.util.Collections.singletonMap("remote_hosts",
-                        java.util.Collections.singletonList(java.util.Collections.singletonMap(
-                                "name", "账号设备（APP 内查看）")) == null ? null
-                                : new Object[]{java.util.Collections.singletonMap("url", url)}));
-                // 上面的嵌套写法复杂易错：直接手拼 JSON（name/url 两键）
-                String js = "{\"remote_hosts\":[{\"name\":\"账号设备（APP 内查看）\",\"url\":\"" + url + "\"}]}";
-                java.io.OutputStream o = c.getOutputStream();
-                o.write(js.getBytes("UTF-8"));
-                o.flush(); o.close();
-                c.getResponseCode();
-                c.disconnect();
-                OauthDebug.log(self, "panel-sync", "remote_hosts synced");
-            } catch (Throwable t) {
-                OauthDebug.log(self, "panel-sync-fail", t.getClass().getSimpleName());
-            }
-        } }, "mig-panel-sync").start();
+        return; // vc78 摘除账号设备占位同步：不再向面板 remote_hosts 写占位条目
     }
 
     private void renderDevices(java.util.List<Map<String, Object>> items, String err) {
