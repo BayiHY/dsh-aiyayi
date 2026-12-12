@@ -43,7 +43,7 @@ apply({
   systemPrompt: { section() { return () => {} } },
 })
 const organize = tools.get('memory_organize')
-const edit = (args) => organize.execute({ action: 'edit', ...args })
+const edit = (args) => organize.execute({ action: 'edit', confirm: true, ...args })
 const readDocs = (args) => organize.execute({ action: 'read-docs', ...args })
 
 /* fixture */

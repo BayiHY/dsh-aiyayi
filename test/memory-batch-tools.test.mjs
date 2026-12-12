@@ -304,7 +304,7 @@ const entryLines = (text) => text.split('\n').map((line, i) => ({ line, no: i + 
  * ------------------------------------------------------------------ */
 {
   writeFixtures()
-  const del = await organize.execute({ action: 'forget', match: '说好每天给他留一句状态' })
+  const del = await organize.execute({ action: 'forget', match: '说好每天给他留一句状态', confirm: true })
   check('共存: forget 老路径照常', del.done === true && !readCore().includes('说好每天给他留一句状态'), JSON.stringify(del.detail))
   const unknown = await organize.execute({ action: 'batch-del' }).catch((error) => String(error.message))
   check('共存: 未知 action 报错列出新动作', String(unknown).includes('batch-delete') && String(unknown).includes('triage'), String(unknown))

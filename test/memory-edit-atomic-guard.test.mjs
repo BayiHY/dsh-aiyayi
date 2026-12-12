@@ -55,8 +55,9 @@ apply({
   systemPrompt: { section() { return () => {} } },
 })
 const organize = tools.get('memory_organize')
-const edit = (args) => organize.execute({ action: 'edit', ...args })
-const forget = (args) => organize.execute({ action: 'forget', ...args })
+// 2026-12-12 防呆闸：写路径默认只预览，这些既有用例要真落笔，统一带 confirm:true。
+const edit = (args) => organize.execute({ action: 'edit', confirm: true, ...args })
+const forget = (args) => organize.execute({ action: 'forget', confirm: true, ...args })
 const move = (args) => organize.execute({ action: 'move', ...args })
 
 /* ---------------- fixture ---------------- */

@@ -154,10 +154,10 @@ console.log('\n=== 3. PG 写入闸 ===')
 seed(false)
 {
   // edit 单条
-  const editErr = await call({ action: 'edit', path: '事情/经验', match: '第二条', content: '脏内容\u0000结尾' }).then(() => null, (e) => e)
+  const editErr = await call({ action: 'edit', path: '事情/经验', match: '第二条', content: '脏内容\u0000结尾', confirm: true }).then(() => null, (e) => e)
   check('PG edit 带NUL → 拒收报错（写明计数与来源提示）', editErr !== null && /写入被拒：内容含 NUL\/控制字节/.test(editErr.message) && editErr.message.includes('二进制粘贴'), String(editErr?.message))
   check('PG edit 拒收后文件没动', !readFileSync(target(), 'utf8').includes('脏内容'), 'file mutated')
-  const editOk = await call({ action: 'edit', path: '事情/经验', match: '第二条', content: '干净中文改写内容' })
+  const editOk = await call({ action: 'edit', path: '事情/经验', match: '第二条', content: '干净中文改写内容', confirm: true })
   check('PG edit 正常中文不受影响', editOk.done === true && readFileSync(target(), 'utf8').includes('干净中文改写内容'), editOk.detail?.slice(0, 60))
   // remember
   const rememberErr = await remember.execute({ content: '含 NUL 的记忆\u0000', path: '事情/经验' }).then(() => null, (e) => e)

@@ -48,8 +48,8 @@ apply({
   systemPrompt: { section() { return () => {} } },
 })
 const organize = tools.get('memory_organize')
-const edit = (args) => organize.execute({ action: 'edit', ...args })
-const forget = (args) => organize.execute({ action: 'forget', ...args })
+const edit = (args) => organize.execute({ action: 'edit', confirm: true, ...args })
+const forget = (args) => organize.execute({ action: 'forget', confirm: true, ...args })
 
 /* ------------------------------------------------------------------ *
  * fixture：复刻真实失配场景的条目形状

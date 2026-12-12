@@ -476,15 +476,20 @@ seed()
 {
   const result = await call({ action: 'tree' })
   const detail = result.detail
-  check('tree 无预警时干净', !detail.includes('rules.md 已') || Buffer.byteLength(read(rulesFile_()), 'utf8') > 8 * 1024, 'unexpected warn')
+  check('tree 无预警时干净', !detail.includes('⚠ rules.md'), 'unexpected warn')
   check('tree 报 index 体检计数（裸行/重复）', detail.includes('index.md 体检') && detail.includes('裸行'), detail.split('\n').find((l) => l.includes('index.md 体检')) ?? '')
 }
 {
-  // 超 8KB：写一份大 rules.md（每段 ~19B，600 段约 11.4KB，稳超 8192B 预警线）
+  // 2026-12-12 口径订正：中文 rules.md 字节超 8KB 但字符 < 8000（注入上限），
+  // 不再报"会截断"的 ⚠，改为中性展示字节/字符/占比（旧断言按字节报警，已作废）。
   const big = `${RULES_SEED}\n${'填充段落。\n\n'.repeat(600)}`
   writeFileSync(rulesFile_(), big, 'utf8')
   const result = await call({ action: 'tree' })
-  check('tree rules 超 8KB → ⚠ 体量预警', result.detail.includes('8KB') && result.detail.includes('rules.md 已'), result.detail.split('\n').find((l) => l.includes('rules.md 已')) ?? '')
+  check('tree rules 中文超字节未超字符 → 中性展示不误报',
+    !result.detail.includes('⚠ rules.md') &&
+    result.detail.includes('规则/索引体量（供参考，非预警）') &&
+    result.detail.includes(`${Buffer.byteLength(big, 'utf8')} 字节 / ${big.length} 字符`),
+    result.detail.split('\n').find((l) => l.includes('rules.md')) ?? '')
 }
 {
   // 1.28.0 P6：核心 top5 最长条目（topEntries），瘦身不用再全文 read。
@@ -681,7 +686,7 @@ seed()
     '- [2026-12-08 00:54] 占位',
     '- [2026-12-08 00:56] 正常条目：不动它。',
   ].join('\n'), 'utf8')
-  const batch = await call({ action: 'edit', matches: ['00:50] 继续', '交总账：', '占位'], content: '接上的正文：这是接骨后的完整结论。' })
+  const batch = await call({ action: 'edit', matches: ['00:50] 继续', '交总账：', '占位'], content: '接上的正文：这是接骨后的完整结论。', confirm: true })
   check('PC1 批量 → done:true 且逐条报 3 条', batch.done === true && batch.detail.includes('3/3'), batch.detail.slice(0, 400))
   const after = read(target)
   check('PC1 批量 → 3 条全部换成新正文', after.split('\n').filter((line) => line.includes('接骨后的完整结论')).length === 3, after)

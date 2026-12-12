@@ -72,7 +72,8 @@ apply({
 })
 
 const organize = tools.get('memory_organize')
-const forget = (args) => organize.execute({ action: 'forget', ...args })
+// 2026-12-12 防呆闸：写路径默认只预览，这些既有用例要真落笔，统一带 confirm:true。
+const forget = (args) => organize.execute({ action: 'forget', confirm: true, ...args })
 
 /* ------------------------------------------------------------------ *
  * fixture（每个用例前重写一遍，互不干扰）

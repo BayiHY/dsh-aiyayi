@@ -42,8 +42,8 @@ apply({
   systemPrompt: { section() { return () => {} } },
 })
 const organize = tools.get('memory_organize')
-const edit = (args) => organize.execute({ action: 'edit', ...args })
-const forget = (args) => organize.execute({ action: 'forget', ...args })
+const edit = (args) => organize.execute({ action: 'edit', confirm: true, ...args })
+const forget = (args) => organize.execute({ action: 'forget', confirm: true, ...args })
 
 const CATEGORY = join(root, 'memories', '事情', '杂记.md')
 const CAT_BASE = [
