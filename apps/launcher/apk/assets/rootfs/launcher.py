@@ -1944,8 +1944,11 @@ def _bk_build_config_pack(dest_dir):
         raise ApiError("DSH_HOME 无可备份件（%s 下无 channel-pack/profiles 等）" % home)
     stamp = time.strftime("%Y%m%d")
     stem = "aiyayi-mig-pack-%s-config-%s" % (stamp, _BK_LABEL)
-    if not os.path.isdir(dest_dir):
-        raise ApiError("备份正位不可用（%s 不存在）" % dest_dir)
+    # vc80：备份正位目录兜底创建（防只走备份路径不经 run() 初始化的调用）
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+    except OSError as e:
+        raise ApiError("备份正位不可用（%s 创建失败：%s）" % (dest_dir, e))
     name = _bk_pack_name(dest_dir, stem)   # vc66：同日同特征已存在→-rN 递增，绝不覆盖
     pkg_name = name[:-7]
     work = os.path.join(_BK_STAGING, pkg_name)
@@ -4606,6 +4609,12 @@ def api_tts_status():
 def run():
     _tts_bridge_bootstrap()
     os.makedirs(LOGS_DIR, exist_ok=True)
+    # vc80：备份正位目录随面板启动创建（此前全文无一处创建 BK_ROOT，备份动作必报
+    # "备份正位不可用"）。备份属辅助功能，创建失败不阻断面板启动，记日志留痕。
+    try:
+        os.makedirs(BK_ROOT, exist_ok=True)
+    except OSError as e:
+        _bk_line("BK_ROOT 创建失败（备份功能将不可用）：%s" % e)
     written = PngIcon.write_icons(ICONS_DIR)
     cfg = load_config()
     preferred = int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]))
