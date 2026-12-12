@@ -23,6 +23,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public class MainActivity extends Activity {
+
+    // vc77：base 环境包读取路径（李浩 2026-12-12 21:39 定）——从 /sdcard/Download/DSH-Go/
+    // 改道自家产物根命名空间；目录由 ensureBasePackDir() 首启幂等创建。校验链零改动。
+    static final String BASE_PACK_DIR = "/sdcard/aiyayi/base";
     // vc42 ④（李浩拍板：APP 全面切断 308x 兜底）：面板地址=自家 3091（旧世界 3081 只在
     // Chrome；APP 壳可达页面零 308x 引用）。
     private static final String PANEL_PREFERRED_PORT = String.valueOf(PortRegistry.SELF_PANEL_FALLBACK);   // selftest 变体（统一口径）
@@ -512,6 +516,7 @@ public class MainActivity extends Activity {
             }
         }
         checkStoragePermGuide(); // fix8：启动/回前台权限自检（首次启动引导+授权回来复检）
+        ensureBasePackDir();     // vc77：base 环境包目录幂等确保（授权回来即补建）
     }
 
     // ==================== fix8：存储权限自检引导 ====================
@@ -1667,8 +1672,11 @@ public class MainActivity extends Activity {
         page.addView(bootBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        // vc77：base 环境包读取路径改 /sdcard/aiyayi/base/（李浩 2026-12-12 21:39 定）——
+        // 从 /sdcard/Download/DSH-Go/ 退役改道自家产物根命名空间。目录首启幂等创建。
+        ensureBasePackDir();
         // vc74：本地环境包导入（LocalPackSource）——新手机没装 DSH-Go 时，
-        // 从 /sdcard/Download/DSH-Go/ 找 rootfs-arm64-v8a-minimal.tar.xz + .manifest.json 对，
+        // 从 /sdcard/aiyayi/base/ 找 rootfs-arm64-v8a-minimal.tar.xz + .manifest.json 对，
         // 走 RuntimeExtractor.bootstrapFromFile 原链（sha256→解包→staging→rename→守卫 pnpm）。
         // 包未找到时按钮禁用并提示；找到则显示包名+字节。同一根也扫 gitee 通道的
         // aiyayi-rootfs-*.tar.xz（谁新用谁）。
@@ -1679,6 +1687,30 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { startLocalPackImport(); }
         });
         page.addView(localPackBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // vc77：base 目录无包时的引导行——提示用户把 base 文件放到 /sdcard/aiyayi/base/，
+        // 或点「下载 base 文件」走 gitee Release 线上源（GiteeSource.query 现查，无资产如实报）。
+        // 探测到包后此行收起（GONE）。
+        basePackGuide = new TextView(this);
+        basePackGuide.setTextColor(Color.parseColor("#E8B84C"));
+        basePackGuide.setTextSize(12);
+        basePackGuide.setPadding(0, dp(6), 0, 0);
+        basePackGuide.setVisibility(View.GONE);
+        page.addView(basePackGuide, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // vc77：下载入口——复用 vc56 ② 的 GiteeSource 线上整包通道（query→断点续传→
+        // sha256 校验→原子落位），下载目标就是 base 目录，并就地写同名 manifest.json
+        // （rootfsSha256=release .sha256 锚点）供 scanLocalPack 识别，校验链零改动。
+        basePackDlBtn = new Button(this);
+        basePackDlBtn.setText("下载 base 文件到该目录");
+        basePackDlBtn.setEnabled(false);
+        basePackDlBtn.setVisibility(View.GONE);
+        basePackDlBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startBasePackDownload(); }
+        });
+        page.addView(basePackDlBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         bootHint = new TextView(this);
@@ -1699,9 +1731,9 @@ public class MainActivity extends Activity {
     /**
      * vc74【本地环境包导入】定版（李浩 2026-12-10 拍板三件套之一）：
      *   场景：全新手机没装 DSH-Go——A 批那套「从 DSH-Go base.apk 直取」断路。
-     *   落位：/sdcard/Download/DSH-Go/ 下 rootfs-arm64-v8a-minimal.tar.xz
-     *         + rootfs-arm64-v8a-minimal.manifest.json（工程随包出，manifest 带
-     *         rootfsSha256 锚点——先验后解的红线在此通道同样生效）。
+     *   落位：vc77 起=/sdcard/aiyayi/base/ 下 rootfs-arm64-v8a-minimal.tar.xz
+     *         + rootfs-arm64-v8a-minimal.manifest.json（manifest 带 rootfsSha256
+     *         锚点——先验后解的红线在此通道同样生效；vc77 只改读取路径，校验链零改动）。
      *   复用链：RuntimeExtractor.bootstrapFromFile（gitee 整包通道 vc56 ② 已验收）—
      *         sha256 先行 → XZInputStream → staging → rename 原子 → bin.js 验收位
      *         （minimal 包 /opt/dsh 只有 package.json，bin.js 不在 → 自动落 .mig-pending
@@ -1712,23 +1744,141 @@ public class MainActivity extends Activity {
     private void probeLocalPackAsync() {
         new Thread(new Runnable() { @Override public void run() {
             final LocalPackSource src = scanLocalPack();
+            // vc77：无本地包时探一次线上源可用性（只 query 不下载，给「下载」按钮定显隐）
+            boolean online = false;
+            if (src == null) {
+                GiteeSource.QueryResult q = GiteeSource.query();
+                online = q.ok && q.asset != null
+                        && q.asset.sha256Url != null && !q.asset.sha256Url.isEmpty();
+            }
+            final boolean onlineFinal = online;
             runOnUiThread(new Runnable() { @Override public void run() {
                 if (localPackBtn == null) return;
                 if (src == null) {
                     localPackBtn.setEnabled(true); // 保持可点：点了给「没找到」提示，用户知道去哪放包
                     localPackBtn.setText("从本地环境包导入…（未找到包）");
+                    showBasePackGuide(onlineFinal);
                 } else {
                     localPackBtn.setEnabled(true);
                     localPackBtn.setText("从本地环境包导入：" + src.tar.getName()
                             + "（" + fmtMb(src.tar.length()) + "）");
+                    if (basePackGuide != null) basePackGuide.setVisibility(View.GONE);
+                    if (basePackDlBtn != null) basePackDlBtn.setVisibility(View.GONE);
                 }
             }});
         }}, "localpack-probe").start();
     }
 
+    /**
+     * vc77：base 目录无包时的引导（李浩 2026-12-12 21:39 需求 3）。
+     * 文案里写死绝对路径，用户知道往哪放；线上源可用时同时亮「下载」钮，不可用则只给手动引导。
+     */
+    private void showBasePackGuide(boolean online) {
+        if (basePackGuide == null) return;
+        basePackGuide.setText("未在 " + BASE_PACK_DIR + " 找到 base 环境包。\n"
+                + "请把 base 文件（rootfs-arm64-v8a-minimal.tar.xz 及其同名 .manifest.json）"
+                + "复制到该目录后点上方按钮导入"
+                + (online ? "；\n也可直接点下方按钮由 APP 下载到该目录。" : "。\n"
+                + "（线上源当前不可用，需手动放包；目录已自动建好，用文件管理器拷入即可。）"));
+        basePackGuide.setVisibility(View.VISIBLE);
+        if (basePackDlBtn != null) {
+            basePackDlBtn.setVisibility(online ? View.VISIBLE : View.GONE);
+            basePackDlBtn.setEnabled(online);
+        }
+    }
+
+    /**
+     * vc77：「下载 base 文件到该目录」点击链——复用 GiteeSource（vc56 ② 已验收通道）。
+     * 只下载落盘，不自动解包（解包仍走用户确认的「从本地环境包导入」，先验后解口径不变）。
+     */
+    private void startBasePackDownload() {
+        ensureBasePackDir();
+        final File dir = new File(BASE_PACK_DIR);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("下载 base 文件")
+                .setMessage("将从 gitee Release 下载基础环境包到：\n" + BASE_PACK_DIR + "\n\n"
+                        + "下载完成会做 sha256 全文件校验，并写同名 .manifest.json 供导入识别；"
+                        + "中断可续传。下载后请点「从本地环境包导入」完成解包。")
+                .setPositiveButton("开始下载", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        runBasePackDownload(dir);
+                    }
+                })
+                .setNegativeButton("先不了", null)
+                .show();
+    }
+
+    private void runBasePackDownload(final File dir) {
+        if (envUpgrading) { toast("任务进行中（boot_log 围观）"); return; }
+        envUpgrading = true;
+        envUpgradingSince = System.currentTimeMillis();
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("[base] 下载 base 环境包 → " + BASE_PACK_DIR);
+        if (basePackDlBtn != null) basePackDlBtn.setEnabled(false);
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                GiteeSource.QueryResult q = GiteeSource.query();
+                if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
+                if (q.asset == null) throw new Exception("线上源未开通（gitee Release 无 aiyayi-rootfs-*.tar.xz 资产）");
+                if (q.asset.sha256Url == null || q.asset.sha256Url.isEmpty())
+                    throw new Exception("资产缺同名 .sha256 校验件——按红线拒绝下载");
+                String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
+                BootLogFeed.log("INFO", "[base] 资产 " + q.asset.name + " sha256="
+                        + wantSha.substring(0, 16) + "…");
+                final File tar = new File(dir, q.asset.name);
+                GiteeSource.download(q.asset, wantSha, tar, new RuntimeExtractor.Progress() {
+                    @Override public void on(String phase, String detail, long done, long total, int pct) {
+                        BootLogFeed.log("INFO", "[base] " + phase + " " + pct + "% " + detail);
+                    }
+                });
+                BootLogFeed.ok("[base] 下载+校验完成 " + tar.getName() + "（" + fmtMb(tar.length()) + "）");
+                // 写同名 manifest.json：scanLocalPack 靠它取 rootfsSha256 锚点（校验口径与手工放包一致）
+                String base = q.asset.name.substring(0, q.asset.name.length() - 7);
+                File man = new File(dir, base + ".manifest.json");
+                org.json.JSONObject m = new org.json.JSONObject();
+                m.put("rootfsSha256", wantSha);
+                m.put("runtimeVersion", q.asset.version);
+                m.put("source", "gitee:" + q.asset.name);
+                m.put("downloadedAt", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                        java.util.Locale.US).format(new java.util.Date()));
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(man);
+                fo.write(m.toString(2).getBytes("UTF-8"));
+                fo.close();
+                BootLogFeed.ok("[base] manifest 已写 " + man.getName());
+                envUpgrading = false;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    probeLocalPackAsync();
+                    toast("base 文件已就位，点「从本地环境包导入」继续");
+                } });
+            } catch (final Exception e) {
+                envUpgrading = false;
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                EngineLog.append(MainActivity.this, "[base] 下载失败: " + msg);
+                BootLogFeed.fail("[base] 下载失败：" + msg);
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (basePackDlBtn != null) basePackDlBtn.setEnabled(true);
+                    toast("下载失败：" + msg);
+                } });
+            }
+        } }, "basepack-download").start();
+    }
+
+    /**
+     * vc77：base 环境包目录 /sdcard/aiyayi/base/ 的幂等自举（李浩 2026-12-12 21:39 定）。
+     * 首启/每次进入自举引导页前确保目录存在（mkdirs 静默容忍失败——权限被拒时
+     * scanLocalPack 自然返回 null，UI 走「未找到包」引导，不在这里强断）。
+     */
+    private void ensureBasePackDir() {
+        File dir = new File(BASE_PACK_DIR);
+        if (dir.isDirectory()) return;
+        if (dir.mkdirs() || dir.isDirectory()) {
+            EngineLog.append(this, "[base] base 环境包目录就绪：" + dir.getAbsolutePath());
+        }
+    }
+
     /** 扫描本地包：优先 minimal+manifest 对；退化找任意 rootfs-*.tar.xz + .sha256/manifest。 */
     private LocalPackSource scanLocalPack() {
-        File dir = new File("/sdcard/Download/DSH-Go");
+        File dir = new File(BASE_PACK_DIR);
         File[] files = dir.listFiles();
         if (files == null) return null;
         // ① minimal 正主：tar.xz + 同名 manifest.json
@@ -1754,7 +1904,7 @@ public class MainActivity extends Activity {
             s.tar = tar;
             s.expectSha256 = sha;
             s.version = m.optString("runtimeVersion", name);
-            s.describe = name;
+            s.describe = name + " @ " + BASE_PACK_DIR;
             return s;
         } catch (Exception e) {
             return null; // manifest 坏 = 当没找到（绝不盲解）
@@ -1766,7 +1916,7 @@ public class MainActivity extends Activity {
         final LocalPackSource src = scanLocalPack();
         if (src == null) {
             setBootStatus("未找到本地环境包。请把 rootfs-arm64-v8a-minimal.tar.xz 和同名 "
-                    + ".manifest.json 放到 /sdcard/Download/DSH-Go/ 再试。", true);
+                    + ".manifest.json 放到 " + BASE_PACK_DIR + " 再试。", true);
             return;
         }
         new android.app.AlertDialog.Builder(this)
@@ -2098,6 +2248,8 @@ public class MainActivity extends Activity {
     private android.widget.ProgressBar bootBar;
     private Button bootBtn;
     private Button localPackBtn;   // vc74：本地环境包导入（minimal 包路径，新手机无 DSH-Go 的自举兜底）
+    private TextView basePackGuide;      // vc77：base 目录无包时的引导文案行
+    private Button basePackDlBtn;        // vc77：下载 base 文件入口（复用 GiteeSource 线上通道）
 
     // ==================== vc15 钉④：历史横幅生命周期 ====================
     // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，
