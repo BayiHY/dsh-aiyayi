@@ -276,6 +276,30 @@ const entryLines = (text) => text.split('\n').map((line, i) => ({ line, no: i + 
 }
 
 /* ------------------------------------------------------------------ *
+ * triage P1（2026-12-12）：特征词强/弱分档
+ * - 弱词（坐实/订正）单独出现不判 B，降级到 C/A/模糊带
+ * - 强弱混出按强算，置信度更高
+ * ------------------------------------------------------------------ */
+{
+  const sandboxRoot = join(root, 'memories')
+  const p1File = join(sandboxRoot, '事情', 'P1强弱档.md')
+  writeFileSync(p1File, [
+    '- [2026-12-12 10:00] 坐实：今天把字库页锁定了，是一个版本里程碑（只有弱词）。',
+    '- [2026-12-12 10:01] 订正：更新了说明文档的排版细节（只有弱词，带 docs/交付特征）。',
+    '- [2026-12-12 10:02] 坐实后再翻案：之前的地址判据错了（强弱混出）。',
+    '- [2026-12-12 10:03] 根因：静态块平移导致按地址比对误报（只有强词）。',
+    '',
+  ].join('\n'), 'utf8')
+  const r = await triage({ path: '事情/P1强弱档' })
+  const byLine = new Map(r.triage.map((row) => [row.line, row]))
+  check('P1: 弱词「坐实」单独 → 不判 B（落模糊带）', byLine.get(1)?.tag !== 'B' && byLine.get(1)?.reason.includes('弱'), JSON.stringify(byLine.get(1)))
+  check('P1: 弱词「订正」+交付特征 → 不判 B（落 A）', byLine.get(2)?.tag === 'A' && byLine.get(2)?.reason.includes('弱'), JSON.stringify(byLine.get(2)))
+  check('P1: 强弱混出（坐实+翻案）→ B 且高置信', byLine.get(3)?.tag === 'B' && byLine.get(3)?.confidence === '高' && byLine.get(3).reason.includes('翻案'), JSON.stringify(byLine.get(3)))
+  check('P1: 强词「根因」单独 → B（中置信，真教训仍被抓）', byLine.get(4)?.tag === 'B' && byLine.get(4)?.confidence === '中', JSON.stringify(byLine.get(4)))
+  rmSync(p1File)
+}
+
+/* ------------------------------------------------------------------ *
  * 与既有动作的共存：batch 三件套没碰坏 forget/edit 老路径
  * ------------------------------------------------------------------ */
 {
