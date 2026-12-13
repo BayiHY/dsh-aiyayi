@@ -2,13 +2,13 @@
 # -*- coding: utf-8 -*-
 """edge_tts_server_stream.py — 晓晓 TTS 本地桥·流式原型（基于现役 edge_tts_server.py 同规格）
 
-与现役版（127.0.0.1:52123，攒齐再返）唯一区别：边合成边吐 + 独立端口 52124。
+监听端口=52123（vc85 ①订正：52124 独立口已退役，本脚本即现役桥，与攒齐版同端口同守卫）。
 路由（全部带 CORS：Access-Control-Allow-Origin: * / Access-Control-Allow-Methods: GET）：
   GET /tts?text=...&rate=...  -> 200 audio/mpeg（zh-CN-XiaoxiaoNeural，rate 原样透传）
                                  text 缺失或空 -> 400；内部异常 -> 500 带一句错误文本
   GET /health                 -> 200 "ok"
   GET /logs                   -> 最近 80 行运行日志（纯文本）
-  GET /test                   -> 200 text/html A/B 测速页（攒齐版 52123 vs 流式本端口，量开口延迟）
+  GET /test                   -> 200 text/html A/B 测速页（攒齐版 vs 流式，同 52123，量开口延迟）
 
 流式实现要点（简化流，不手工 chunked）：
   - HTTP/1.0 短连接：响应头只写 Content-Type: audio/mpeg + CORS + Connection: close，
@@ -42,6 +42,7 @@ TEXT_LOG_MAX = 60
 FLUSH_EVERY = 4  # 每写 N 个 audio 块 flush 一次
 
 # /test 页 HTML：单页无外部依赖，A/B 对比攒齐版(52123)与流式版(本端口)的开口延迟
+# vc85 ①：本脚本已并口 52123（52124 独立口退役），两按钮都打本桥；显示串不再写 52124
 TEST_PAGE_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -64,9 +65,9 @@ TEST_PAGE_HTML = """<!DOCTYPE html>
 <body>
 <h1>晓晓桥 A/B 测速</h1>
 <textarea id="text">这是一段比较长的测试句子，用来对比攒齐版和流式版的开口延迟。句子越长，攒齐版要等的时间就越久，因为它必须把整句话合成完才返回第一个字节，而流式版收到第一个音频块就开始往外吐，理论上不管句子多长，开口时间都基本钉在一个固定值上下。</textarea>
-<button class="btn-a" onclick="playA()">▶ 攒齐版（52123）</button>
+<button class="btn-a" onclick="playA()">▶ 攒齐版（52123 · 本桥同端口）</button>
 <div class="status" id="st-a">未测试</div>
-<button class="btn-b" onclick="playB()">▶ 流式（52124）</button>
+<button class="btn-b" onclick="playB()">▶ 流式（同 52123，本桥即流式版）</button>
 <div class="status" id="st-b">未测试</div>
 <script>
 var cur = null;

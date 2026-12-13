@@ -54,6 +54,18 @@ public final class PanelWatchdog {
     /** 自家面板端口（=GuestSetup.PANEL_PORT，静态常量直引避免运行时耦合）。 */
     static final int PANEL_PORT = 3091;   // selftest 变体
 
+    // ---- vc85 ⑦：TTS 桥副盯（52123）——桥中途死能拉回。 ----
+    /** TTS 桥端口（edge-tts 晓晓桥，proot 共享网络栈，APP 侧可达）。 */
+    static final int TTS_PORT = 52123;
+    /** TTS 桥连续失败阈值：30s 周期 × 3 次 ≈ 90s 判死（对齐面板判死口径）。 */
+    static final int TTS_FAIL_THRESHOLD = 3;
+    /** TTS 桥拉起冷却：60s 内不重复拉（对齐 RESTART_COOLDOWN_MS，防风暴）。 */
+    static final long TTS_HEAL_COOLDOWN_MS = 60_000L;
+    /** TTS 桥启动预算：拉起后给 python import + 端口 bind 的窗口（期间失败不累计）。 */
+    static final long TTS_STARTUP_WINDOW_MS = 20_000L;
+    private static volatile int ttsFails = 0;
+    private static volatile long lastTtsHealAt = 0;
+
     private static volatile Thread wd;
     private static volatile long lastRestartAt = 0;
     private static volatile long lastStartAttemptAt = 0;
@@ -156,13 +168,82 @@ public final class PanelWatchdog {
                         fails = 0;
                         break;
                 }
+                watchTtsBridge(ctx); // vc85 ⑦：每轮顺带副盯 TTS 桥（不抢面板看门主责）
                 try { Thread.sleep(INTERVAL_MS); } catch (InterruptedException ie) { return; }
             }
         } }, "panel-watchdog");
         wd.setDaemon(true);
         wd.start();
         EngineLog.append(ctx, "[panel-wd] 看门狗启动（每 " + (INTERVAL_MS / 1000)
-                + "s 探 3091 HTTP，连续 " + FAIL_THRESHOLD + " 次失败且进程存活→重启面板 proot）");
+                + "s 探 3091 HTTP，连续 " + FAIL_THRESHOLD + " 次失败且进程存活→重启面板 proot"
+                + "；vc85 ⑦ 副盯 TTS 桥 " + TTS_PORT + "，连续 " + TTS_FAIL_THRESHOLD
+                + " 次失败→触发 rootfs 拉起钩子）");
+    }
+
+    // ---- vc85 ⑦：TTS 桥副盯（每 30s 一轮，复用看门狗线程，零新线程零新唤醒源）----
+    /**
+     * TTS 桥 52123 探活与自愈：连续 {@link #TTS_FAIL_THRESHOLD} 次 /health 不通且已过
+     * 启动窗/冷却期 → 触发 rootfs 内拉起钩子（launcher.py run() 开头的
+     * _tts_bridge_bootstrap 同款幂等语义：经 proot 只跑拉起钩子，桥脚本自身单实例守卫
+     * 兜重复）。任何失败只落日志，绝不影响面板看门主链。
+     * <p>为什么是"触发钩子"而不是 APP 侧直接 nohup python3：桥脚本/python/site-packages
+     * 全在 rootfs 内，APP 侧没有可执行对（python3 是 rootfs 内路径）；且 launcher.py
+     * 钩子已带哨兵防抖+脚本存在性检查+start_new_session 脱树，语义现成。</p>
+     */
+    static void watchTtsBridge(Context ctx) {
+        boolean alive = probeTtsBridge();
+        if (alive) {
+            if (ttsFails >= TTS_FAIL_THRESHOLD) {
+                EngineLog.append(ctx, "[panel-wd] TTS 桥 " + TTS_PORT + " 恢复应答（此前连续失败 "
+                        + ttsFails + " 次）");
+            }
+            ttsFails = 0;
+            return;
+        }
+        long now = System.currentTimeMillis();
+        // 启动窗（刚拉起不久）与冷却期（刚触发过拉起）内的失败不累计，防启动慢被误判
+        if (now - lastTtsHealAt < TTS_STARTUP_WINDOW_MS
+                || now - lastTtsHealAt < TTS_HEAL_COOLDOWN_MS) return;
+        ttsFails++;
+        if (ttsFails == 1) {
+            EngineLog.append(ctx, "[panel-wd] TTS 桥 " + TTS_PORT + " /health 探活失败 #1");
+            return;
+        }
+        if (ttsFails < TTS_FAIL_THRESHOLD) return;
+        EngineLog.append(ctx, "[panel-wd] 判定 TTS 桥死（" + TTS_PORT + " 连续 " + ttsFails
+                + " 次失败 × " + (INTERVAL_MS / 1000) + "s）→ 触发 rootfs 拉起钩子"
+                + "（launcher.py _tts_bridge_bootstrap 语义：幂等，桥自身单实例守卫）");
+        boolean launched = triggerTtsHeal(ctx);
+        lastTtsHealAt = System.currentTimeMillis();
+        ttsFails = 0;
+        EngineLog.append(ctx, "[panel-wd] TTS 桥拉起钩子触发" + (launched ? "完成（20s 启动窗内"
+                + "失败不累计，下轮复探" : "失败（python/proot 不可用？下轮冷却后再试）"));
+    }
+
+    /** TTS 桥 /health 真实 HTTP 探活（200=活；超时/拒连=死；复用 vc49 ②口径）。 */
+    static boolean probeTtsBridge() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + TTS_PORT + "/health").openConnection();
+            c.setConnectTimeout(HTTP_TIMEOUT_MS);
+            c.setReadTimeout(HTTP_TIMEOUT_MS);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 触发 rootfs 内 TTS 拉起钩子：一次性 proot 跑 launcher.py 的 bootstrap 入口。
+     *  实现走 EngineManager 既有"proot 执行 rootfs 内命令"通道（同款 python 路径与
+     *  env -i 口径）；失败静默返回 false，交下轮冷却重试。 */
+    static boolean triggerTtsHeal(Context ctx) {
+        try {
+            return EngineManager.runRootfsTtsHeal(ctx);
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /** 真实 HTTP 探活（vc49 ②口径）：任何 HTTP 应答（含 401）=活；超时/拒连=死。

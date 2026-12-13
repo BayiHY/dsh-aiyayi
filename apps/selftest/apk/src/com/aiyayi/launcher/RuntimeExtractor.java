@@ -38,6 +38,13 @@ public final class RuntimeExtractor {
         void on(String phase, String detail, long done, long total, int donePct);
     }
 
+    /** vc82：高频进度明细钩（导入账本 1s 节流写用；不进 boot-log——boot-log 仍走
+     *  Progress 粗粒度阶段行，两钩分工：Progress=人读事件流，ProgressTick=机器账本）。
+     *  verify=压缩流字节；extract=已落位条目数（total=调用方传的 totalEntries，0=未知）。 */
+    public interface ProgressTick {
+        void tick(String phase, long done, long total, int pct);
+    }
+
     /** 抽取结果。 */
     public static final class Result {
         public boolean ok;
@@ -134,7 +141,8 @@ public final class RuntimeExtractor {
             if (asset == null) { zip.close(); r.error = "对方 APK 内无 assets/runtime/" + dsh.rootfsAssetName; return r; }
             XZInputStream xz = new XZInputStream(zip.getInputStream(asset));
             Result out = extractAndInstall(xz, files, dsh,
-                    dsh.runtimeVersion == null ? "unknown" : dsh.runtimeVersion, cb, compressed);
+                    dsh.runtimeVersion == null ? "unknown" : dsh.runtimeVersion, cb, compressed,
+                    0L, null, null); // vc85 ③：DSH-Go 直取通道无独立包文件可锚，续传=null（旧语义）
             zip.close();
             return out;
         } catch (Exception e) {
@@ -149,8 +157,17 @@ public final class RuntimeExtractor {
      * 版本标记→proot 四件套与 bootstrap() 完全同链（extractAndInstall 共用件）。
      * @param version 上游资产版本（写 rootfs.version；gitee 资产名捕获组）
      */
+    /** 兼容旧签名（vc81 及此前调用方零改动）：totalEntries=0（extract pct 走 31603 估算）、tick=null。 */
     public static Result bootstrapFromFile(File tarXz, String expectedSha256, String version,
                                            File filesDir, Progress cb) {
+        return bootstrapFromFile(tarXz, expectedSha256, version, filesDir, cb, 0L, null);
+    }
+
+    /** vc82：全参重载——totalEntries=manifest.entries 总数（extract 真百分比分母），
+     *  tick=高频明细钩（verify 每块/extract 每 100 条回调，调用方 1s 节流写账本）。 */
+    public static Result bootstrapFromFile(File tarXz, String expectedSha256, String version,
+                                           File filesDir, Progress cb,
+                                           long totalEntries, ProgressTick tick) {
         Result r = new Result();
         if (tarXz == null || !tarXz.isFile()) {
             r.error = "下载文件不存在：" + tarXz;
@@ -163,19 +180,31 @@ public final class RuntimeExtractor {
             return r;
         }
         try {
+            // vc81 ④/vc82：verify 进度回调（起止行+逐块流式；t0=耗时锚）
             if (expectedSha256 != null && !expectedSha256.isEmpty()) {
-                String got = sha256File(tarXz);
+                long t0 = System.currentTimeMillis();
+                if (cb != null) cb.on("verify", "sha256 流式校验中", 0, tarXz.length(), 0);
+                String got = sha256File(tarXz, 4L << 20, tarXz.length(), cb, tick);
                 if (!got.equalsIgnoreCase(expectedSha256)) {
                     r.error = "下载文件 sha256 不匹配：expect=" + expectedSha256.substring(0, 16)
                             + "… got=" + got.substring(0, 16) + "…（下载损坏，删文件重试）";
                     return r;
                 }
+                if (cb != null) cb.on("verify", "sha256 一致（"
+                        + (System.currentTimeMillis() - t0) / 1000 + "s）",
+                        tarXz.length(), tarXz.length(), 100);
             }
             lastCbEntries = 0; // 进度节流计数器归零（与 bootstrap 同款）
+            // vc85 ③：sha256 预算提前留档——本地导入链在此把包哈希算过一遍（verify 段），
+            // 复用为 staging 续传身份锚（同包才续传；换包/换版全清重解）。
+            String packSha = (expectedSha256 != null && !expectedSha256.isEmpty())
+                    ? expectedSha256
+                    : sha256File(tarXz); // manifest 缺失的包：现场补算（代价=全包读一遍，换续传能力）
             XZInputStream xz = new XZInputStream(
                     new BufferedInputStream(new FileInputStream(tarXz), 1 << 20));
             return extractAndInstall(xz, filesDir, null,
-                    version == null || version.isEmpty() ? "unknown" : version, cb, tarXz.length());
+                    version == null || version.isEmpty() ? "unknown" : version, cb, tarXz.length(),
+                    totalEntries, tick, packSha);
         } catch (Exception e) {
             r.error = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
             return r;
@@ -183,9 +212,17 @@ public final class RuntimeExtractor {
     }
 
     /** 解包/落位/版本标记/proot 四件套（vc56 抽取共用件；xz 与 tar 由本方法收口）。
-     *  dsh 可空：gitee 通道无 DSH-Go manifest——四件套走自家 nativeLibraryDir+内置锚点。 */
+     *  dsh 可空：gitee 通道无 DSH-Go manifest——四件套走自家 nativeLibraryDir+内置锚点。
+     *  vc82：totalEntries=调用方 manifest.entries 总数（0=未知走 31603 估算），
+     *        tick=高频明细钩（extract 阶段随 entriesProcessed 逐百条回调）。
+     *  vc85 ②：解包后的换代/验收/proot 段加 tick+Progress 边界回调（12-13 K20 实测
+     *        extract 完成后账本冻结在 80%、后续阶段实际在跑——阶段切换处续写账本）。
+     *  vc85 ③：断点续传——staging 保留（身份锚=packSha256 写 marker），进程死后重启
+     *        重新导入同包时跳过已落位条目（size 对尺），不再 rmrf 全清重解。 */
     private static Result extractAndInstall(XZInputStream xz, File files, DshGoLocator.Info dsh,
-                                            String version, Progress cb, long compressedBytes) throws Exception {
+                                            String version, Progress cb, long compressedBytes,
+                                            long totalEntries, ProgressTick tick,
+                                            String packSha256) throws Exception {
         Result r = new Result();
         byte[] buf = new byte[1 << 20];
         // ---- 解包（staging 目录先写满，成功后 rootfs.old 删→rename 原子换入）----
@@ -195,10 +232,41 @@ public final class RuntimeExtractor {
         File oldDir = new File(base, "rootfs.old");
         long entries = 0;
         org.apache.commons.compress.archivers.tar.TarArchiveInputStream tar = null;
+        // ---- vc85 ③：断点续传判定。marker（base 层，不随 staging rename 进 rootfs）
+        //      记身份锚=包 sha256；sha 对上且 staging 还在 → 续传模式（保留 staging，
+        //      逐条 size 对尺跳过已完成条目）。对不上/无 sha → 全清重解（旧语义）。
+        File resumeMarker = new File(base, "rootfs.staging.import.json");
+        boolean resume = false;
         try {
+            if (resumeMarker.isFile() && staging.isDirectory()
+                    && packSha256 != null && !packSha256.isEmpty()) {
+                org.json.JSONObject mo = new org.json.JSONObject(
+                        new String(java.nio.file.Files.readAllBytes(resumeMarker.toPath()), "UTF-8"));
+                resume = packSha256.equalsIgnoreCase(mo.optString("pack_sha256", ""));
+            }
+        } catch (Throwable ignore) {
+            resume = false; // marker 坏=当无 marker，全清重解
+        }
+        if (resume) {
+            // 续传：staging 保留，marker 续用（别重写——started_ts 保留首次开始时刻）
+            if (cb != null) cb.on("extract", "断点续传：检测到上次中断的 staging（包 sha 对上），跳过已落位条目继续解包",
+                    0, totalEntries, 0);
+            if (tick != null) tick.tick("extract", 0, totalEntries, 0);
+        } else {
             rmrf(staging);
             rmrf(oldDir);
             staging.mkdirs();
+            try {
+                org.json.JSONObject mo = new org.json.JSONObject();
+                mo.put("pack_sha256", packSha256 == null ? "" : packSha256);
+                mo.put("version", version == null ? "" : version);
+                mo.put("started_ts", System.currentTimeMillis());
+                java.io.PrintStream mp = new java.io.PrintStream(new FileOutputStream(resumeMarker));
+                mp.print(mo.toString());
+                mp.close();
+            } catch (Throwable ignore) { /* marker 写不进=无续传能力，不挡主链 */ }
+        }
+        try {
             tar = new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(
                     new BufferedInputStream(xz, 1 << 20));
             org.apache.commons.compress.archivers.tar.TarArchiveEntry te;
@@ -211,6 +279,29 @@ public final class RuntimeExtractor {
                 if (te.isDirectory()) {
                     out.mkdirs();
                     continue;
+                }
+                // ---- vc85 ③：续传跳过——同包（marker 锚定）+同路径+同 size=视为已落位。
+                //      size 对尺是保守判据：半截文件长度必小于 te.getSize()，对不上就重写；
+                //      符号链接比 linkName 全等。跳过的条目照常计入 entries（进度连续）。 ----
+                if (resume) {
+                    try {
+                        if (te.isSymbolicLink()) {
+                            if (java.nio.file.Files.isSymbolicLink(out.toPath())
+                                    && te.getLinkName().equals(String.valueOf(
+                                        java.nio.file.Files.readSymbolicLink(out.toPath())))) {
+                                entries++;
+                                entriesProcessed(entries, cb, te.getName() + "（续传跳过）", totalEntries, tick);
+                                continue;
+                            }
+                            java.nio.file.Files.deleteIfExists(out.toPath());
+                        } else if (out.isFile() && out.length() == te.getSize()) {
+                            entries++;
+                            entriesProcessed(entries, cb, te.getName() + "（续传跳过）", totalEntries, tick);
+                            continue;
+                        }
+                    } catch (Throwable skipT) {
+                        // 对尺异常=当没跳过，重写该条目（FileOutputStream 截断旧内容）
+                    }
                 }
                 File parent = out.getParentFile();
                 if (parent != null) parent.mkdirs();
@@ -237,12 +328,17 @@ public final class RuntimeExtractor {
                 }
                 int mode = te.getMode() & 0777;
                 if (mode != 0) try { out.setExecutable((mode & 0111) != 0, false); } catch (Exception ignore) {}
-                entriesProcessed(entries, cb, te.getName());
+                entriesProcessed(entries, cb, te.getName(), totalEntries, tick);
             }
         } finally {
             try { tar.close(); } catch (Exception ignore) {}
             try { xz.close(); } catch (Exception ignore) {}
         }
+        // ---- vc85 ②：extract→install 阶段切换，账本续写（此前 extract 后 tick 断供，
+        //      账本冻结在 extract 终值、面板进度条假死——12-13 K20 实测病灶）----
+        if (cb != null) cb.on("install", "解包完成 " + entries + " 条，换代落位（旧环境保留 rootfs.old 可回滚）",
+                entries, totalEntries, 99);
+        if (tick != null) tick.tick("install", entries, totalEntries, 99);
         if (target.exists()) {
             // 旧 rootfs 保留为 rootfs.old（home.carry 语义：下次成功启动后由用户清理）
             if (oldDir.exists()) rmrf(oldDir);
@@ -254,6 +350,11 @@ public final class RuntimeExtractor {
         java.io.PrintStream vf = new java.io.PrintStream(new FileOutputStream(new File(base, VERSION_FILE)));
         vf.print(version);
         vf.close();
+        // vc85 ③：换代成功，续传使命完成——marker 退役（下次导入走全新链）
+        try { resumeMarker.delete(); } catch (Throwable ignore) {}
+        // ---- vc85 ②：install 段进度续写（换代完成）----
+        if (cb != null) cb.on("install", "换代落位完成（" + version + "），验收引擎依赖", entries, totalEntries, 100);
+        if (tick != null) tick.tick("install", entries, totalEntries, 100);
 
         // ---- r8 裁决③换代验收位：bin.js 在位才算换代成功；不在位=照 FAIL 处理并落
         //      .mig-pending 守卫标志（"换代后必然有依赖"成为不变量；22:51 案=换代 rename
@@ -271,12 +372,15 @@ public final class RuntimeExtractor {
         } else {
             BootLogFeed.ok("[swap-verify] 换代验收通过（bin.js ✓）");
         }
+        // ---- vc85 ②：swap-verify→proot 阶段切换，账本续写 ----
+        if (tick != null) tick.tick("verify2", entries, totalEntries, 100);
 
         // ---- proot 四件套（自家 jniLibs 为主源——v0.5.0 起四件套打进自家 APK，
         //      装包时解出到 nativeLibraryDir；DSH-Go nativeLibraryDir 兜底（gitee 通道
         //      无对方信息时仅自家源）。全过 sha256 校验，期望值=DSH-Go manifest.jniLibs
         //      权威口径，缺它时用内置锚点）----
         if (cb != null) cb.on("proot", "落位四件套", 0, 4, 0);
+        if (tick != null) tick.tick("proot", 0, 4, 0);
         File bin = new File(files, BIN_DIR);
         bin.mkdirs();
         String[] sos = {"libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"};
@@ -317,8 +421,10 @@ public final class RuntimeExtractor {
             dst.setExecutable(true, false);
             dst.setReadable(true, false);
             if (cb != null) cb.on("proot", so, i + 1, 4, (i + 1) * 100 / 4);
+            if (tick != null) tick.tick("proot", i + 1, 4, (i + 1) * 100 / 4); // vc85 ②：账本续写
         }
         if (cb != null) cb.on("done", "四件套就位", 4, 4, 100);
+        if (tick != null) tick.tick("done", 4, 4, 100); // vc85 ②：终态收账本
         r.ok = true;
         r.entries = entries;
         r.bytes = compressedBytes; // 口径=压缩流字节数（xz 文件实长/tar.xz 压缩流同锚点）
@@ -327,11 +433,40 @@ public final class RuntimeExtractor {
     }
 
     private static long lastCbEntries = 0;
-    private static void entriesProcessed(long entries, Progress cb, String name) {
-        if (cb == null) return;
+    /** vc82：extract 进度——totalEntries>0 用真分母（pct 可到 100），
+     *  =0 保持 31603 估算口径（capped 99）。tick 随回调同步走（账本节流在调用方）。 */
+    private static void entriesProcessed(long entries, Progress cb, String name,
+                                         long totalEntries, ProgressTick tick) {
+        if (cb == null && tick == null) return;
         if (entries - lastCbEntries < 100 && entries != 1) return; // 节流：每百条回调一次
         lastCbEntries = entries;
-        cb.on("extract", name, entries, 31603, (int) Math.min(99, entries * 100 / 31603));
+        long denom = totalEntries > 0 ? totalEntries : 31603;
+        int pct = (int) Math.min(totalEntries > 0 ? 100 : 99, entries * 100 / denom);
+        if (cb != null) cb.on("extract", name, entries, denom, pct);
+        if (tick != null) tick.tick("extract", entries, denom, pct);
+    }
+
+    /** vc82：带流式回调的 sha256（每 done 块回调一次 Progress/Tick——verify 阶段
+     *  真百分比；与 bootstrap() 通道 v0.5.1 的每 4MB 回调同款口径）。 */
+    private static String sha256File(File f, long cbEvery, long total,
+                                     Progress cb, ProgressTick tick) throws Exception {
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        InputStream in = new FileInputStream(f);
+        byte[] b = new byte[1 << 16];
+        long done = 0, lastCb = 0;
+        int n;
+        while ((n = in.read(b)) > 0) {
+            sha.update(b, 0, n);
+            done += n;
+            if (cbEvery > 0 && done - lastCb >= cbEvery) {
+                lastCb = done;
+                int pct = total > 0 ? (int) Math.min(99, done * 100 / total) : 0;
+                if (cb != null) cb.on("verify", "sha256 流式校验中", done, total, pct);
+                if (tick != null) tick.tick("verify", done, total, pct);
+            }
+        }
+        in.close();
+        return hex(sha.digest());
     }
 
     public static String sha256File(File f) throws Exception {

@@ -776,11 +776,19 @@ def _restart_world_app():
 
 
 def _adb_open_deeplink(url, app):
-    """start 腿主通道：adb shell am start 显式组件 + 深链 data。
-    依据：①adb 服务器与 adbd 走本机网络栈（proot 共享 127.0.0.1）；②同 rootfs
-    /root/.android/adbkey 已被 adbd 信任（adb5555 通道实测）；③显式组件 -n 不经
-    系统解析器（两 APP 同 scheme 的二义性雷区）。am start 会把 APP 带到前台——
+    """start 腿末位兜底通道（vc85 ⑩降位）：adb shell am start 显式组件 + 深链 data。
+    【vc85 降位理由（12-14 定案：重启引擎去 adb 化）】K20 rc5base 实锤：proot rootfs
+    里没有 adb 二进制，裸调 subprocess adb 直接 FileNotFoundError——穿总 except 上屏
+    成"启动失败"，把可救的重启变成假死。现役位次=第三腿，且入口先 shutil.which 预检：
+    找不到 adb 立即返回失败原因（不炸不重试），由 _restart_worker 走报错文案。
+    依据（adb 在位时）：①adb 服务器与 adbd 走本机网络栈（proot 共享 127.0.0.1）；
+    ②同 rootfs /root/.android/adbkey 已被 adbd 信任（adb5555 通道实测）；③显式组件
+    -n 不经系统解析器（两 APP 同 scheme 的二义性雷区）。am start 会把 APP 带到前台——
     重启语境可接受（用户刚在面板按了按钮，面板 WebView 就是该 APP 前台页）。"""
+    # vc85 ⑩：adb 预检——二进制不在（rc5base/minimal 镜像常态）直接短路报原因，
+    # 绝不让 FileNotFoundError 穿出去。
+    if not shutil.which("adb"):
+        return False, "adb 不可用：rootfs 内无 adb 二进制（minimal 镜像常态）——跳过 adb 腿"
     serial = "127.0.0.1:5555"
     comp = app + "/.MainActivity"
     last_err = ""
@@ -892,17 +900,48 @@ def _restart_worker():
                 f"引擎进程未在 {RESTART_STOP_TIMEOUT:.0f}s 内退出（pid={old_pid}，"
                 f"账={_engine_pid_from_ledger()}）——为防半死态已中止重启，请人工介入")
         _restart_set(phase="stopped", step="引擎已停止，交 APP 拉起链")
-        # ---- ③ start 腿：交 APP 拉起链（vc52 铁律不 spawn；主通道 adb 显式组件深链，
-        #      备通道桥 open 按包名拉起；引擎死期间本线程独立存活把流程走完）----
+        # ---- ③ start 腿（vc85 ⑩三腿制，12-14 定案：重启引擎去 adb 化；vc52 铁律
+        #      不 spawn——三腿都只是"触发 APP 拉起链"的信号，引擎由 APP start() 拉）：
+        #      ①桥通道（_bridge_open_app，已存在）：本地桥 TCP open 动词按包名拉 APP，
+        #        不依赖 adb 二进制，WebView/浏览器通吃 → 主腿；
+        #      ②前端深链：控制页 JS location.href='aiyayi://engine-start'——APP 内嵌
+        #        WebView 拦 scheme 走 handleDeepLinkIntent；仅 WebView 内有效（浏览器
+        #        场景 scheme 多半被吞），由重启页轮询 state 在 starting 段自动发；
+        #      ③adb 深链降末位兜底：入口 shutil.which('adb') 预检，rootfs 无 adb
+        #        （K20 rc5base 实锤常态）不炸不重试，直接带原因走报错文案。
+        #      引擎死期间本线程独立存活把流程走完。 ----
         app = _restart_world_app()
-        _restart_set(phase="starting", step="交 APP 拉起链（adb 显式组件深链）")
-        ok, detail = _adb_open_deeplink(ENGINE_START_DEEPLINK, app)
+        legs = []
+        _restart_set(phase="starting", step="交 APP 拉起链（①桥通道）")
+        ok, detail = _bridge_open_app(app)
+        legs.append("桥:" + ("通" if ok else detail[-60:]))
         if not ok:
-            _restart_set(step="adb 通道失败，退化桥 open(app) 通道")
-            ok, detail2 = _bridge_open_app(app)
-            detail = detail + " || " + detail2
+            _restart_set(step="①桥通道未通，②前端深链已交页面轮询（starting 段自动发）")
+            # 深链腿没有"回执"可等（发没发出去只有页面知道）；给 WebView 一段预算，
+            # 期间轮询页若发了 location.href，APP handleDeepLinkIntent 会走拉起链。
+            # 预算走完仍不通才掉 adb 兜底——WebView 场景多数在这 3s 内已送达。
+            time.sleep(3.0)
+            legs.append("深链:已交页面轮询")
+        if not ok and not _engine_http_alive():
+            _restart_set(step="①②未生效，③adb 兜底（预检 which adb）")
+            ok3, detail3 = _adb_open_deeplink(ENGINE_START_DEEPLINK, app)
+            legs.append("adb:" + ("通" if ok3 else detail3[-60:]))
+            ok = ok3
+            detail = detail3
         if not ok:
-            raise RuntimeError("start 腿失败（深链未送达 APP）: " + detail)
+            # vc85 ⑩收口：adb 缺席时深链腿可能仍在途（APP 收到 scheme 后拉引擎要几秒），
+            # 别把"正在拉起"误判成失败——给深链一个宽限窗，窗内探活恢复=成功收口。
+            grace_deadline = time.time() + 12.0
+            while time.time() < grace_deadline:
+                if _engine_http_alive():
+                    ok = True
+                    detail = "宽限窗:深链/APP链生效（" + "；".join(legs) + "）"
+                    break
+                time.sleep(0.5)
+        if not ok:
+            raise RuntimeError(
+                "start 腿失败（三腿均未送达 APP：桥/深链/adb）——" + " || ".join(legs)
+                + "。若是浏览器开的控制页：把 APP 切到前台（或进面板页）即可由深链腿接手拉起")
         _restart_set(step="拉起链已触发（" + detail[:60] + "），等引擎探活")
         # ---- ④ 探活：HTTP 应答恢复（最长 RESTART_ALIVE_TIMEOUT）----
         deadline = time.time() + RESTART_ALIVE_TIMEOUT
@@ -914,8 +953,8 @@ def _restart_worker():
             time.sleep(2.0)
         if not alive:
             raise RuntimeError(
-                f"深链已送达但引擎 {RESTART_ALIVE_TIMEOUT:.0f}s 内未恢复 HTTP 应答"
-                "（启动失败：看 APP boot_log/engine-boot.log 取证）")
+                f"拉起信号已发但引擎 {RESTART_ALIVE_TIMEOUT:.0f}s 内未恢复 HTTP 应答"
+                f"（腿次：{'；'.join(legs)}；启动失败：看 APP boot_log/engine-boot.log 取证）")
         # ---- ⑤ 成功收尾：记账新 pid（等账本刷新再读，读不到不挡 ok）----
         new_pid = None
         for _ in range(20):
@@ -3823,7 +3862,11 @@ async function impProgressTick(bl){
   if (ledger){
     if (ledger.phase === 'verify') { pct = ledger.total > 0 ? Math.min(99, Math.round(ledger.done * 100 / ledger.total)) : 0; phaseTxt = '①/③ 校验中（sha256 流式）'; }
     else if (ledger.phase === 'extract') { pct = ledger.total > 0 ? Math.min(100, Math.round(ledger.done * 100 / ledger.total)) : 0; phaseTxt = '②/③ 解包中'; }
+    // vc85 ②：extract→install 阶段切换续写账本——换代/验收段不再冻结在解包终值
+    else if (ledger.phase === 'install') { pct = 97; phaseTxt = '换代落位中'; }
+    else if (ledger.phase === 'verify2') { pct = 98; phaseTxt = '换代验收'; }
     else if (ledger.phase === 'proot') { pct = 99; phaseTxt = '③/③ proot 四件套'; }
+    else if (ledger.phase === 'done') { pct = 100; phaseTxt = '完成'; }
     else if (ledger.phase) { pct = 3; phaseTxt = ledger.phase; }
     $('impProgBar').style.width = pct + '%';
   }
@@ -3885,6 +3928,7 @@ $('btnStart').onclick = async () => {
 // 失败可见：phase=error 时 rsNote 红字显示原因，绝不永远转圈。
 let rsTimer = null;           // state 轮询定时器
 let rsActive = false;         // 重启在途标志（供 refresh() 同步置灰）
+let rsDeeplinkFired = false;  // vc85 ⑩②：本轮重启的深链腿已发过（会话级防重复）
 function rsSetNote(html, isErr){
   const el = $('rsNote');
   if (!html) { el.style.display = 'none'; el.textContent = ''; return; }
@@ -3922,6 +3966,17 @@ async function rsPoll(){
     }
     // 在途：显示 step
     rsSetNote('⏳ ' + esc(r.step || r.phase) + '…', false);
+    // vc85 ⑩②前端深链腿：重启 start 腿走三腿制（桥→前端深链→adb 兜底）。后端桥腿
+    // 未通时会停进「②前端深链」标记段等页面送深链——这里看到标记就发一次
+    // location.href='aiyayi://engine-start'（rsDeeplinkFired 会话级防重复）。
+    // APP 内嵌 WebView：shouldOverrideUrlLoading 拦下 scheme→handleDeepLinkIntent
+    // →EngineManager.start()；手机浏览器：系统弹「打开应用」选择器，点允许同样送达。
+    // 找不到处理器的浏览器：导航静默失败，轮询照跑，后端宽限窗/adb 腿兜底。
+    if (r.phase === 'starting' && String(r.step || '').indexOf('②前端深链') >= 0 && !rsDeeplinkFired){
+      rsDeeplinkFired = true;
+      try{ location.href = 'aiyayi://engine-start'; toast('已交 APP 拉起引擎（深链）'); }
+      catch(_e){ /* 深链发送失败不碍轮询 */ }
+    }
     rsTimer = setTimeout(rsPoll, 1500);
   }catch(e){
     // 轮询失败（面板自身重启中？）：不放弃，慢速重试
@@ -3943,6 +3998,7 @@ async function rsRestore(){
 }
 $('btnEngineRestart').onclick = async () => {
   $('btnEngineRestart').disabled = true;
+  rsDeeplinkFired = false; // vc85 ⑩：新一轮重启，深链腿允许再发
   try{
     const j = await jfetch('/api/engine/restart', {method:'POST'});
     rsSetNote('⏳ ' + esc((j.state && j.state.step) || '开始重启流程') + '…', false);
@@ -4858,9 +4914,41 @@ def _tts_bridge_alive():
         return False
 
 
+def _tts_pip_fallback():
+    """vc85 ⑧：TTS pip 兜底安装（极端缺包场景的保险层）。
+    场景：base 镜像的 TTS_SITE_PACKAGES 闭包（vc84 追加①）被损/被清/装了旧裁剪镜像
+    ——桥脚本在但 import edge_tts 失败，nohup 拉起即退，哨兵防抖反而把重试也吞掉。
+    本层在 bootstrap 拉起前做一次 import 探测：缺包且 pip 可用 → pip 兜底装（钉版
+    edge-tts==7.4.2，对齐 dsh-aiyayi 插件 1.31.0 PIP_PIN_VERSION）；离线/装失败只落
+    日志不挡启动（下一次 bootstrap 再试，哨兵 2min 天然限频）。零第三方依赖。"""
+    py = "/usr/local/bin/python3"
+    if not os.path.isfile(py):
+        return
+    # import 探测：包在（哪怕版本不同）就不动——绝不覆盖已有环境
+    try:
+        chk = subprocess.run([py, "-c", "import edge_tts"], capture_output=True, timeout=20)
+        if chk.returncode == 0:
+            return
+    except Exception:
+        return  # 探测都跑不了（python 坏）→ 别再折腾 pip
+    # 缺包实锤 → pip 兜底（npmmirror 时代 pypi 也常可达；失败不挡启动）
+    try:
+        r = subprocess.run([py, "-m", "pip", "install", "--quiet", "edge-tts==7.4.2"],
+                           capture_output=True, timeout=180)
+        if r.returncode == 0:
+            print("[aiyayi-launcher] TTS 兜底：edge_tts 缺包已 pip 补装（edge-tts==7.4.2）", flush=True)
+        else:
+            print("[aiyayi-launcher] TTS 兜底：pip 补装失败 rc=%s（离线？）：%s"
+                  % (r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()[-160:]),
+                  flush=True)
+    except Exception as pip_exc:
+        print("[aiyayi-launcher] TTS 兜底异常（不挡启动）: %s" % pip_exc, flush=True)
+
+
 def _tts_bridge_bootstrap():
     """幂等拉起 TTS 桥（127.0.0.1:52123）：已活→跳过；哨兵 2 分钟内→跳过（防抖）；
-    否则后台拉起（独立会话，面板退出不连带）。任何失败不挡启动。"""
+    否则先过 vc85 ⑧ pip 兜底（极端缺包补装），再后台拉起（独立会话，面板退出不连带）。
+    任何失败不挡启动。"""
     try:
         if _tts_bridge_alive():
             return
@@ -4872,6 +4960,7 @@ def _tts_bridge_bootstrap():
         if not os.path.isfile(TTS_BRIDGE_SCRIPT):
             print("[aiyayi-launcher] TTS 桥自举跳过：脚本缺失 %s" % TTS_BRIDGE_SCRIPT, flush=True)
             return
+        _tts_pip_fallback()  # vc85 ⑧：极端缺包场景保险层（包在=零动作秒过）
         with open(TTS_BRIDGE_SENTINEL, "a"):
             os.utime(TTS_BRIDGE_SENTINEL, None)
         outf = open(TTS_BRIDGE_OUT, "a", encoding="utf-8", errors="replace")
@@ -5028,6 +5117,12 @@ def run():
 
 
 if __name__ == "__main__":
+    # vc85 ⑦：TTS 桥拉起钩子（APP 侧 PanelWatchdog 副盯 52123 判死后经一次性 proot
+    # 调用：python3 launcher.py --tts-heal）。只跑 bootstrap 就退——幂等（桥活着
+    # 零动作）、哨兵防抖、脚本存在性检查全在 _tts_bridge_bootstrap 里；不进面板主链。
+    if len(sys.argv) > 1 and sys.argv[1] == "--tts-heal":
+        _tts_bridge_bootstrap()
+        sys.exit(0)
     # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
     # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。
     try:

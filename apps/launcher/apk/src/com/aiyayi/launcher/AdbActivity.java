@@ -243,14 +243,23 @@ public class AdbActivity extends Activity {
         box.setPadding(p, dp(8), p, 0);
 
         TextView guide = new TextView(this);
-        guide.setText("手机上打开 开发者选项 → 无线调试 → 使用配对码配对设备，把显示的 IP、配对端口和 6 位码填到下面（配对码 1 分钟有效，过期重取）。");
+        // vc85 ⑥：首用引导文案。两个高频卡点讲清：①填的必须是「使用配对码配对设备」
+        // 弹窗里的【当场配对端口】（每次点开都变），不是无线调试主页的主端口——
+        // 填主口必 timeout（25s 超时坑已修，但这坑本身 90% 是端口填错）；②6 位码
+        // 弹窗当着就输，1 分钟过期别攒。
+        guide.setText("首次配对三步：\n"
+                + "① 手机 开发者选项 → 无线调试 → 点「使用配对码配对设备」，会弹一个新窗口；\n"
+                + "② 填【这个新弹窗】里显示的 IP 和配对端口——注意不是无线调试主页那个端口"
+                + "（每次点开都会变，填主页端口必失败）；\n"
+                + "③ 把同一弹窗里的 6 位码当着填到下面（1 分钟有效，过期点重取再来一遍）。");
         guide.setTextColor(SUB);
         guide.setTextSize(11);
         guide.setPadding(0, 0, 0, dp(6));
         box.addView(guide);
 
         final android.widget.EditText addr = new android.widget.EditText(this);
-        addr.setHint("IP:配对端口（如 192.168.0.106:38123）");
+        // vc85 ⑥：hint 同步点题「配对端口≠主端口」
+        addr.setHint("IP:配对端口（弹窗里那个，如 192.168.0.106:38123）");
         addr.setSingleLine(true);
         final android.widget.EditText code = new android.widget.EditText(this);
         code.setHint("6 位配对码");

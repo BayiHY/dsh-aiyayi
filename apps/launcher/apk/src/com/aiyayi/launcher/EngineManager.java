@@ -1302,6 +1302,37 @@ public final class EngineManager {
     }
 
     /**
+     * vc85 ⑦：TTS 桥拉起钩子（PanelWatchdog 副盯 52123 判死后调）。
+     * 经一次性 proot 跑 rootfs 内 launcher.py --tts-heal（幂等：桥活零动作、哨兵
+     * 2min 防抖、缺包走 vc85 ⑧ pip 兜底——全在脚本内）；后台异步不阻塞看门狗线程。
+     * 铺位=GuestSetup.deployLauncher 正位 rootfs/root/workspace/aiyayi-launcher/launcher.py。
+     * @return 是否成功把钩子命令发出去（不保证桥起来；起来与否由看门狗下轮复探）
+     */
+    public static boolean runRootfsTtsHeal(Context ctx) {
+        try {
+            File script = new File(rootfsDir(ctx), "root/workspace/aiyayi-launcher/launcher.py");
+            if (!script.isFile()) return false;
+            final Context ctxF = ctx;
+            final String cmd = "/usr/local/bin/python3 "
+                    + "/root/workspace/aiyayi-launcher/launcher.py --tts-heal";
+            new Thread(new Runnable() { @Override public void run() {
+                try {
+                    ProotResult r = runInProot(ctxF, cmd, 60_000L);
+                    String tail = (r.output == null ? "" : r.output.replace("\n", " | "));
+                    if (tail.length() > 200) tail = tail.substring(tail.length() - 200);
+                    EngineLog.append(ctxF, "[vc85⑦] TTS 拉起钩子 proot rc=" + r.exitCode
+                            + (r.timedOut ? " (timeout)" : "") + " out=" + tail);
+                } catch (Throwable t) {
+                    EngineLog.append(ctxF, "[vc85⑦] TTS 拉起钩子异常: " + t.getClass().getSimpleName());
+                }
+            } }, "tts-heal").start();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
      * 在自家 rootfs 的一次性 proot 里执行 shell 命令（阻塞，可超时）。
      * @param timeoutMs 超时毫秒；超时后进程组被销毁（proot --kill-on-exit 收口）
      */

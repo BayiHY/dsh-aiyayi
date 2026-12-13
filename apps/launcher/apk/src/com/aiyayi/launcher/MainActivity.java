@@ -1717,15 +1717,25 @@ public class MainActivity extends Activity {
     }
 
     // ---- vc84 ③：导入中断尸体检测（SwipeUpClean 杀 APP 后账本残留 active=true 尸体）。
-    //      TODO(vc84+) 断点续传：解包阶段记账已落位条目数、重启后跳过已完成条目
-    //      （staging 目录保留是前提——现链 rmrf(staging) 全清重解）。本期做"检测+清理+提示"，
-    //      续传留桩：ImportResumer.checkAndClean 只复位账本不动 staging。 ----
+    //      vc85 ③ 断点续传接桩（原 TODO 注释升级为已实现）：
+    //      RuntimeExtractor.extractAndInstall 在 base 层留 rootfs.staging.import.json
+    //      身份锚（pack_sha256）——导入中 APP 被杀：staging 保留，账本尸体由本检测复位；
+    //      用户点「从本地环境包导入」重导同一包时 verify 过后按锚跳过已落位条目
+    //      （size 对尺），从断点续解；换代成功 marker 退役。换包/换版=锚不匹配=全清重解。
     private void maybeShowImportCorpseHint() {
         final String hint = ImportResumer.checkAndClean(this);
         if (hint == null) return;
+        // vc85 ③：中断于解包段且有 staging 续传锚 → 提示改口径（可续传，不白重解）
+        // rootfsDir=filesDir/runtime/rootfs → 锚在其父目录（runtime/）下
+        final boolean resumable = new java.io.File(
+                EngineManager.rootfsDir(this).getParentFile(),
+                "rootfs.staging.import.json").isFile();
+        final String shown = resumable
+                ? hint + "（检测到可续传的解包现场：重导同一包将跳过已解部分）"
+                : hint;
         bootStatus.post(new Runnable() { @Override public void run() {
             if (bootStatus != null) {
-                bootStatus.setText("⚠ " + hint);
+                bootStatus.setText("⚠ " + shown);
                 bootStatus.setTextColor(Color.parseColor("#E8B84C")); // 琥珀（vc77 引导行同款）
             }
         } });
@@ -2084,6 +2094,9 @@ public class MainActivity extends Activity {
                         if ("verify".equals(phase)) line = "①/③ 校验中（sha256 流式 " + done + "/" + total + " 字节）";
                         else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "%（已落位 " + done + " 条）· " + detail;
                         else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail + "（" + done + "/4）";
+                        // vc85 ②：换代段阶段行（解包完→rename→swap-verify→proot 之间此前黑盒）
+                        else if ("install".equals(phase)) line = "解包完成，换代落位中 · " + detail;
+                        else if ("verify2".equals(phase)) line = "换代验收（bin.js / 守卫标志）· " + detail;
                         else line = detail;
                         BootLogFeed.log("INFO", "[localpack] " + line);
                     }
