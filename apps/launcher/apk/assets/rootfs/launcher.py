@@ -977,14 +977,41 @@ def api_engine_restart_state():
     return {"ok": True, "restart": s}
 
 
+def _engine_upgrade_active():
+    """vc81 ②：引擎升级窗独占锁探活（只读，账本文件方案）。
+    数据源=APP EngineManager 升级/快修还原窗内写的 engine-upgrade-active.json
+    （落 rootfs 内 DSH_HOME=面板 proot 可读区，env-upgrade.json 同惯例；
+    APP 侧 finally 必删；进程被杀留下的死账按 mtime 超时兜底——APP 升级窗上限
+    20min，>25min 视为残留不拦，绝不永久锁死拉起）。
+    返回 True=升级中；False=空闲；None=账本读不到（不拦）。"""
+    p = "/root/.dsh-launch/engine-upgrade-active.json"
+    try:
+        st = os.stat(p)
+        if time.time() - st.st_mtime > 25 * 60:
+            return None  # 死账超时（升级窗 20min 上限已过=APP 侧没正常收锁）
+        with open(p, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        return bool(j.get("active"))
+    except Exception:
+        return None
+
+
 def api_start(self=None):
     if SELF_MODE:
         # vc45 ①→vc53：启停权交还 3091 只保留"停"；"起"回归 APP——vc53 拓扑拆分
         # （面板 proot 内 spawn 引擎=vc52 ptrace 死锁扳机，_self_engine_start 已改引导）。
         # 更新仍禁（rootfs 资产整包，npm in-place=错误手段）。
+        # vc81 ②：升级窗拉起闸——APP 侧 EngineManager.upgradeActive 在跑时拒绝引导
+        # 拉起（撞窗拉起=守卫重装旧版，npm 升级白做；面板禁用是引导、APP 拒绝是保险）。
+        # 探活判据=rc.5 起引擎 /api/upgrade_active 端点；探活失败不挡（APP 没起来时
+        # 引擎也不可能升级中——升级执行件是 APP 自己）。
         if _tcp_alive(SELF_ENGINE_PORT):
             return {"ok": False, "already_running": True, "self_mode": True,
                     "error": "自家环境引擎 3090 已在运行（无需启动）"}
+        _up = _engine_upgrade_active()
+        if _up is True:
+            return {"ok": False, "self_mode": True, "upgrade_active": True,
+                    "error": "引擎升级进行中，请勿拉起（升级完成后 APP 会自动重拉）"}
         return _self_engine_start()
     cfg = load_config()
     with START_LOCK:
@@ -1251,6 +1278,7 @@ def engine_halfdead_check():
 def api_status():
     reap_active()
     cfg = load_config()
+    _up = _engine_upgrade_active()  # vc81 ①②：锁态现查一次（True=升级中/None=账本读不到）
     return {
         "ok": True,
         "launcher": {
@@ -1265,6 +1293,8 @@ def api_status():
         "instance": instance_status(),
         "engine_watch": engine_watch_info(cfg),
         "engine_halfdead": engine_halfdead_check(),   # 件C：半死侦测（TCP通/HTTP超时×3→前端红色横幅，人工点按钮才走修复链）
+        # vc81 ①②：升级锁态透传（前端禁「启动实例」按钮+进度面板轮询的判定源）
+        "upgrade_lock": {"active": _up is True, "unknown": _up is None},
         "node_processes": list_node_processes(),
         "protected_ports": sorted(PROTECTED_PORTS),
         "protected_ports_desc": PROTECTED_PORTS_DESC,
@@ -2532,6 +2562,21 @@ def _npm_latest_compare():
                 "error": "registry 查询失败: " + str(exc)[:120]}
     node_ok = _node_satisfies(node_local, engines_node) if node_local else None
     pending, blocked = False, None
+    # vc81 ③d：实包不可读（残骸态）显性化——07:51/07:56 两连败后 /opt/dsh 下
+    # node_modules 被 rmrf 半删，package.json 读不到 → local=None → 旧口径静默
+    # upgrade_pending=false，前端把残骸当"已是最新"（李浩被误导的点）。
+    # 现在显式报"残骸态"，且这是可自愈形态（拉起链守卫 pnpm 重装 / 快修还原）。
+    local_unreadable = None
+    if not local:
+        import os as _os
+        _nm = (_shim_engine_dir() or ENGINE_DIR) + "/node_modules"
+        if _os.path.isdir(_nm):
+            local_unreadable = ("盘上实包不可读（残骸态）：%s/node_modules 在场但 "
+                                "@deepseek-ai/dsh/package.json 缺失——上轮升级 rmrf 半删/依赖未装完。"
+                                "修复：APP 拉起链守卫会自动 pnpm 重装，或深链 aiyayi://engine-rollback 快修还原"
+                                % (_shim_engine_dir() or ENGINE_DIR))
+        else:
+            local_unreadable = "盘上实包缺失（node_modules 不在场）——首次导入后依赖未装，拉起链守卫会自动安装"
     if latest and local:
         c = _semver_cmp(local, latest)
         if c is not None and c < 0:
@@ -2545,7 +2590,8 @@ def _npm_latest_compare():
             "node": node_local, "node_ok": node_ok, "upgrade_pending": pending,
             "blocked": blocked, "target": latest if pending else None,
             "deep_link": ("aiyayi://engine-npm-upgrade?version=" + latest) if pending else None,
-            "rollback": _rollback_state()}
+            "rollback": _rollback_state(),
+            "local_unreadable": local_unreadable}
 
 
 def _rollback_state():
@@ -2645,12 +2691,41 @@ def _engine_local_version():
 
 
 def _engine_compat_preflight():
-    """升级前兼容性预检：patch 文件存在性 + 引擎包内 patches 相关文件。"""
+    """升级前兼容性预检（vc81 ⑤ 语义修正：必需/可选分组）。
+    来历：李浩 08:17「无效预检显示清理一下」——旧口径 6 项全按 ✗ 红叉显示，
+    其中 4 项（speech/auth/search/phone patch）在 minimal 包下**设计性缺失**
+    （本壳引擎 --patch /opt/dsh-app/ai.patch.yml 单 overlay 取代四件，引擎源码
+    实证；minimal rootfs 本就不烤这 4 个文件），残局与全新导入显示一模一样，
+    永远亮红叉但不是故障。
+    分组判据（本批核对于 12-13，证据链见 vc81 报告 §⑤）：
+      - dsh-web.patch.yml：引擎启动 --patch 挂的 web patch（夜班台账 11：rootfs
+        出厂资产，GuestSetup/mig 重放会带）——必需项；
+      - speech/auth/search/phone 4 patch：完整机四件，本壳被 ai.patch.yml overlay
+        取代——可选项（装了才有对应能力，缺失显示灰色中性态不亮红叉）；
+      - proot-dns.mjs：dsh-go/direct DNS 修正件（NODE_OPTIONS --import 指路，
+        本壳 launcher 自身 NODE_OPTIONS 注释有它但引擎启动链未挂）——可选。
+    本函数只管数据分组；"是否允许升级"判定完全不在这里（预检本来就不拦）。"""
     checks = []
-    for f in ("/etc/dsh-app/dsh-web.patch.yml", "/opt/dsh-app/speech.patch.yml",
-              "/opt/dsh-app/auth/auth.patch.yml", "/opt/dsh-app/search.patch.yml",
-              "/opt/dsh-app/phone/phone.patch.yml", "/opt/dsh-go/direct/proot-dns.mjs"):
-        checks.append({"item": f, "ok": os.path.exists(f)})
+    # ——必需项（引擎起得来的最小资产；缺失=红字，真该修）——
+    checks.append({"item": "/etc/dsh-app/dsh-web.patch.yml",
+                   "ok": os.path.exists("/etc/dsh-app/dsh-web.patch.yml"),
+                   "required": True,
+                   "label": "引擎 web patch（启动链挂载）"})
+    # ——可选项（能力扩展件；缺失=中性态「可选·未安装」，不是故障）——
+    for f, cap in (("/opt/dsh-app/speech.patch.yml", "语音能力 patch"),
+                   ("/opt/dsh-app/auth/auth.patch.yml", "鉴权能力 patch"),
+                   ("/opt/dsh-app/search.patch.yml", "搜索能力 patch"),
+                   ("/opt/dsh-app/phone/phone.patch.yml", "手机桥能力 patch"),
+                   ("/opt/dsh-go/direct/proot-dns.mjs", "DNS 修正件（dsh-go/direct）")):
+        checks.append({"item": f, "ok": os.path.exists(f),
+                       "required": False, "label": cap})
+    # 汇总行：让用户一眼看懂"这不是坏"（必需齐+可选缺 N 的典型 minimal 形态）
+    req_missing = [c for c in checks if c["required"] and not c["ok"]]
+    opt_missing = [c for c in checks if not c["required"] and not c["ok"]]
+    if not req_missing and opt_missing:
+        checks.append({"item": "summary", "required": False, "ok": True,
+                       "label": ("核心组件齐备；%d 项扩展能力未安装（minimal 包常态，非故障）"
+                                 % len(opt_missing))})
     return checks
 
 
@@ -3377,6 +3452,13 @@ __MIG_TILE__
   <div class="kv" id="kv"></div>
   <div class="loghead" style="margin-top:10px"><span class="logmeta">自家环境拉起日志（APP 侧事件流）</span><span class="logmeta" id="bootLogCount"></span></div>
   <div class="log" id="bootLog" style="color:#33ff66;background:#0a0f0a;max-height:180px">（暂无事件——APP 内点「拉起环境」后此处实时围观）</div>
+  <div id="upProg" style="display:none;margin-top:10px;border:1px solid #2a3550;border-radius:8px;padding:10px 12px;background:#101828">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b id="upProgTitle" style="color:#5b9bd5;font-size:13px">引擎升级进行中</b>
+      <span id="upProgElapsed" style="color:#8a93a6;font-size:11px">已用时 0s</span>
+    </div>
+    <div id="upProgStages" style="margin-top:6px;font-size:12px;line-height:1.8"></div>
+  </div>
 </div>
 </div>
 
@@ -3475,12 +3557,19 @@ async function refresh(){
     $('port').textContent = inst.port ?? '—';
     $('status').textContent = running ? '● 运行中' : '○ 已停止';
     $('status').className = 'status ' + (running ? 'ok' : 'off');
-    $('btnStart').disabled = running;
+    // vc81 ②：升级窗拉起闸（UI 层）——锁在=禁「启动实例」并提示（引擎侧 upgradeActive
+    // 拒绝是保险层，这里是引导层）；锁态未知（账本读不到）不误拦。
+    const upLock = !!(s.upgrade_lock && s.upgrade_lock.active);
+    $('btnStart').disabled = running || upLock;
+    $('btnStart').textContent = upLock ? '升级中 · 禁止拉起' : '启动实例';
+    $('btnStart').title = upLock ? '引擎升级进行中（npm install 约 1-10 分钟），升级完成后 APP 自动重拉' : '';
     $('btnStop').disabled = !running;
     instRunning = running;
     // v0.5.7：自家环境拉起日志围观（APK BootLogFeed 的 jsonl 事件流）
+    let bl0 = null;
     try{
       const bl = await jfetch('/api/boot_log');
+      bl0 = bl;
       const el = $('bootLog');
       if (bl.ok && bl.events.length){
         el.textContent = bl.events.map(e=>`[${e.ts}] [${e.level}] ${e.text}`).join('\n');
@@ -3488,6 +3577,7 @@ async function refresh(){
         el.scrollTop = el.scrollHeight;
       }
     }catch(e){ /* 无日志文件时静默保持占位 */ }
+    upProgressTick(s, bl0);   // vc81 ①：升级进度面板（数据源=锁态+bootlog 阶段行）
     const bd = $('btnDsh');
     // vc37：runtime_alive=false（自家环境 3090 未拉起）时按钮文案引导先拉起环境
     const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
@@ -3532,6 +3622,52 @@ async function refreshLog(){
     $('logMeta').textContent = (j.returned ?? 0) + '/' + (j.total_lines ?? 0) + ' 行';
     $('log').scrollTop = $('log').scrollHeight;
   }catch(e){ $('logMeta').textContent = '加载失败：' + e.message; }
+}
+// ===== vc81 ①：引擎升级进度面板 =====
+// 数据源不用新造：APP 升级链本就把 [vc56]/[vc13]/[vc58] 阶段行写进 boot-log.jsonl
+// （EngineManager.upgradeEngineNpm 链），过滤升级相关行映射成阶段列表 + 各阶段耗时
+// （事件行自带 ts）；npm 内部包级进度不做（脆弱且没意义），阶段级+计时诚实够用。
+// 触发=锁态 active（/api/status upgrade_lock）；锁收（完成/回滚）后面板定格显示结果，
+// 用户关面板或下次刷新即复位。
+const UP_STAGE_PAT = /(引擎 npm 升级开始|\[vc58\] 升级暂停窗开启|\[vc13\] 面板 proot 已隔离|停引擎|\[vc58\] 孤儿清理|\[vc13\] 开窗前收尸检查|\[vc13\] 残留备份|\[vc13\] .+换目录完成|npm install @deepseek-ai\/dsh|版本校验失败|npm install 后版本校验|\[vc56\] 引擎 npm 升级完成|\[vc56\] 升级失败，自动回滚|\[vc56\] 已回滚|\[vc56\] 回滚 rename 失败|引擎升级失败)/;
+function upProgressTick(s, bl){
+  const box = $('upProg'); if (!box) return;
+  const lockOn = !!(s && s.upgrade_lock && s.upgrade_lock.active);
+  const events = (bl && bl.ok && bl.events) || [];
+  // 会话边界：取最后一条 "=== session" 分隔行之后的阶段行（resetSession 追加式分隔）
+  let startIdx = 0;
+  for (let i = 0; i < events.length; i++){
+    if ((events[i].text || '').indexOf('=== session') >= 0 || events[i].t === 'init') startIdx = i;
+  }
+  const stageLines = events.filter((e, i) => i >= startIdx && UP_STAGE_PAT.test(e.text || ''));
+  const show = lockOn;   // vc81 ①收口：只由锁态驱动（完成/失败结果在 ekNote 与 bootlog 常驻，不重复占卡）
+  if (!lockOn){ box.style.display = 'none'; return; }
+  box.style.display = '';
+  $('upProgTitle').textContent = '引擎升级进行中（升级窗内请勿拉起/重启）';
+  const nowMs = Date.now();
+  // 总计时：用第一条阶段行的 ts 起算（boot-log ts 是 HH:mm:ss.SSS 本地时区）
+  let html = '';
+  if (stageLines.length){
+    const t0 = stageLines[0].ts || '';
+    const secs = (() => {
+      try{
+        const m = t0.match(/(\d{2}):(\d{2}):(\d{2})/);
+        if (!m) return 0;
+        const ev = new Date(); ev.setHours(+m[1], +m[2], +m[3], 0);
+        return Math.max(0, Math.round((nowMs - ev.getTime()) / 1000));
+      }catch(e){ return 0; }
+    })();
+    $('upProgElapsed').textContent = '已用时 ' + secs + 's（自阶段 1 起）';
+    html = stageLines.map(e => {
+      const lv = e.level || 'INFO';
+      const col = lv === 'OK' ? '#4ade80' : lv === 'FAIL' ? '#ff6b6b' : '#9fb3c8';
+      return '<div style="color:' + col + '">[' + esc(e.ts || '') + '] [' + esc(lv) + '] ' + esc(e.text || '') + '</div>';
+    }).join('');
+  } else {
+    $('upProgElapsed').textContent = '…';
+    html = '<div style="color:#9fb3c8">升级链已启动（阶段行尚未写入 boot-log，约 1-2s 后出现）</div>';
+  }
+  $('upProgStages').innerHTML = html;
 }
 async function act(url){
   $('btnStart').disabled = true; $('btnStop').disabled = true;
@@ -3990,10 +4126,19 @@ function ekRender(s){
       ? (p.npm.blocked ? ('最新 ' + p.npm.latest + '（被 node 门槛拦：' + p.npm.blocked + '）')
          : (p.npm.upgrade_pending ? ('可升级 ' + p.npm.local + ' → ' + p.npm.latest) : '已是最新 ' + (p.npm.latest || p.npm.local || '未知')))
       : ('对比失败: ' + (p.npm.error || '未知'))]);
+  // vc81 ③d：实包不可读（残骸态）显性化——不再静默"已是最新"
+  if(p.npm && p.npm.local_unreadable) rows.push(['⚠ 实包状态', p.npm.local_unreadable]);
   if(p.gitee) rows.push(['整包升级源', p.gitee.available
       ? ('gitee 资产 v' + p.gitee.version + '（' + (p.gitee.size/1048576).toFixed(0) + ' MB）待下载部署')
       : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
-  if(p.compat) p.compat.forEach(c => rows.push([c.ok ? '✓ 预检' : '✗ 预检', c.item]));
+  // vc81 ⑤：预检分组渲染——必需缺=红叉「必需·缺失」；可选缺=灰「可选·未安装」；
+  // 已装=「✓ 已安装」；汇总行（label 即文案）原样展示
+  if(p.compat) p.compat.forEach(c => {
+    if (c.item === 'summary'){ rows.push(['资产体检', c.label]); return; }
+    if (c.ok){ rows.push(['✓ 预检', (c.label || c.item) + (c.required ? '' : '（已安装）')]); return; }
+    rows.push([c.required ? '✗ 必需·缺失' : '可选·未安装',
+               (c.label || c.item) + (c.required ? '（影响升级/启动，需处理）' : '（本机能力形态如此，非故障）')]);
+  });
   if(selfMode) rows.push(['更新方式', '引擎=官方 npm registry 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
   $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';

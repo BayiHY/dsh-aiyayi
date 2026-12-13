@@ -1953,9 +1953,12 @@ public class MainActivity extends Activity {
                 RuntimeExtractor.Progress cb = new RuntimeExtractor.Progress() {
                     @Override public void on(String phase, String detail, long done, long total, int pct) {
                         final String line;
-                        if ("verify".equals(phase)) line = "①/③ 校验中 " + pct + "%（sha256 流式）";
-                        else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "% · " + detail;
-                        else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail;
+                        // vc81 ④：本地导入进度落地——verify（sha256 流式）/extract（条目数）/
+                        // proot（四件套）逐阶段回调进 boot_log（此前 verify 阶段零回调，
+                        // 全程黑盒=李浩 08:08 报障根因）；ts 字段自带耗时锚点。
+                        if ("verify".equals(phase)) line = "①/③ 校验中 " + pct + "%（sha256 流式" + detail + "）";
+                        else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "%（已落位 " + done + " 条）· " + detail;
+                        else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail + "（" + done + "/4）";
                         else line = detail;
                         BootLogFeed.log("INFO", "[localpack] " + line);
                     }
@@ -1965,7 +1968,9 @@ public class MainActivity extends Activity {
                 if (!r.ok) throw new Exception("导入解包失败：" + r.error);
                 BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
                 MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version), "localpack:" + src.tar.getName());
-                BootLogFeed.stage("重拉引擎（token 预算 180s）");
+                // vc81 ④：装依赖阶段显性化——minimal 包首次拉起守卫 pnpm 现场装（约 1-2 分钟），
+                // 此前这段只有黑盒等待；boot_log 里 [mig] RAW 行滚动即装依赖进行中。
+                BootLogFeed.stage("重拉引擎（首次拉起守卫现场装依赖 pnpm，约 1-2 分钟）");
                 EngineManager.start(MainActivity.this,
                         EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                 EngineLog.append(MainActivity.this, "[localpack] 导入完成 version=" + r.version);
@@ -2114,6 +2119,83 @@ public class MainActivity extends Activity {
         setContentView(root);
         mWebView.loadUrl(url);
         if (!isPanel) showEngineBanner("管理页未就绪，已进入引擎界面（管理页修复中）");
+        showWebViewVersionGuide(); // vc81 ⑥：WebView 过旧引导（只引导不拦截，达标零打扰）
+    }
+
+    // ==================== vc81 ⑥：WebView 版本检测与引导（白屏根因预防） ====================
+    // 背景（李浩 12-13 定案）：目标机白屏根因=系统 WebView 83/Chrome 91 过旧，rc.5 前端
+    // 需 119+（Promise.withResolvers 等）——任何 rc 版都白屏，用户对空白页毫无头绪。
+    // 检测：WebView.getCurrentWebViewPackage()（API 26+，本壳 minSdk=26 免闸）——
+    // 它返回的正是本壳 WebView 实际用的内核包（ROM 换内核/独立 WebView 都照实回），
+    // 不需要再查 Chrome（壳里用的是系统 WebView，不是外部浏览器）。
+    // 语义：只引导不拦截（用户想试就试）；拿不到版本（部分 ROM 返回 null）静默跳过不误报。
+    /** 引擎对话页需要的前端特性最低 WebView 大版本（rc.5 用 Promise.withResolvers=Chrome 119）。 */
+    private static final int MIN_WEBVIEW_MAJOR = 119;
+
+    /** WebView 大版本解析（versionName 首段数字；解析不了=-1）。 */
+    private static int webviewMajor(String versionName) {
+        try {
+            if (versionName == null) return -1;
+            String head = versionName.split("[.\\s]")[0];
+            return Integer.parseInt(head);
+        } catch (Throwable t) { return -1; }
+    }
+
+    /** 当前 WebView 内核版本名（getCurrentWebViewPackage 优先，PM 查双包名兜底；null=拿不到）。 */
+    private static String currentWebViewVersion(android.content.Context ctx) {
+        try { // API 26+ 主判据：壳实际挂载的 WebView 包
+            // 反射取 android.webkit.WebViewPackageInfo：android-all-14 编译表缺该符号
+            //（API 26 新增类），实机运行时 WebView.getCurrentWebViewPackage() 正常返回。
+            Object p = android.webkit.WebView.class.getMethod("getCurrentWebViewPackage").invoke(null);
+            if (p != null) {
+                Object v = p.getClass().getMethod("getVersionName").invoke(p);
+                if (v instanceof String && !((String) v).isEmpty()) return (String) v;
+            }
+        } catch (Throwable ignore) {}
+        try { // 兜底：PM 直查两个传统 WebView 包名（部分 ROM getCurrentWebViewPackage 返回 null）
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            for (String pkg : new String[]{"com.google.android.webview", "com.android.webview"}) {
+                try {
+                    String v = pm.getPackageInfo(pkg, 0).versionName;
+                    if (v != null && !v.isEmpty()) return v;
+                } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    /** 过旧引导卡（琥珀色，base 包引导同风格；单实例，点此关闭）。 */
+    private void showWebViewVersionGuide() {
+        try {
+            String ver = currentWebViewVersion(this);
+            if (ver == null) return;                 // 拿不到版本：静默跳过（极端 ROM 兜底，不误报）
+            int major = webviewMajor(ver);
+            if (major < 0 || major >= MIN_WEBVIEW_MAJOR) return; // 达标/解析不了：零打扰
+            final String msg = "检测到系统 WebView " + ver + " 过旧，对话页需要 " + MIN_WEBVIEW_MAJOR
+                    + "+。请到 应用商店/系统设置 更新「Android System WebView」后重试。（点此关闭）";
+            android.view.ViewGroup content = findViewById(android.R.id.content);
+            if (webviewGuide != null && webviewGuide.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) webviewGuide.getParent()).removeView(webviewGuide); // 单实例
+            }
+            android.widget.TextView guide = new android.widget.TextView(this);
+            guide.setText(msg);
+            guide.setTextColor(Color.parseColor("#E8B84C"));          // 琥珀（base 包引导同风格）
+            guide.setBackgroundColor(Color.parseColor("#2A2410"));    // 深琥珀底
+            guide.setTextSize(12);
+            guide.setPadding(dp(12), dp(8), dp(12), dp(8));
+            guide.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
+                if (webviewGuide != null && webviewGuide.getParent() instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) webviewGuide.getParent()).removeView(webviewGuide);
+                    webviewGuide = null;
+                }
+            } });
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM); // 页底不打断顶部状态
+            content.addView(guide, lp);
+            webviewGuide = guide;
+            EngineLog.append(this, "[vc81] WebView 过旧引导：" + ver + "（需 " + MIN_WEBVIEW_MAJOR + "+）");
+        } catch (Throwable ignore) { } // 引导失败绝不挡进入面板
     }
 
     /** vc42 ③：回落页顶部提示条（WebView 层上叠一条，不打断使用）。
@@ -2258,6 +2340,7 @@ public class MainActivity extends Activity {
     // 展示满 3s 后才允许恢复收口，保底可读）；②8s 超时自收；③点横幅手动收 +
     // 新横幅顶掉旧横幅（不再叠加）。
     private android.widget.TextView engineBanner;
+    private android.widget.TextView webviewGuide;   // vc81 ⑥：WebView 过旧引导卡（单实例）
     private long engineBannerShownAt = 0;
     private final Runnable engineBannerTick = new Runnable() { @Override public void run() {
         android.view.ViewGroup content = findViewById(android.R.id.content);

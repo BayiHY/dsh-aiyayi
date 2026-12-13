@@ -141,10 +141,20 @@ public final class EngineManager {
     }
     /** 拉起前清自家 uid 的孤儿 proot（经 ps 扫描，kill 只对自家 uid 的 libproot）。 */
     private static void reapOrphanProots(Context ctx) {
+        reapOrphanProots(ctx, false);
+    }
+
+    /**
+     * vc81 ③a：带暂停窗旁路位的清扫。bypassPause=true 仅升级链内部用——
+     * 升级暂停窗对拉起链是「保护 npm 升级 proot 不被误杀」，但升级链自己收尸前
+     * 恰恰需要清掉*其它*真孤儿（上轮撞窗留下的 proot 残留攥着 node_modules 句柄）；
+     * npm 升级 proot 此时还没起（install 在收尸+rename 之后），无误杀窗口。
+     */
+    private static void reapOrphanProots(Context ctx, boolean bypassPause) {
         // vc58 ①：升级暂停窗内绝不扫杀——npm 升级 proot 也是自家 uid 的"合法现役"，
         // 误杀=vc57 备份挪走后没人装回来。时间窗豁免：宁漏一个真孤儿（下轮拉起再收），
-        // 绝不误杀升级现场。
-        if (System.currentTimeMillis() < UPGRADE_PAUSE_UNTIL) {
+        // 绝不误杀升级现场。（vc81 ③a：升级链收尸前的清扫显式 bypass，见上注。）
+        if (!bypassPause && System.currentTimeMillis() < UPGRADE_PAUSE_UNTIL) {
             EngineLog.append(ctx, "[vc58] 孤儿清理跳过（升级暂停窗内）");
             return;
         }
@@ -336,6 +346,14 @@ public final class EngineManager {
     /** 拉起引擎（阻塞至 token 捕获 + 端口连通，或超时失败）。回调均在调用线程。 */
     public static synchronized String start(Context ctx, File rootfs, File filesDir) throws Exception {
         if (running) return token;
+        // vc81 ②：升级窗独占闸——升级进行中拒绝拉起（撞窗拉起会触发守卫 pnpm 重装
+        // 旧版，npm 升级白做=vc79/vc80 诊断实锤故障模式）。UI 禁用是引导、这里是保险。
+        if (upgradeActive) {
+            String m = upgradeBusyMessage();
+            EngineLog.append(ctx, "[vc81] 拉起拒绝（升级窗独占锁在）：" + m);
+            BootLogFeed.fail("[vc81] " + m);
+            throw new Exception(m);
+        }
         // v0.5.5 孤儿接管：proot/node 还活着（3090 可达）但本进程 statics 已清（覆盖装/
         // 闪退重启）——prefs 里有 token 就直接恢复，绝不重复拉起（会撞端口/杀孤儿的坑）。
         {
@@ -1494,8 +1512,17 @@ public final class EngineManager {
      *   backup无+nm目录=干净（常态）；backup在=上轮失败孤儿，rmrfChecked 清（逐字报错）；
      *   nm半残=报警照走（rename 换入即修复）；双目录同在=最危险（rename 必 EEXIST），
      *   rmrfChecked 备份清场后照走。
+     *
+     * vc81 ③c【失败语义变更】：残留备份删不掉时不再直接拒绝升级——先试
+     * 「换名复用」（rename 成 node_modules.vc56-backup-<ts>，同目录原子 rename
+     * 成功率高：23:46:47 实证过），换名后旧备份降级为"陈年底档"，本轮升级照跑；
+     * 换名也失败（真的连 rename 都被拒）才抛错拒绝。rmrfChecked 报错但目录实际
+     * 消失（exists=false）的形态也放行（Os.unlink 兜底删掉=目的达成）。
+     *
+     * @return 0=清干净/无残留；1=删不掉但已换名复用（降级放行，语义见上）
+     * @throws Exception 删不掉且换名也失败（真拦——万不得已才走这条）
      */
-    private static void preUpgradeSweep(Context ctx, File nm, File backup) throws Exception {
+    private static int preUpgradeSweep(Context ctx, File nm, File backup) throws Exception {
         boolean nmDir = nm.isDirectory();
         boolean nmExist = nm.exists();
         boolean bkDir = backup.isDirectory();
@@ -1507,18 +1534,41 @@ public final class EngineManager {
         }
         if (bkExist) {
             BootLogFeed.stage("[vc13] 残留备份收尸 node_modules.vc56-backup（rmrfChecked 逐字报错）");
+            String failDetail = null;
             try {
-                RuntimeExtractor.rmrf(backup);
+                RuntimeExtractor.rmrfChecked(backup);
             } catch (Throwable t) {
-                throw new Exception("[vc13] 残留备份收尸失败：" + t.getClass().getSimpleName()
-                        + ": " + t.getMessage() + " —— 上轮进程句柄可能仍占，人工处理 " + backup.getAbsolutePath());
+                // vc81 ③b：rmrfChecked 逐字报错（errno+首个失败路径）——留作换名兜底的判据文案
+                failDetail = (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
             }
-            if (backup.exists()) {
-                throw new Exception("[vc13] 残留备份 rmrf 后仍在（delete 全静默失败，多见句柄占用/SELinux）——拒绝继续 "
-                        + backup.getAbsolutePath());
+            if (failDetail == null && !backup.exists()) {
+                BootLogFeed.ok("[vc13] 残留备份已清（rmrfChecked 过，932M 级占坑归还）");
+                return 0;
             }
-            BootLogFeed.ok("[vc13] 残留备份已清（rmrfChecked 过，932M 级占坑归还）");
+            // rmrf 后目录已不在（Os.unlink 兜底删掉）也算清干净——目的达成即放行
+            if (!backup.exists()) {
+                BootLogFeed.ok("[vc13] 残留备份已清（rmrf 有失败点但目录已不在——Os.unlink 兜底生效）");
+                return 0;
+            }
+            // vc81 ③c：删不掉 → 换名复用（同目录原子 rename；换名成功=本轮升级照跑，
+            // 旧备份降级为陈年底档 node_modules.vc56-backup-<ts>）
+            String ts = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            File renamed = new File(backup.getParentFile(), backup.getName() + "-" + ts);
+            try {
+                java.nio.file.Files.move(backup.toPath(), renamed.toPath());
+                BootLogFeed.log("WARN", "[vc13] 残留备份删不掉（" + failDetail + "）——已换名复用："
+                        + renamed.getName() + "（本轮升级照跑；该旧备份是上轮失败陈档，"
+                        + "本轮 npm install 成功后不再清理它，需要可人工取回）");
+                EngineLog.append(ctx, "[vc13] 残留备份换名复用成功：" + renamed.getAbsolutePath());
+                return 1;
+            } catch (Throwable mv) {
+                String mvd = (mv.getMessage() == null ? mv.getClass().getSimpleName() : mv.getMessage());
+                throw new Exception("[vc13] 残留备份 rmrf 失败（" + failDetail + "）且换名也失败（"
+                        + mvd + "）——拒绝继续（真拦：删不掉且换不走）" + backup.getAbsolutePath());
+            }
         }
+        return 0;
     }
 
     /**
@@ -1553,10 +1603,11 @@ public final class EngineManager {
                 BootLogFeed.log("WARN", "[1.0-staging-sweep] 半残（存在但非目录）——清之");
             }
             try {
-                RuntimeExtractor.rmrf(root);
+                // vc81 ③b：rmrfChecked 逐字报错（errno+失败路径）
+                RuntimeExtractor.rmrfChecked(root);
             } catch (Throwable t) {
-                throw new IllegalStateException("[1.0-staging-sweep] 收尸失败：" + t.getClass().getSimpleName()
-                        + ": " + t.getMessage() + " —— 上轮事务残局，人工处理 " + root.getAbsolutePath());
+                throw new IllegalStateException("[1.0-staging-sweep] 收尸失败：" + t.getMessage()
+                        + " —— 上轮事务残局，人工处理 " + root.getAbsolutePath());
             }
             if (root.exists()) {
                 throw new IllegalStateException("[1.0-staging-sweep] rmrf 后仍在（delete 全静默失败，多见句柄占用/SELinux）"
@@ -1642,8 +1693,12 @@ public final class EngineManager {
     /**
      * vc13 fix9：npm in-place 升级/还原公共链——"四件套换目录"单点实现。
      * 调用前提：升级暂停窗已由外层（upgradeEngineNpm/rollbackNodeModules）开好。
-     * 顺序（r11 第八场验尸修订+本批四刀）：②面板隔离 → ④开窗前收尸 → [①停引擎]
-     * → ①+③ rename with errno+退避（forward=备份向，reverse=还原向）。
+     * 顺序（vc81 ③a 重排，依据 vc80 诊断报告 §五：引擎活着时删 node_modules=句柄占用
+     * 头号嫌疑；07:56 实锤引擎已死仍删不掉=另有占用源，proot 孤儿/看门狗链是候选——
+     * 故停引擎后再补一轮孤儿清扫）：
+     *   ②面板隔离 → ①停引擎（提前——旧序在收尸后） → ⑤reapOrphanProots（新补，
+     *     清攥着 node_modules 句柄的 proot 残留；升级暂停窗内本方法自带豁免，
+     *     故显式 bypassPause=true 才清得动） → ④收尸 → ①+③ rename（errno+退避）。
      * 任意 rename 失败的异常消息直接含 errno 数值+路径（①的使命：下次再败，
      * 一行日志定罪，不再盲修）。
      *
@@ -1654,13 +1709,17 @@ public final class EngineManager {
                                        String tag, boolean forward, boolean stopEngineFirst) throws Exception {
         // ②升级窗隔离（3091 面板 proot=同 uid 句柄最大嫌疑）
         quarantinePanelForUpgrade(ctx);
-        // ④开窗前收尸（残留备份+半残检查，逐字日志）
-        preUpgradeSweep(ctx, nm, backup);
+        // ①停引擎提前（vc81 ③a：先杀持句柄的大头，再动目录树）
         if (stopEngineFirst && isRunning()) {
-            BootLogFeed.stage("停引擎（npm 升级前置）");
+            BootLogFeed.stage("停引擎（npm 升级前置，vc81 提前到收尸之前）");
             stop(ctx);
             try { Thread.sleep(1500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
         }
+        // ⑤孤儿清扫（vc81 ③a 新补：升级暂停窗内 reapOrphanProots 自带豁免，
+        //   这里显式带 bypassPause 才清得动 npm 升级现场外的真孤儿）
+        reapOrphanProots(ctx, true);
+        // ④开窗前收尸（残留备份+半残检查，逐字日志）
+        preUpgradeSweep(ctx, nm, backup);
         File src = forward ? nm : backup;
         File dst = forward ? backup : nm;
         String desc = forward ? "node_modules → node_modules.vc56-backup（备份向）"
@@ -1687,6 +1746,18 @@ public final class EngineManager {
     // 时间窗是全链互斥的粗护栏（升级时本就不该并发拉起，UI 侧另有 envUpgrading 挡）。
     static volatile long UPGRADE_PAUSE_UNTIL = 0L;   // >0=窗口内（epoch ms），0=常态
 
+    // ==================== vc81 ②：升级窗独占锁（拉起闸） ====================
+    // 治「升级窗内拉起→守卫重装 rc.1→升级白做」实锤故障模式（vc79 诊断 §一④：
+    // 23:47 用户撞窗拉起把 npm 升级打断；vc80 诊断 §一#1 同案复犯）。
+    // UI 禁用（面板侧 api_start 闸）是引导、引擎侧本标志拒绝是保险——两层都有。
+    // volatile：升级线程写、拉起线程读；finally 必复位（与 UPGRADE_PAUSE_UNTIL 同点）。
+    public static volatile boolean upgradeActive = false;
+
+    /** vc81 ②：升级窗内拉起拒绝话术（三处拉起入口共用，文案一致）。 */
+    public static String upgradeBusyMessage() {
+        return "引擎升级进行中，请勿拉起（npm install 全程约 1-10 分钟）——升级完成后会自动重拉";
+    }
+
     public static void upgradeEngineNpm(Context ctx, File rootfs, String target) throws Exception {
         File engineDir = new File(rootfs, "opt/dsh");
         File nm = new File(engineDir, "node_modules");
@@ -1696,11 +1767,16 @@ public final class EngineManager {
         if (!engineDir.isDirectory() || !new File(engineDir, "package.json").isFile()) {
             throw new Exception("引擎目录异常（/opt/dsh 无 package.json）——rootfs 资产不完整，拒绝升级");
         }
+        // vc81 ②：升级独占锁开（内存标志挡 APP 侧拉起链 + rootfs 账本挡面板 /api/start）
+        upgradeActive = true;
+        writeUpgradeLockLedger(ctx, target);
         // vc58 ①：开窗（20min 兜底 > npm 600s 超时；成败 finally 都收窗）
         UPGRADE_PAUSE_UNTIL = System.currentTimeMillis() + 20 * 60_000L;
         EngineLog.append(ctx, "[vc58] 升级暂停窗开启（拉起前孤儿清理豁免，20min 兜底）");
         try {
-            // vc13 ②④：面板隔离+收尸 → 停引擎 → 备份向 rename（errno+退避）
+            // vc81 ③a：四件套顺序重排——停引擎提前到收尸之前（旧序：面板隔离→收尸→停引擎，
+            // 引擎活着时删 node_modules=句柄占用头号嫌疑；新序：面板隔离→停引擎→孤儿清扫→收尸→rename）。
+            // vc13 ①+③：备份向 rename（errno+退避）在 upgradeInPlace 内部完成。
             upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
             // ③ 一次性 proot 跑 npm install（定版，npmmirror 源——手机直连国内镜像）
             BootLogFeed.stage("npm install @deepseek-ai/dsh@" + target + "（一次性 proot）");
@@ -1743,8 +1819,39 @@ public final class EngineManager {
             throw e;
         } finally {
             UPGRADE_PAUSE_UNTIL = 0L;
+            upgradeActive = false; // vc81 ②：独占锁收（成败都收，与暂停窗同点）
+            deleteUpgradeLockLedger(ctx);
             EngineLog.append(ctx, "[vc58] 升级暂停窗关闭（孤儿清理恢复常态）");
         }
+    }
+
+    // ==================== vc81 ②：升级锁账本（面板拉起闸数据源） ====================
+    // 落 rootfs 内 DSH_HOME（面板 proot 经 panel-ledger bind 可读，env-version.json
+    // 同区同惯例）。面板 /api/start SELF_MODE 分支读它：active=true 且 mtime 未超时
+    // → 拒绝引导拉起。finally 必删；APP 被杀的残账按 25min mtime 超时自愈（20min 窗上限+5min 余量）。
+    private static void writeUpgradeLockLedger(Context ctx, String target) {
+        try {
+            File home = new File(ctx.getFilesDir(), "runtime/rootfs/root/.dsh-launch");
+            if (home.isDirectory() || home.mkdirs()) {
+                org.json.JSONObject o = new org.json.JSONObject();
+                try {
+                    o.put("active", true);
+                    o.put("kind", "npm-upgrade");
+                    o.put("target", target == null ? "" : target);
+                    o.put("ts", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                            .format(new java.util.Date()));
+                } catch (Exception ignore) {}
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(home, "engine-upgrade-active.json"));
+                fo.write(o.toString().getBytes("UTF-8"));
+                fo.close();
+            }
+        } catch (Throwable ignore) {} // 账本失败不挡升级（内存标志仍是主闸）
+    }
+
+    private static void deleteUpgradeLockLedger(Context ctx) {
+        try {
+            new File(ctx.getFilesDir(), "runtime/rootfs/root/.dsh-launch/engine-upgrade-active.json").delete();
+        } catch (Throwable ignore) {}
     }
 
     /**
@@ -1757,13 +1864,14 @@ public final class EngineManager {
         if (nm.exists()) {
             BootLogFeed.stage("[vc13] 回滚清位：移除半装 node_modules 残骸（rmrfChecked）");
             try {
-                RuntimeExtractor.rmrf(nm);
+                // vc81 ③b：rmrfChecked 逐字报错（errno+失败路径），不再"全静默失败"黑洞
+                RuntimeExtractor.rmrfChecked(nm);
             } catch (Throwable t) {
-                throw new Exception("[vc13] node_modules 清位失败：" + t.getClass().getSimpleName()
-                        + ": " + t.getMessage() + " —— " + nm.getAbsolutePath());
+                throw new Exception("[vc13] node_modules 清位失败：" + t.getMessage()
+                        + " —— " + nm.getAbsolutePath());
             }
             if (nm.exists()) {
-                throw new Exception("[vc13] node_modules 清位后仍在（delete 全静默失败，多见句柄占用/SELinux）——拒绝继续 "
+                throw new Exception("[vc13] node_modules 清位后仍在（rmrfChecked 已过但目录在场，多见句柄占用/SELinux）——拒绝继续 "
                         + nm.getAbsolutePath());
             }
             BootLogFeed.ok("[vc13] 半装残骸已清位");
@@ -1805,8 +1913,11 @@ public final class EngineManager {
             EngineLog.append(ctx, "[vc58] 备份与 node_modules 皆缺——资产残缺，需整包重解包（aiyayi://env-upgrade）");
             return false;
         }
-        // vc13 fix9：还原向也走四件套链（开暂停窗→面板隔离→①errno+③退避 rename；
+        // vc13 fix9：还原向也走四件套链（开暂停窗→面板隔离→停引擎→rmrfChecked 清位→rename；
         // 收尸方向=rollbackSwap：nm 残骸清位、backup 是还原源绝不动）。
+        // vc81 ②：快修还原也占独占锁（还原窗内同样不该并发拉起；账本 kind=rollback）。
+        upgradeActive = true;
+        writeUpgradeLockLedger(ctx, "rollback");
         UPGRADE_PAUSE_UNTIL = System.currentTimeMillis() + 20 * 60_000L;
         EngineLog.append(ctx, "[vc58] 升级暂停窗开启（快修还原向，20min 兜底）");
         try {
@@ -1818,6 +1929,8 @@ public final class EngineManager {
                 stop(ctx);
                 try { Thread.sleep(1500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             }
+            // vc81 ③a：还原向同样先清孤儿再动目录（npm 升级 proot 此时未起，无误杀窗口）
+            reapOrphanProots(ctx, true);
             rollbackSwap(ctx, nm, backup);
         } catch (Exception e) {
             String d = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
@@ -1826,6 +1939,8 @@ public final class EngineManager {
             return false;
         } finally {
             UPGRADE_PAUSE_UNTIL = 0L;
+            upgradeActive = false; // vc81 ②：独占锁收（与暂停窗同点）
+            deleteUpgradeLockLedger(ctx);
             EngineLog.append(ctx, "[vc58] 升级暂停窗关闭（快修还原向，孤儿清理恢复常态）");
         }
         EngineLog.append(ctx, "[vc58] node_modules 已还原（引擎回旧版起活，账本不动）");

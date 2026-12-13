@@ -163,13 +163,21 @@ public final class RuntimeExtractor {
             return r;
         }
         try {
+            // ---- vc81 ④：阶段① sha256 校验（进度回调——李浩 08:08 报"导入全程无进度"：
+            //      本地导入此前 verify 阶段零回调，UI 黑盒到解包才开始动）----
+            if (cb != null && expectedSha256 != null && !expectedSha256.isEmpty()) {
+                cb.on("verify", "sha256 流式校验中", 0, tarXz.length(), 0);
+            }
             if (expectedSha256 != null && !expectedSha256.isEmpty()) {
+                long t0 = System.currentTimeMillis();
                 String got = sha256File(tarXz);
                 if (!got.equalsIgnoreCase(expectedSha256)) {
                     r.error = "下载文件 sha256 不匹配：expect=" + expectedSha256.substring(0, 16)
                             + "… got=" + got.substring(0, 16) + "…（下载损坏，删文件重试）";
                     return r;
                 }
+                if (cb != null) cb.on("verify", "sha256 一致",
+                        tarXz.length(), tarXz.length(), 100); // 实测耗时由 UI 侧计时器补
             }
             lastCbEntries = 0; // 进度节流计数器归零（与 bootstrap 同款）
             XZInputStream xz = new XZInputStream(
@@ -354,12 +362,87 @@ public final class RuntimeExtractor {
         in.close();
     }
 
-    /** 深删（限自家 filesDir 内使用）。 */
-    public static void rmrf(File f) {
+    /**
+     * 深删结果（vc81 ③b）：rmrf 不再全静默——失败路径逐个记录，供 rmrfChecked/收尸链
+     * 逐字报错用（delete 全静默是 07:51/07:56 升级两连败的取证黑洞，诊断报告 §五）。
+     */
+    public static final class RmrfReport {
+        public final java.util.List<String> failures = new java.util.ArrayList<>();
+        public boolean ok() { return failures.isEmpty(); }
+    }
+
+    /**
+     * 深删（vc81 ③b：带失败清单）。①逐 child 递归（删得掉就删，绝不再整体静默）；
+     * ②File.delete 返回 false 时用 android.system.Os.unlink 取 errno（EACCES/EBUSY/EPERM
+     * 直接透出——Java 层无 errno，Os 层 ErrnoException 有）；③单点失败不中断整树
+     * （能删多少删多少），失败路径原样带回调用方定夺。
+     * ★行为兼容注：旧版 rmrf 永不抛错；本版同样不抛（异常全部吞进 failures），
+     * 调用方想强校验用 rmrfChecked。
+     */
+    public static RmrfReport rmrfReport(File f) {
+        RmrfReport rep = new RmrfReport();
+        rmrfInto(f, rep);
+        return rep;
+    }
+
+    private static void rmrfInto(File f, RmrfReport rep) {
         if (f == null || !f.exists()) return;
         File[] kids = f.listFiles();
-        if (kids != null) for (File k : kids) rmrf(k);
-        f.delete();
+        if (kids != null) for (File k : kids) rmrfInto(k, rep);
+        if (f.delete()) return;
+        // File.delete 失败：Os.unlink 取 errno 逐字记录（路径+真实原因）
+        String why;
+        try {
+            android.system.Os.unlink(f.getAbsolutePath());
+            why = null; // Os 层删掉了（Java 层误报或竞态）——不算失败
+        } catch (android.system.ErrnoException ee) {
+            why = "errno=" + ee.errno + "(" + errnoName(ee.errno) + ") "
+                    + ee.getMessage();
+        } catch (Throwable t) {
+            why = t.getClass().getSimpleName() + ": " + t.getMessage();
+        }
+        if (why != null) {
+            if (rep.failures.size() < 8) { // 只记前 8 个，防 932M 树刷爆日志
+                rep.failures.add(f.getAbsolutePath() + " —— " + why);
+            } else if (rep.failures.size() == 8) {
+                rep.failures.add("…（后续失败省略）");
+            }
+        }
+    }
+
+    /** OsConstants errno 数值 → 可读名（只覆盖常见项，未知回数值）。 */
+    private static String errnoName(int e) {
+        if (e == android.system.OsConstants.EACCES) return "EACCES";
+        if (e == android.system.OsConstants.EBUSY) return "EBUSY";
+        if (e == android.system.OsConstants.EPERM) return "EPERM";
+        if (e == android.system.OsConstants.ENOENT) return "ENOENT";
+        if (e == android.system.OsConstants.EISDIR) return "EISDIR";
+        if (e == android.system.OsConstants.ENOTEMPTY) return "ENOTEMPTY";
+        if (e == android.system.OsConstants.EIO) return "EIO";
+        return String.valueOf(e);
+    }
+
+    /** 旧口径兼容入口（永不抛错）；新代码建议 rmrfReport/rmrfChecked。 */
+    public static void rmrf(File f) {
+        rmrfReport(f);
+    }
+
+    /**
+     * vc81 ③b：rmrf 强校验——删完仍存在（或失败清单非空）就抛逐字错误。
+     * 替代旧「rmrf()+exists() 二连」静默黑洞：错误消息带第一个失败路径+errno。
+     */
+    public static void rmrfChecked(File f) throws Exception {
+        RmrfReport rep = rmrfReport(f);
+        boolean still = f != null && f.exists();
+        if (!still && rep.ok()) return;
+        StringBuilder sb = new StringBuilder();
+        if (still) sb.append("删后仍在");
+        if (!rep.ok()) {
+            if (sb.length() > 0) sb.append("；");
+            sb.append("失败 ").append(rep.failures.size()).append(" 处，首个: ")
+              .append(rep.failures.get(0));
+        }
+        throw new Exception(sb.toString());
     }
 
     private static String hex(byte[] d) {
