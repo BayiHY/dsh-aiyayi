@@ -19,6 +19,7 @@
  * （换机打包不至于被一条缺源卡死）；两无 → 报错停（绝不发没 model 的包）。
  *
  * 只用 Node 内建模块；只写本包 tools/ 目录，绝不碰 model 源仓（红线）。
+ * 流程正本见仓库根 RELEASE.md；改流程先改 RELEASE.md 再动脚本。
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'

@@ -12,6 +12,7 @@
  * 顺带自检：包内 tools/dsh-aiyayi-model-*.tgz 必须在（自举件缺了干净机就瘸）。
  *
  * 用 npm pack --json --dry-run 拿官方文件清单（零 tar 解析、零三方依赖）。
+ * 流程正本见仓库根 RELEASE.md；改流程先改 RELEASE.md 再动脚本。
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
