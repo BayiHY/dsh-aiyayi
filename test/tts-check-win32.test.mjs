@@ -16,7 +16,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -108,12 +108,18 @@ function scenario({ pwsh = '7', bridgeUp = false, wmiAfterUp = true, runValue = 
   return { spawnImpl, healthProbe, state }
 }
 
-test('平台判据：win32 总是目标；其他平台跳过；linux 缺 keepalive 跳过', () => {
+test('平台判据：win32/linux 总是目标（1.31.0 自足口径）；其他平台跳过', () => {
   assert.equal(ttsTargetPlatform({ platform: 'win32' }).target, true)
   assert.equal(ttsTargetPlatform({ platform: 'darwin' }).target, false)
+  // 1.31.0：linux 恒为目标；keepalive 缺失不再跳过（keepalive=null → 直拉分支）。
   const missing = ttsTargetPlatform({ platform: 'linux', keepalivePath: join(home, 'no-such-keepalive.js') })
-  assert.equal(missing.target, false)
-  assert.equal(missing.reason, 'keepalive-missing')
+  assert.equal(missing.target, true)
+  assert.equal(missing.keepalive, null)
+  const havePath = join(home, 'keepalive.js')
+  writeFileSync(havePath, '// fake keepalive for platform test\n')
+  const have = ttsTargetPlatform({ platform: 'linux', keepalivePath: havePath })
+  assert.equal(have.target, true)
+  assert.equal(have.keepalive, havePath)
 })
 
 test('健康体判据：纯文本 ok 与 JSON {"ok":true} 都认，别的都不认', () => {
