@@ -367,12 +367,12 @@ public class AdbManager {
                     synchronized (result) { result.notifyAll(); }
                 }
             }, "aiyayi-pair-worker");
+            worker.setDaemon(true); // vc84：建后 start 前标记（原位=超时分支里对存活线程调，必抛 IllegalThreadStateException 吞真超时报错；提前=语义不变：超时弃线留守即 daemon）
             synchronized (result) {
                 worker.start();
                 result.wait(25_000L);
                 if (worker.isAlive()) {
-                    // 阻塞在无超时 socket 上：中断不破 TLS 流，只能弃线留守（线程标记 daemon）
-                    worker.setDaemon(true);
+                    // 阻塞在无超时 socket 上：中断不破 TLS 流，只能弃线留守（daemon 已在建线程时标记）
                     pairFailReason = "pairing-timeout（地址不可达或端口不对："
                             + fHost + ":" + fPort + "）";
                     lastStatus.lastError = pairFailReason;

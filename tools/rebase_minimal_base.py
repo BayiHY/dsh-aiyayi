@@ -37,6 +37,26 @@ PHONE_FILES = {
 # profile 层骨架（cordis.patch.yml 内容由 build 时注入——cordis-patch-template.yml 或正本文件）
 PROFILE_DIR = "root/.dsh-launch/profiles/web"
 
+# vc84 追加（李浩 19:35 TTS 验收）：edge-tts 依赖闭包（K60 实装 7.4.2 比特同源）——
+# 包进 base（离线可用，新机首启桥即可拉）；脚本随镜像铺到 TTS_BRIDGE_SCRIPT 正位。
+# 桥拉起钩子已存在：launcher.py run() → _tts_bridge_bootstrap()（探活→哨兵防抖→
+# nohup 拉起→脚本缺失跳过），base 背料后新机首启自动闭环，无需额外钩子。
+TTS_SITE_PACKAGES = [
+    "edge_tts", "edge_tts-7.4.2.dist-info",
+    "aiohttp", "aiohttp-3.14.5.dist-info",
+    "aiosignal", "aiosignal-1.4.0.dist-info",
+    "attrs", "attrs-26.1.0.dist-info",
+    "certifi", "certifi-2026.11.20.dist-info",
+    "frozenlist", "frozenlist-1.8.0.dist-info",
+    "loguru", "loguru-0.8.0.dist-info",
+    "multidict", "multidict-7.2.1.dist-info",
+    "propcache", "propcache-0.5.4.dist-info",
+    "yarl", "yarl-1.25.1.dist-info",
+    "tabulate", "tabulate-0.10.0.dist-info",
+    "typing_extensions.py", "typing_extensions-4.16.0.dist-info",
+]
+TTS_SCRIPT_TAR = "root/workspace/edge_tts_server_stream.py"  # = launcher.py TTS_BRIDGE_SCRIPT
+
 
 def norm_name(name):
     name = name.lstrip("/")
@@ -93,6 +113,9 @@ def main():
     ap.add_argument("--cordis-patch", required=True, help="cordis.patch.yml 正本（K60 提取段）")
     ap.add_argument("--runtime-version", default="rc5base-dsh0.2.2rc5-phone4-profile1-20261213")
     ap.add_argument("--epoch", type=int, default=VC84_EPOCH)
+    ap.add_argument("--site-packages", default="/opt/python/lib/python3.12/site-packages",
+                    help="TTS 闭包源（构建机 site-packages）")
+    ap.add_argument("--tts-script", required=True, help="edge_tts_server_stream.py 正本（APK assets 同件）")
     args = ap.parse_args()
 
     src_name = os.path.basename(args.source)
@@ -144,6 +167,42 @@ def main():
     prof.append({"tar": PROFILE_DIR + "/node_modules/", "dir": True})
     add_dir(entries, "root/.dsh-launch", 0o700)
     print("[add] profile 层骨架 %d 件（cordis.patch.yml=%dB）" % (len(prof), len(cordis)))
+
+    # ---- ⑤ TTS 桥料（vc84 追加：包闭包+脚本，离线可用）----
+    tts_added = []
+    sp = args.site_packages.rstrip("/")
+    for name in TTS_SITE_PACKAGES:
+        p = os.path.join(sp, name)
+        if not os.path.isdir(p) and not os.path.isfile(p):
+            sys.exit("FATAL: TTS 闭包缺件 %s" % p)
+        base_tar = "opt/python/lib/python3.12/site-packages/" + name
+        if os.path.isdir(p):
+            copied = 0
+            for root, dirs, files in os.walk(p):
+                rel = os.path.relpath(root, p)
+                cur = base_tar if rel == "." else base_tar + "/" + rel.replace(os.sep, "/")
+                add_dir(entries, cur, 0o755)
+                for fn in sorted(files):
+                    fp = os.path.join(root, fn)
+                    if os.path.islink(fp):
+                        entries[cur + "/" + fn] = ("symlink", 0o644, os.readlink(fp), VC84_EPOCH)
+                    else:
+                        add_file(entries, cur + "/" + fn, open(fp, "rb").read(), 0o644)
+                    copied += 1
+            tts_added.append({"tar": base_tar + "/", "files": copied})
+            print("[add-tts] %s/ (%d files)" % (base_tar, copied))
+        else:
+            data = open(p, "rb").read()
+            add_file(entries, base_tar, data, 0o644)
+            tts_added.append({"tar": base_tar, "files": 1})
+            print("[add-tts] %s" % base_tar)
+    script = open(args.tts_script, "rb").read()
+    ensure_parents(entries, TTS_SCRIPT_TAR)
+    if "root/workspace" not in entries:
+        entries["root/workspace"] = ("dir", 0o755, None, VC84_EPOCH)
+    add_file(entries, TTS_SCRIPT_TAR, script, 0o755)
+    tts_added.append({"tar": TTS_SCRIPT_TAR, "files": 1})
+    print("[add-tts] %s (%dB, 0755)" % (TTS_SCRIPT_TAR, len(script)))
 
     # ---- 写 tar.xz（mtime/uid/gid 归一；GNU_FORMAT 与 rtbuild 同制）----
     os.makedirs(args.out_dir, exist_ok=True)
@@ -201,11 +260,14 @@ def main():
             "role": "base=环境料（骨架+phone四件正本+profile层）；引擎版本不进 base，归导入链收尾自动升级",
             "phoneFiles": phone_added,
             "profileFiles": prof,
+            "ttsFiles": tts_added,
             "sourceTar": {"name": src_name, "sha256": hashlib.file_digest(open(args.source, "rb"), "sha256").hexdigest()},
         },
         "notes": "vc84 rebase：Dec10 minimal 继承运行时骨架；新增 phone 四件正本 overlay + "
-                 "profile 层骨架（cordis.patch.yml=K60 正版全文/package.json 迁移前双 bundle 形态/"
-                 "pnpm-workspace.yaml/cordis.yml/node_modules 空壳）。/opt/dsh 保持 package.json+lock "
+                 "profile 层骨架（cordis.patch.yml=K60 正版全文/package.json 双 bundle+dsh-aiyayi 1.30.13/"
+                 "pnpm-workspace.yaml/cordis.yml/node_modules 空壳）+ TTS 桥料（edge-tts 7.4.2 依赖闭包"
+                 "24 件+edge_tts_server_stream.py 脚本，离线可用；拉起=launcher.py run() _tts_bridge_bootstrap 现成钩子）。"
+                 "/opt/dsh 保持 package.json+lock "
                  "骨架（bin.js 靠 .mig-pending 守卫 pnpm 现场装；版本归 vc84 导入链收尾自动升级）。",
     }
     out_man = os.path.join(args.out_dir, out_base + ".manifest.json")
