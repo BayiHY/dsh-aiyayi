@@ -529,6 +529,12 @@ public class MainActivity extends Activity {
             }
         }
         checkStoragePermGuide(); // fix8：启动/回前台权限自检（首次启动引导+授权回来复检）
+        // vc85 追加件（治本·与生产壳同款）：MANAGE_EXTERNAL_STORAGE 从系统设置页授予回来
+        // 不走 onRequestPermissionsResult，只有 onResume 能感知——授权后自动重跑探测链，
+        // 不再要求用户关 APP 重开。面板态（bootStatus==null）时 runProbe 自带零动作护栏。
+        if (!RuntimeExtractor.isInstalled(getFilesDir())) {
+            runProbe();
+        }
     }
 
     // ==================== fix8：存储权限自检引导 ====================
@@ -982,6 +988,7 @@ public class MainActivity extends Activity {
                         else if ("proot".equals(phase)) line = "③/④ proot 四件套…" + detail;
                         else line = detail;
                         BootLogFeed.log("INFO", "[env-upgrade] " + line);
+                        uiBoot(line, pct); // vc85 追加件：换代/升级段也喂自举页 UI（与生产壳同款）
                     }
                 };
                 RuntimeExtractor.Result r;
@@ -1786,6 +1793,7 @@ public class MainActivity extends Activity {
         bootBtn.setEnabled(false);
         setBootHint("");
         setBootStatus("准备中…", false);
+        postBoot("", 0); // vc85 追加件：新链起跑先清残留文案/进度，防上次链遗尾被误读
         final DshGoLocator.Info dsh = DshGoLocator.probe(this);
         new Thread(new Runnable() {
             @Override public void run() {
@@ -1801,6 +1809,8 @@ public class MainActivity extends Activity {
                             if ("verify".equals(phase)) line = "①/③ 校验中 " + pct + "%（sha256 流式）";
                             else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "% · " + detail;
                             else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail;
+                            else if ("install".equals(phase)) line = "解包完成，换代落位中 · " + detail;      // vc85 追加件
+                            else if ("verify2".equals(phase)) line = "换代验收（bin.js / 守卫标志）· " + detail; // vc85 追加件（新 cb 回调）
                             else line = detail;
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
@@ -1993,6 +2003,17 @@ public class MainActivity extends Activity {
     }
 
     private void postBoot(final String s, final int pct) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (bootStatus != null) bootStatus.setText(s);
+                if (bootBar != null && pct > 0) bootBar.setProgress(pct);
+            }
+        });
+    }
+
+    /** vc85 追加件（导入进度显示链，与生产壳同款）：后台线程喂自举页 UI 的统一口——
+     *  bootStatus 文案 + bootBar 百分比（pct<=0 只动文案不动条）。面板态零动作。 */
+    private void uiBoot(final String s, final int pct) {
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 if (bootStatus != null) bootStatus.setText(s);
@@ -2345,6 +2366,24 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // vc85 追加件（与生产壳同款·李浩 12-14 06:20 实测）：存储权限授予回来的当场重扫——
+        // 此前回调只处理麦克风(9001)，42/8001 的授予结果被丢弃。selftest 壳自举页走
+        // DSH-Go 探测（runProbe），这里授权后重跑探测链（刷新按钮同款语义）。
+        if (requestCode == 42 || requestCode == 8001) {
+            boolean anyGranted = false;
+            for (int i = 0; permissions != null && i < permissions.length; i++) {
+                if (grantResults != null && grantResults.length > i
+                        && grantResults[i] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    anyGranted = true;
+                }
+            }
+            if (anyGranted && !RuntimeExtractor.isInstalled(getFilesDir())) {
+                EngineLog.append(this, "[vc85] 存储权限授予（requestCode=" + requestCode
+                        + "）——自动重跑 DSH-Go 探测");
+                runProbe();
+            }
+            if (requestCode != 9001) return; // 存储线到此为止；麦克风线继续走原逻辑
+        }
         if (requestCode != 9001) return;
         final android.webkit.PermissionRequest req = pendingMicRequest;
         pendingMicRequest = null;

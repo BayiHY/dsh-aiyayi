@@ -374,6 +374,10 @@ public final class RuntimeExtractor {
         }
         // ---- vc85 ②：swap-verify→proot 阶段切换，账本续写 ----
         if (tick != null) tick.tick("verify2", entries, totalEntries, 100);
+        // vc85 追加件：verify2 此前只走 tick 账本、没走 cb——导入页 UI（bootStatus/bootBar
+        // 订阅 cb）在这里黑洞一段，界面停在上一个阶段（李浩 12-14 06:21"点导入看不到进度"
+        // 病灶②）。补 cb 回调（ui 文案由调用方映射）。
+        if (cb != null) cb.on("verify2", "换代验收（bin.js / 守卫标志）", entries, totalEntries, 100);
 
         // ---- proot 四件套（自家 jniLibs 为主源——v0.5.0 起四件套打进自家 APK，
         //      装包时解出到 nativeLibraryDir；DSH-Go nativeLibraryDir 兜底（gitee 通道

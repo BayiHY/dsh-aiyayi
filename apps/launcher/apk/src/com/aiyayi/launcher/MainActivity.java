@@ -519,6 +519,14 @@ public class MainActivity extends Activity {
         }
         checkStoragePermGuide(); // fix8：启动/回前台权限自检（首次启动引导+授权回来复检）
         ensureBasePackDir();     // vc77：base 环境包目录幂等确保（授权回来即补建）
+        // vc85 追加件（治本）：授权/回前台后自动重扫导入目录——MANAGE_EXTERNAL_STORAGE
+        // 从系统设置页授予回来时不走 onRequestPermissionsResult（无 runtime 回调），只有
+        // onResume 能感知；legacy 运行时权限授予（requestCode=42/8001）则由回调 granted
+        // 分支即时重扫（不等到下一次 onResume）。自举页未构建（面板态）时 refreshLocalPack
+        // 内 localPackBtn==null 自然零动作。
+        if (!RuntimeExtractor.isInstalled(getFilesDir())) {
+            refreshLocalPack();
+        }
     }
 
     // ==================== fix8：存储权限自检引导 ====================
@@ -987,6 +995,7 @@ public class MainActivity extends Activity {
                         else if ("proot".equals(phase)) line = "③/④ proot 四件套…" + detail;
                         else line = detail;
                         BootLogFeed.log("INFO", "[env-upgrade] " + line);
+                        uiBoot(line, pct); // vc85 追加件：换代/升级段也喂自举页 UI（此前只进 boot_log）
                     }
                 };
                 RuntimeExtractor.Result r;
@@ -1823,6 +1832,18 @@ public class MainActivity extends Activity {
         page.addView(basePackDlBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        // vc85 追加件（治标）：导入页「刷新」钮——重跑 /sdcard/aiyayi/base 扫描、更新按钮文案。
+        // 防抖+扫描中提示在 refreshLocalPack 内；无新文件时列表原地不动（不清空不闪屏）。
+        // 场景：用户把包放进目录后不用退出重进 APP，点一下即识别；授权回来的自动重扫
+        // 也走同一链路（onResume / 权限回调 granted 分支）。
+        basePackRefreshBtn = new Button(this);
+        basePackRefreshBtn.setText("刷新（重新扫描导入目录）");
+        basePackRefreshBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { refreshLocalPack(); }
+        });
+        page.addView(basePackRefreshBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         bootHint = new TextView(this);
         bootHint.setTextColor(Color.parseColor("#777777"));
         bootHint.setTextSize(11);
@@ -1987,6 +2008,57 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ==================== vc85 追加件：导入页「刷新」+授权后自动重扫 ====================
+
+    /** 导入包扫描进行中（防抖+按钮态闸；volatile：权限回调/线程内都要读写）。 */
+    private volatile boolean packScanRunning = false;
+    /** 待处理的重扫请求（扫描中被按刷新/权限授予时置位，跑完补一轮，不丢请求）。 */
+    private volatile boolean packScanPending = false;
+
+    /**
+     * 李浩 12-14 06:20 实测报的治标件：首次打开 APP 弹存储授权，授权后界面不识别
+     * /sdcard/aiyayi/base 下的导入包，必须关 APP 重开才识别。
+     * 根因（源码核实）：权限授予回调（onRequestPermissionsResult）只处理了麦克风
+     * requestCode=9001 一条线，存储授权（requestCode=42 首启 legacy / 8001 自检）
+     * granted 后没有任何重扫钩子——probeLocalPackAsync 只在自举页构建（onCreate 探测点）
+     * 与 base 下载收尾跑过一次，授予后列表就停在「未找到包」。
+     * 治本在 onResume（回前台复检已授权即重扫）+ 权限回调 granted 分支（本文件后段）。
+     */
+    private void refreshLocalPack() {
+        if (packScanRunning) { packScanPending = true; return; } // 防抖：重入合并为跑完补一轮
+        packScanRunning = true;
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (localPackBtn != null) {
+                localPackBtn.setText("扫描中…");
+                localPackBtn.setEnabled(false); // 扫描中禁点（防抖），跑完恢复
+            }
+        }});
+        new Thread(new Runnable() { @Override public void run() {
+            try {
+                do {
+                    packScanPending = false;      // 取走挂起请求
+                    final LocalPackSource src = scanLocalPack();
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (localPackBtn == null) return; // 已切面板态：没有这个钮了
+                        if (src == null) {
+                            // 无新文件：文案恢复「未找到」原样，列表原地不动（不清空不闪屏）
+                            localPackBtn.setEnabled(true);
+                            localPackBtn.setText("从本地环境包导入…（未找到包）");
+                        } else {
+                            localPackBtn.setEnabled(true);
+                            localPackBtn.setText("从本地环境包导入：" + src.tar.getName()
+                                    + "（" + fmtMb(src.tar.length()) + "）");
+                            if (basePackGuide != null) basePackGuide.setVisibility(View.GONE);
+                            if (basePackDlBtn != null) basePackDlBtn.setVisibility(View.GONE);
+                        }
+                    }});
+                } while (packScanPending);
+            } finally {
+                packScanRunning = false;
+            }
+        }}, "localpack-refresh").start();
+    }
+
     /** 扫描本地包：优先 minimal+manifest 对；退化找任意 rootfs-*.tar.xz + .sha256/manifest。 */
     private LocalPackSource scanLocalPack() {
         File dir = new File(BASE_PACK_DIR);
@@ -2063,6 +2135,9 @@ public class MainActivity extends Activity {
         toast("已交给 APP：导入解包进行中");
         envUpgrading = true;
         envUpgradingSince = System.currentTimeMillis();
+        // vc85 追加件（导入进度显示链）：新导入链起跑前清自举页残留文案/进度条，
+        // 防上一次（bootstrap 探测/尸体验收）遗留被误读成本次进度。
+        postBoot("", 0);
         BootLogFeed.resetSession();
         BootLogFeed.stage("本地环境包导入开始（LocalPackSource：" + src.tar.getName() + "）");
         // vc82：导入进度账本（面板 /api/import_state 读）——写 panel-ledger（面板 proot
@@ -2099,6 +2174,7 @@ public class MainActivity extends Activity {
                         else if ("verify2".equals(phase)) line = "换代验收（bin.js / 守卫标志）· " + detail;
                         else line = detail;
                         BootLogFeed.log("INFO", "[localpack] " + line);
+                        uiBoot(line, pct); // vc85 追加件：喂自举页 UI（病灶①：导入段 bootStatus/bootBar 全程没喂）
                     }
                 };
                 RuntimeExtractor.Result r = RuntimeExtractor.bootstrapFromFile(
@@ -2554,6 +2630,19 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** vc85 追加件（导入进度显示链）：后台线程喂自举页 UI 的统一口——bootStatus 文案 +
+     *  bootBar 百分比（pct<=0 只动文案不动条）。面板态（bootStatus==null）零动作。
+     *  与 postBoot 同 UI 语义，但容后台线程直调（内部 runOnUiThread）；另见 postBoot 尾部
+     *  的复位逻辑（新链起跑先清残留文案/进度，防误读）。 */
+    private void uiBoot(final String s, final int pct) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (bootStatus != null) bootStatus.setText(s);
+                if (bootBar != null && pct > 0) bootBar.setProgress(pct);
+            }
+        });
+    }
+
     // v0.5.0 自举引导页控件引用
     private TextView bootStatus, bootHint;
     private android.widget.ProgressBar bootBar;
@@ -2561,6 +2650,7 @@ public class MainActivity extends Activity {
     private Button localPackBtn;   // vc74：本地环境包导入（minimal 包路径，新手机无 DSH-Go 的自举兜底）
     private TextView basePackGuide;      // vc77：base 目录无包时的引导文案行
     private Button basePackDlBtn;        // vc77：下载 base 文件入口（复用 GiteeSource 线上通道）
+    private Button basePackRefreshBtn;   // vc85 追加件：导入页「刷新」钮（重扫 /sdcard/aiyayi/base）
 
     // ==================== vc15 钉④：历史横幅生命周期 ====================
     // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，
@@ -2827,6 +2917,26 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        // vc85 追加件（治本·李浩 12-14 06:20 实测）：存储权限授予回来的当场重扫导入目录——
+        // 此前回调只处理麦克风(9001)，42/8001 的授予结果被丢弃，首次打开 APP 弹授权、
+        // 用户点允许后界面不识别 /sdcard/aiyayi/base 下的导入包（必须关 APP 重开）。
+        // 治标件=导入页「刷新」钮；这里补上无感自动链。
+        if (requestCode == 42 || requestCode == 8001) {
+            boolean anyGranted = false;
+            for (int i = 0; permissions != null && i < permissions.length; i++) {
+                if (grantResults != null && grantResults.length > i
+                        && grantResults[i] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    anyGranted = true;
+                }
+            }
+            if (anyGranted) {
+                EngineLog.append(this, "[vc85] 存储权限授予（requestCode=" + requestCode
+                        + "）——自动重扫导入目录");
+                refreshLocalPack();
+            }
+            // 拒绝路径维持现状（引导行/「去授权」弹窗已兜），不加骚扰。
+            if (requestCode != 9001) return; // 存储线到此为止；麦克风线继续走原逻辑
+        }
         if (requestCode != 9001) return;
         final android.webkit.PermissionRequest req = pendingMicRequest;
         pendingMicRequest = null;
