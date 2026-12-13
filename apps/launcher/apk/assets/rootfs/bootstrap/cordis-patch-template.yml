@@ -1,0 +1,32 @@
+# dsh profile web 层 patch 正本模板（vc84；来源=K60 Pro 生产正版逐段对照 2026-12-13，
+# md5=6f18e35d25d0516cae62448b1fc53b7d 的段落结构；不含 llm-pi-ai providers 等账号段——
+# 那些是用户配置层，APK 不碰）。导入链检测到 profile 层缺关键段时，用本模板与盘上文件
+# 拼接补写（append 到顶层 YAML 数组尾部；本文件自身也是合法 patch 数组）。
+# vc84 结构约定：本模板只包含 5 个"结构性"条目（agent-default-model /
+# subagent-model-selection-settings / subagent / agent-preset-registry /
+# dsh-aiyayi-client+phone insert 段）——用户级 providers（llm-pi-ai）与欢迎语版本
+# （ui-settings-general）不属结构层，缺失不补（补了会把 K60 的账号口径灌进新机）。
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: scnet
+    model: Auto
+- id: subagent-model-selection-settings
+  name: "@deepseek-ai/dsh-tool-subagent/model-selection-settings"
+  config:
+    enabled: true
+    allowedModels:
+      - provider: custom-agnes
+        model: agnes-3.0-flash
+- id: subagent
+  name: "@deepseek-ai/dsh-subagent"
+  config:
+    maxDepth: 2
+- id: agent-preset-registry
+  name: "@deepseek-ai/dsh-agent-preset-registry"
+  config:
+    default: standard
+    selectedDefault: aiyayi
+- insert:
+    - id: dsh-aiyayi-client
+      name: dsh-aiyayi
