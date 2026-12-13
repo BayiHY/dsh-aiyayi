@@ -239,7 +239,8 @@ const before = home.resolveRoot()
 const rejections = [
   ['1 包目录内', join(pkgDir, '记忆'), '包目录'],
   ['2 系统盘', 'C:\\dsh-aiyayi-memory', '系统盘'],
-  ['3 已存在且非空', null, '非空'],
+  // 1.31.1 三态：occupied 只有一个无关 txt → 态②拒绝（报错带判定依据，不再是"非空"一句）。
+  ['3 已存在且非空（态②）', null, '不是有效记忆根'],
   ['4 父目录不存在', 'Z:\\deep\\记忆', '父目录'],
   ['5 就是当前 root', realRoot, '无需迁移'],
   ['6 剩余空间不足', join(sandbox, 'too-tight'), '剩余'],
@@ -341,7 +342,12 @@ check('备份里内容齐全（没删任何东西）', listRel(result.sourceBack
 check('老目录里留下的 location.json 就是沙盘指针', home.pointerFile() === sandboxPointer, home.pointerFile())
 
 const pointerData = JSON.parse(readFileSync(pointer, 'utf8'))
-check('location.json 带 version/root/relocatedAt/from', pointerData.version === 1 && pointerData.root === relocateTarget && typeof pointerData.relocatedAt === 'string' && pointerData.from === realRoot, pointerData)
+// 1.31.1 v2 制式：primary（新字段）与 root（老字段）同值并写，version 升 2。
+check(
+  'location.json 带 version/primary/root/relocatedAt/from（v2 双写）',
+  pointerData.version === 2 && pointerData.primary === relocateTarget && pointerData.root === relocateTarget && typeof pointerData.relocatedAt === 'string' && pointerData.from === realRoot,
+  pointerData,
+)
 check('location.json 带 coreBytes + coreSha16 指纹', Number.isInteger(pointerData.coreBytes) && /^[0-9A-F]{16}$/.test(pointerData.coreSha16), pointerData)
 // 三文件结构（1.10）：rules/index 也各记一组指纹；原字段名保留兼容。
 check(
@@ -404,16 +410,16 @@ try {
 }
 check('verify 抓出「目标缺文件」', verifyErr !== null && /目标缺文件|多了文件|不一致/.test(verifyErr.message), verifyErr?.message)
 
-// 半份副本存在时，relocateTo 必须拒绝（目标非空）→ 源不动、无指针
+// 半份副本存在时，relocateTo 必须拒绝（态②：不是有效记忆根）→ 源不动、无指针。
 const prePartial = home.preflight(target2)
-check('目标有半份副本 → preflight 拒绝（不覆盖）', prePartial.ok === false && /非空/.test(prePartial.reason), prePartial.reason)
+check('目标有半份副本 → preflight 拒绝（态②带判定依据：缺 memories/）', prePartial.ok === false && /不是有效记忆根/.test(prePartial.reason) && /memories/.test(prePartial.reason), prePartial.reason)
 let refused = null
 try {
   await home.relocateTo(target2, {})
 } catch (error) {
   refused = error
 }
-check('relocateTo 对非空目标抛错（中止）', refused !== null && /非空/.test(refused.message), refused?.message)
+check('relocateTo 对非记忆目录目标抛错（态②中止）', refused !== null && /不是有效记忆根/.test(refused.message), refused?.message)
 check('中止后源目录文件一个不少', listRel(freshRoot).join('|') === freshBefore.join('|'), listRel(freshRoot))
 check('中止后没有写出 location.json', !existsSync(pointer), pointer)
 rmSync(target2, { recursive: true, force: true })

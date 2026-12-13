@@ -5,6 +5,17 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.31.1（2026-12-14）
+- **记忆搬家三态定案：目标位置已有文件不再"报错然后各种纠结"**（护栏保留，补确定性出路；2026-12-13 李浩定）。目标已存在时按三态一次调用收口：
+  - **态① 目标=有效记忆根**（memory.md + memories/ 齐全，宽松判定）→ **先切路径**：指路文件改指目标、目标里现存的记忆继续当正本——**不复制、不覆盖、不合并**；源目录整体改名 `<源>.old-<时间戳>` 留底（零删除）并自动注册进指路文件 `legacy` 数组；同时产出**裁决清单**（源独有文件（带 legacy 全路径）/两边同名但内容不同的疑似冲突项（带双侧字节数与 mtime）/同名同内容计数）写进目标记忆根 `docs/relocate-adjudication-<时间戳>.md`——裁决是后续动作不是搬家动作，工具不替记忆做合并决定。预演（dryRun）对态①同样零磁盘动作，只报"指针将改指哪、谁留底"。
+  - **态② 目标存在但不是有效记忆根** → 照旧拒绝停手（那是别人的目录，一个字节不动），但报错带**判定依据**：查了什么（memory.md / memories/ 两项结构检查）、缺什么、该怎么确认。
+  - **态③ 目标不存在或为空目录** → 现行正常搬家流程原样保留（预演→复制→校验→写指针→源留底）。
+- **指路文件 v2 制式：`{ version, root, primary, legacy: [...] }`**。`primary` 与老字段 `root` 等价并双写（升级窗口里老代码照常读）；`legacy` 数组登记搬家前的老记忆根路径，**版本化追加、多次搬家累积不覆盖**；老制式（只有 root）照常读，legacy 缺省=空数组。
+- **搬家后读写分轨：写落新正本，读得到老记忆**。memory_organize 全部写动词（edit/rules-edit/rules-forget/index/forget/move/clean/annotate/batch-delete/write-docs/schema）只落现役根（primary）；读动词 primary 优先、legacy 老路径兜底/合并——recall 与 read 的 topic 聚合会扫 legacy 树并把命中条目标注「（legacy）」来源（两边同文只出 primary 一份，不重复）；organize read 在 primary 某档案为空时把 legacy 同名档案全文带出（带来源路径标注）；read-docs 在 primary docs/ 缺这份时从 legacy docs/ 兜底；check-docs 的验证根序列扩展 legacy docs/（正本里"死掉"的 docs/ 引用在老根里真实存在时不再误报死链）。memory_location 会列出 legacy 清单（没有时一字不提，老用户零噪音）。
+- 安全护栏原样不动：系统盘/云同步目录/插件包目录拒绝、dryRun 默认先行、confirm 才真写、跨盘提示、外置盘警告。
+- 新增回归测试 `test/relocate-three-states.test.mjs`（三态 + legacy 注册/读分轨/兼容旧制式，/tmp 沙盘零真库触碰）；`home-relocate.test.mjs` 随三态契约同步（态②文案、指针 v2 断言）。
+- 升级后 lib 侧改动需重启 DSH 生效；无破坏性变更。
+
 ## 1.31.0（2026-12-13）
 - **TTS 全链自足：npm 装插件 = 完整能力交付，不假设宿主壳**。晓晓桥（edge-tts 本地合成）此前依赖三样外置件：python 的 `edge_tts` 包、桥脚本文件、记忆根 toolbox 里的拉起工具——官方壳裸装机（没装咱家 APK）三者皆无，TTS 等于没有。现在：
   - **桥脚本随包分发**：现役流式桥正本入包 `assets/edge_tts_server_stream.py`，缺脚本时自动释放到运行时探测到的桥目录（拷完 sha256 字节对账）；**已就位的脚本绝不覆盖**（幂等，升级/重装零扰动）。
