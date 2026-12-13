@@ -504,10 +504,12 @@ public final class EngineManager {
         pb.environment().put("LD_LIBRARY_PATH", nativeLib);
         running = true;
         startedAt = System.currentTimeMillis();
+        MainActivity.markBootStage(2); // vc84 ⑥：三段进度——②引擎 proot spawn
         BootLogFeed.stage("② proot 拉起（五件套 argv）");
         proc = pb.start();
         BootLogFeed.ok("② proot 进程已起（pid=" + pidOf() + "）");
         startLogTailer(ctx); // v0.5.11：engine-boot.log 实时 tail（拉起链+历史行双保险）
+        MainActivity.markBootStage(3); // vc84 ⑥：三段进度——③HTTP+token（token/端口轮询段）
         pid = pidOf();
 
         // ---- vc42 ①/vc53 ②b：3091 面板就绪确认（startPanel 独立链判据；取证保留）----
@@ -566,6 +568,7 @@ public final class EngineManager {
         // 并行拉起（不阻塞 token 捕获链）：面板就绪 ~4s，引擎 boot 可达 150s，串行纯亏。
         final Context fctxP = ctx;
         final File frootfsP = rootfs;
+        MainActivity.markBootStage(1); // vc84 ⑥：三段进度——①面板 proot
         Thread panelBoot = new Thread(new Runnable() { @Override public void run() {
             boolean ok = startPanel(fctxP, frootfsP);
             BootLogFeed.log("INFO", "[panel] 独立面板 proot " + (ok ? "已拉起（vc52 分层口径）" : "未确认（引擎内前缀链兜底 + ②b/⑥取证通道）"));
