@@ -1968,6 +1968,12 @@ def api_migrate_status():
 # ======================================================================
 
 BK_ROOT = "/sdcard/aiyayi/backup/dsh-config"
+
+# vc83（2026-12-13 工作区流水线单）：用户存储侧工作区根——与 APK 侧 GuestSetup.USER_WS_ROOT
+# 同值双保险（APK ensureUserWorkspace 每次引擎启动先建；面板 startup 段第二道，容忍已存在）。
+# 工作区默认落此目录由 ai.patch.yml workspace-controller 段声明（拼法经 dump-config-schema
+# 实锤：documentsDirectory 为该插件 config 顶层键）。
+USER_WS_ROOT = "/sdcard/aiyayi/dsh-workspace"
 _BK_STAGING = "/tmp/aybk-staging"          # 打包暂存（/tmp，重启即清）
 BK_APPLY_LOCK = threading.Lock()
 _BK_APPLY_LAST = {"state": None}           # 最近一次还原结果（GET 读取）
@@ -4945,6 +4951,14 @@ def run():
         os.makedirs(BK_ROOT, exist_ok=True)
     except OSError as e:
         _bk_line("BK_ROOT 创建失败（备份功能将不可用）：%s" % e)
+    # vc83：用户存储工作区根第二道保底（APK ensureUserWorkspace 是第一道）。已存在
+    # 容忍；失败不阻断面板启动（目录创建归 Workspace registry，APK/面板只保底）。
+    try:
+        if not os.path.isdir(USER_WS_ROOT):
+            os.makedirs(USER_WS_ROOT, exist_ok=True)
+            _bk_line("vc83 用户存储工作区根已创建 %s" % USER_WS_ROOT)
+    except OSError as e:
+        _bk_line("vc83 用户存储工作区根创建失败 %s：%s" % (USER_WS_ROOT, e))
     written = PngIcon.write_icons(ICONS_DIR)
     cfg = load_config()
     preferred = int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]))

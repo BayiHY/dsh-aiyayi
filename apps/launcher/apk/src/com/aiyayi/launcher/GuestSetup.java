@@ -22,6 +22,11 @@ import java.io.OutputStream;
  *   - 永不碰：/root 下其余用户文件。
  *
  * 端口红线：引擎 3090 / 面板 3091；四服务 3080/3081/3082/52123 零接触（launcher.py 闸门兜底）。
+ *
+ * vc83（2026-12-13 李浩工作区流水线单）：①ai.patch.yml 追加 workspace-controller 段
+ *   （documentsDirectory=/sdcard/aiyayi/dsh-workspace，拼法经 dump-config-schema 实锤）；
+ *   ②ensureUserWorkspace 用户存储保底双建；③migrateLegacyWorkspace 老数据检测档
+ *   （全自动搬移=TODO，见该方法注释）。工作区实际落点=<根>/deepseek-harness/default-workspace。
  */
 public final class GuestSetup {
 
@@ -30,6 +35,13 @@ public final class GuestSetup {
     static final String DSH_HOME = "/root/.dsh-launch";
     /** launcher.py 红线闸门的第二实例白名单标记串（_is_second_instance_cmd 判据②）。 */
     static final String MARK = "aiyayi-launcher/second-instance";
+
+    /**
+     * vc83：用户存储侧工作区根（李浩 2026-12-13 定：工作区默认指用户存储，不用 /root/workspace）。
+     * 三处消费：writeAiPatch 的 workspace-controller 段、ensureUserWorkspace 双建（APK 侧）、
+     * 老数据搬移检测的目标位（launcher.py startup 段同名常量是第二道保底）。
+     */
+    static final String USER_WS_ROOT = "/sdcard/aiyayi/dsh-workspace";
 
     private GuestSetup() {}
 
@@ -46,6 +58,8 @@ public final class GuestSetup {
         writePluginDevPatch(rootfs); // selftest 裁决③：插件热挂载开发模式（幂等，每次拉起前重写）
         stripRemoteJumpPatch(rootfs); // 2026-12-10 李浩裁决：设备标签卡套娃有害（面板套面板/云端跳不回），摘除不再回填
         verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
+        ensureUserWorkspace();       // vc83 ②：/sdcard/aiyayi/dsh-workspace 用户存储保底双建（launcher.py startup 段第二道）
+        migrateLegacyWorkspace();    // vc83 ③：私有层老工作区数据检测+搬移（检测档；全自动搬移=TODO）
     }
 
     /**
@@ -420,13 +434,64 @@ public final class GuestSetup {
     static void writeAiPatch(File rootfs) {
         String yml = "# dsh-app: aiyayi 第二实例 overlay（APK v0.5.0 每次 start 重写，手改不存活）\n"
                 + "# A 批 = 纯 registry 兜底（plugin-manager fallbackRegistries），保持引擎插件面默认。\n"
-                + "# B 批将在此追加 aiyayi-bridge / 伙伴预设的 insert 行（见台账 3.2#6）。\n"
+                + "# vc83 追加 workspace-controller 段：工作区默认落用户存储 /sdcard/aiyayi/dsh-workspace。\n"
+                + "#   拼法实锤（2026-12-13，不许改形状前先复验）：①dsh web --dump-config-schema\n"
+                + "#   $defs/patch/allOf[125] id const=workspace-controller → config86 键\n"
+                + "#   documentsDirectory（string，顶层）；②default-directory.ts:21-28 只要求绝对路径；\n"
+                + "#   ③default-workspace.ts DEFAULT_WORKSPACE_DIRECTORY=default-workspace，\n"
+                + "#   实际落点=<documentsDirectory>/deepseek-harness/default-workspace。\n"
                 + "- id: plugin-manager\n"
                 + "  config:\n"
                 + "    fallbackRegistries:\n"
                 + "      - https://registry.npmmirror.com/\n"
-                + "      - https://registry.npmjs.org/\n";
+                + "      - https://registry.npmjs.org/\n"
+                + "- id: workspace-controller\n"
+                + "  config:\n"
+                + "    documentsDirectory: " + USER_WS_ROOT + "\n";
         writeFile(new File(rootfs, "opt/dsh-app/ai.patch.yml"), yml, false);
+    }
+
+    // ---- vc83 ②：用户存储侧工作区根保底双建（launcher.py startup 段同款是第二道）。
+    //      李浩测试要求 /sdcard/aiyayi 由引导自动生成——java.io.File.mkdirs 自带逐级创建，
+    //      aiyayi 中间级不预存也能长出来。已存在容忍（幂等）；失败不阻断拉起链（工作区
+    //      目录创建归 Workspace registry"owns directory creation"，APK 只保底），记 boot-log。 */
+    static void ensureUserWorkspace() {
+        File ws = new File(USER_WS_ROOT);
+        if (ws.isDirectory()) return;
+        boolean ok = ws.mkdirs();
+        if (ok) BootLogFeed.ok("[vc83] 用户存储工作区根已创建 " + USER_WS_ROOT);
+        else BootLogFeed.fail("[vc83] 用户存储工作区根创建失败 " + USER_WS_ROOT
+                + "（isDirectory=" + ws.isDirectory() + "；storage 权限/挂载态自查，不阻断拉起链）");
+    }
+
+    /**
+     * vc83 ③（李浩双向规则第二向·检测档）：私有层（/root/.dsh-launch）里已有工作区
+     * 登记/会话库时打 boot-log 提示并保留原位，不自动搬移。选档理由：全自动搬移要同时
+     * 处理 workspace.json 路径改写、storage root 键切指（storage-json/session-persistence-jsonl
+     * 的 config.root，schema 实锤有此键）、搬移窗口内引擎侧写入的一致性——本期 K20 是
+     * 全新装（无老数据），检测档不碰验收路径，全自动搬移列为下期 TODO。老数据原位不动
+     * 意味着升级老机后引擎照旧走老位，不丢数据；boot-log 留排查入口。
+     */
+    static void migrateLegacyWorkspace() {
+        try {
+            File wsJson = new File(storagesDir(), "workspace.json");
+            File sessDir = new File(DSH_HOME, "sessions");
+            boolean hasWs = wsJson.isFile();
+            boolean hasSess = sessDir.isDirectory() && sessDir.list() != null && sessDir.list().length > 0;
+            if (hasWs || hasSess) {
+                BootLogFeed.raw("[vc83] 检测到私有层工作区/会话数据（workspace.json=" + hasWs
+                        + "，sessions/=" + hasSess + "）——本期保留原位不自动搬移；"
+                        + "新工作区默认指 " + USER_WS_ROOT + "；全自动搬移=TODO（下期：workspace.json 路径改写"
+                        + "+storage root 键切指+复制校验原子序）");
+            }
+        } catch (Throwable t) {
+            BootLogFeed.fail("[vc83] 老工作区数据检测异常 " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** 私有层 storages 目录（workspace.json 所在，host 侧绝对路径——APK 是 proot 外的宿主，直读私有层）。 */
+    static File storagesDir() {
+        return new File(DSH_HOME, "storages");
     }
 
     // ---- ⑥ 桥件部署：A 批不部署（auth/bridge 源在 DSH-Go 侧，挂载依赖 import map 槽位，
