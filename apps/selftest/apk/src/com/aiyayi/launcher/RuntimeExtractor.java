@@ -224,6 +224,10 @@ public final class RuntimeExtractor {
                                             long totalEntries, ProgressTick tick,
                                             String packSha256) throws Exception {
         Result r = new Result();
+        // ---- vc85 追加案1（ETXTBSY 治本·前置清场，与生产壳同款）：解包前收自家 uid
+        //      残留 proot——上一轮未退干净握着 rootfs 文件句柄（06:34 libproot.so
+        //      Text file busy 实锤）。红线=只清自家 uid。
+        reapSelfProots();
         byte[] buf = new byte[1 << 20];
         // ---- 解包（staging 目录先写满，成功后 rootfs.old 删→rename 原子换入）----
         File base = new File(files, RUNTIME_DIR);
@@ -314,7 +318,7 @@ public final class RuntimeExtractor {
                     }
                     entries++;
                 } else {
-                    OutputStream o = new FileOutputStream(out);
+                    OutputStream o = openOutputRetrying(out);
                     long left = te.getSize();
                     while (left > 0) {
                         int chunk = (int) Math.min(buf.length, left);
@@ -485,12 +489,69 @@ public final class RuntimeExtractor {
 
     private static void copyFile(File src, File dst) throws Exception {
         InputStream in = new FileInputStream(src);
-        OutputStream o = new FileOutputStream(dst);
+        OutputStream o = openOutputRetrying(dst);
         byte[] b = new byte[1 << 16];
         int n;
         while ((n = in.read(b)) > 0) o.write(b, 0, n);
         o.close();
         in.close();
+    }
+
+    /** vc85 追加案1②（ETXTBSY 短退避重试，与生产壳同款）：开文件写撞 Text file busy
+     *  时退避重试 500ms×3，间隙再收一轮自家 proot；仍炸才真抛。非 busy 异常照抛。 */
+    private static OutputStream openOutputRetrying(File out) throws Exception {
+        java.io.IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return new FileOutputStream(out);
+            } catch (java.io.IOException e) {
+                String m = e.getMessage() == null ? "" : e.getMessage();
+                boolean busy = m.contains("Text file busy") || m.contains("ETXTBSY");
+                if (!busy) throw e;
+                last = e;
+                if (attempt < 2) {
+                    reapSelfProots();
+                    try { Thread.sleep(500L * (attempt + 1)); } catch (InterruptedException ie) {}
+                }
+            }
+        }
+        throw (last != null) ? last : new java.io.IOException("open failed: " + out);
+    }
+
+    /** vc85 追加案1①（前置清场，与生产壳同款）：SIGKILL 自家 uid 孤儿 proot
+     *  （EngineManager.reapOrphanProots 同款 uid 口径；红线：只清自家 uid）。
+     *  清场失败不挡主流程——②开文件重试兜底。 */
+    static void reapSelfProots() {
+        try {
+            int myUid = android.os.Process.myUid();
+            Process ps = new ProcessBuilder("ps", "-A").redirectErrorStream(true).start();
+            java.io.BufferedReader rd = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(ps.getInputStream()));
+            String line;
+            int killed = 0;
+            while ((line = rd.readLine()) != null) {
+                String[] cols = line.trim().split("\\s+");
+                if (cols.length < 9 || !cols[8].endsWith("libproot.so")) continue;
+                int uid;
+                try {
+                    java.util.regex.Matcher um = java.util.regex.Pattern
+                            .compile("u(\\d+)_a(\\d+)").matcher(cols[0]);
+                    if (!um.find()) continue;
+                    uid = Integer.parseInt(um.group(1)) * 100000
+                            + Integer.parseInt(um.group(2)) + 10000;
+                } catch (Exception e) { continue; }
+                if (uid != myUid) continue; // 红线：只清自家 uid，别家绝不碰
+                try {
+                    android.system.Os.kill(Integer.parseInt(cols[1]),
+                            android.system.OsConstants.SIGKILL);
+                    killed++;
+                } catch (Exception ignore) {}
+            }
+            rd.close();
+            ps.waitFor();
+            if (killed > 0) BootLogFeed.log("INFO", "[vc85] 导入前置清场：SIGKILL 自家残留 proot "
+                    + killed + " 个（uid=" + myUid + "，防 ETXTBSY）");
+        } catch (Throwable ignore) { /* 清场失败不挡主流程 */ }
     }
 
     /** 深删（限自家 filesDir 内使用）。 */

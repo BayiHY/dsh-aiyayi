@@ -227,6 +227,11 @@ public final class RuntimeExtractor {
                                             long totalEntries, ProgressTick tick,
                                             String packSha256) throws Exception {
         Result r = new Result();
+        // ---- vc85 追加案1（ETXTBSY 治本·前置清场，12-14 06:34 K20 实锤）：解包前把
+        //      自家 uid 名下还活着的 proot 收干净——上一轮 proot 未退干净会握着 rootfs
+        //      内文件句柄（libproot.so Text file busy），重导解包写不进。识别思路复用
+        //      EngineManager.reapOrphanProots（ps -A 扫 libproot.so，红线=只清自家 uid）。
+        reapSelfProots();
         byte[] buf = new byte[1 << 20];
         // ---- 解包（staging 目录先写满，成功后 rootfs.old 删→rename 原子换入）----
         File base = new File(files, RUNTIME_DIR);
@@ -317,7 +322,7 @@ public final class RuntimeExtractor {
                     }
                     entries++;
                 } else {
-                    OutputStream o = new FileOutputStream(out);
+                    OutputStream o = openOutputRetrying(out);
                     long left = te.getSize();
                     while (left > 0) {
                         int chunk = (int) Math.min(buf.length, left);
@@ -488,12 +493,72 @@ public final class RuntimeExtractor {
 
     private static void copyFile(File src, File dst) throws Exception {
         InputStream in = new FileInputStream(src);
-        OutputStream o = new FileOutputStream(dst);
+        OutputStream o = openOutputRetrying(dst);
         byte[] b = new byte[1 << 16];
         int n;
         while ((n = in.read(b)) > 0) o.write(b, 0, n);
         o.close();
         in.close();
+    }
+
+    /** vc85 追加案1②（ETXTBSY 短退避重试）：开文件写撞 Text file busy（文件正被自家
+     *  残留 proot 执行/握柄，12-14 06:34 K20 实锤）时退避重试 500ms×3，退避间隙顺手
+     *  再收一轮自家 proot；重试仍炸才真抛（报给调用方走失败链）。非 busy 类异常照抛。 */
+    private static OutputStream openOutputRetrying(File out) throws Exception {
+        java.io.IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return new FileOutputStream(out);
+            } catch (java.io.IOException e) {
+                String m = e.getMessage() == null ? "" : e.getMessage();
+                boolean busy = m.contains("Text file busy") || m.contains("ETXTBSY");
+                if (!busy) throw e;
+                last = e;
+                if (attempt < 2) {
+                    reapSelfProots(); // 退避间隙再清一轮（进程退出后句柄才释放）
+                    try { Thread.sleep(500L * (attempt + 1)); } catch (InterruptedException ie) {}
+                }
+            }
+        }
+        throw (last != null) ? last : new java.io.IOException("open failed: " + out);
+    }
+
+    /** vc85 追加案1①（前置清场）：SIGKILL 自家 uid 的孤儿 proot——上一轮未退干净的
+     *  proot 握着 rootfs 文件句柄会让重导解包撞 ETXTBSY。识别复用
+     *  EngineManager.reapOrphanProots 的 uid 口径（ps -A 扫 libproot.so，
+     *  uN_aM → uid；红线：只清自家 uid，别家绝不碰）。清场失败不挡主流程——
+     *  还有②开文件重试兜底。 */
+    static void reapSelfProots() {
+        try {
+            int myUid = android.os.Process.myUid();
+            Process ps = new ProcessBuilder("ps", "-A").redirectErrorStream(true).start();
+            java.io.BufferedReader rd = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(ps.getInputStream()));
+            String line;
+            int killed = 0;
+            while ((line = rd.readLine()) != null) {
+                String[] cols = line.trim().split("\\s+");
+                if (cols.length < 9 || !cols[8].endsWith("libproot.so")) continue;
+                int uid;
+                try {
+                    java.util.regex.Matcher um = java.util.regex.Pattern
+                            .compile("u(\\d+)_a(\\d+)").matcher(cols[0]);
+                    if (!um.find()) continue;
+                    uid = Integer.parseInt(um.group(1)) * 100000
+                            + Integer.parseInt(um.group(2)) + 10000;
+                } catch (Exception e) { continue; }
+                if (uid != myUid) continue; // 红线：只清自家 uid，别家绝不碰
+                try {
+                    android.system.Os.kill(Integer.parseInt(cols[1]),
+                            android.system.OsConstants.SIGKILL);
+                    killed++;
+                } catch (Exception ignore) {}
+            }
+            rd.close();
+            ps.waitFor();
+            if (killed > 0) BootLogFeed.log("INFO", "[vc85] 导入前置清场：SIGKILL 自家残留 proot "
+                    + killed + " 个（uid=" + myUid + "，防 ETXTBSY）");
+        } catch (Throwable ignore) { /* 清场失败不挡主流程：②开文件重试兜底 */ }
     }
 
     /**

@@ -1786,7 +1786,17 @@ public class MainActivity extends Activity {
         bootBtn.setText("拉起环境");
         bootBtn.setEnabled(false);
         bootBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { startBootstrap(); }
+            @Override public void onClick(View v) {
+                // vc85 追加案2：失败重试按失败前的链路走——导入失败的重试钮重回 localpack
+                // 导入链（先探测目录，包在=确认框重导；不在=原 DSH-Go 自举链兜底），
+                // 防 token 超时/ETXTBSY 失败后点「重试」被带去 DSH-Go 链。
+                if (lastImportSource != null && lastImportSource.tar != null
+                        && lastImportSource.tar.isFile()) {
+                    startLocalPackImport(); // 内部重新 scanLocalPack 的确认框链
+                } else {
+                    startBootstrap();
+                }
+            }
         });
         page.addView(bootBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -2132,6 +2142,7 @@ public class MainActivity extends Activity {
     /** 本地包导入执行链（复用 env-upgrade 的重解包骨架：停引擎→bootstrapFromFile→重拉）。 */
     private void runLocalPackImport(final LocalPackSource src) {
         if (envUpgrading) { toast("导入进行中（boot_log 围观）"); return; }
+        lastImportSource = src; // vc85 追加案2：记源，失败重试钮按导入链重走
         toast("已交给 APP：导入解包进行中");
         envUpgrading = true;
         envUpgradingSince = System.currentTimeMillis();
@@ -2223,6 +2234,12 @@ public class MainActivity extends Activity {
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
                 EngineManager.writeLocalPackLedger(false, "fail", msg, 0, 0);
                 runOnUiThread(new Runnable() { @Override public void run() {
+                    // vc85 追加案2（失败报丧，07:00 李浩报"一直停在环境自举"）：导入失败
+                    // 必须在自举插页切错误态——红字摘要+重试钮。此前只发 EngineBanner
+                    // （8s 自收，自举页用户基本看不见），插页停在最后一条进度行装没事。
+                    // 红线：bootStatus==null（面板态）时 showBootError 内部护栏零动作，
+                    // 只剩 banner（原有兜底不动）。
+                    showBootError("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
                     showEngineBanner("本地包导入失败：" + msg);
                 } });
             } finally {
@@ -2651,6 +2668,8 @@ public class MainActivity extends Activity {
     private TextView basePackGuide;      // vc77：base 目录无包时的引导文案行
     private Button basePackDlBtn;        // vc77：下载 base 文件入口（复用 GiteeSource 线上通道）
     private Button basePackRefreshBtn;   // vc85 追加件：导入页「刷新」钮（重扫 /sdcard/aiyayi/base）
+    /** vc85 追加案2：最近一次导入的源（失败重试钮判定走哪条链；null=非导入态）。 */
+    private LocalPackSource lastImportSource;
 
     // ==================== vc15 钉④：历史横幅生命周期 ====================
     // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，
