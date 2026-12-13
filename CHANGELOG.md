@@ -5,6 +5,16 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.31.0（2026-12-13）
+- **TTS 全链自足：npm 装插件 = 完整能力交付，不假设宿主壳**。晓晓桥（edge-tts 本地合成）此前依赖三样外置件：python 的 `edge_tts` 包、桥脚本文件、记忆根 toolbox 里的拉起工具——官方壳裸装机（没装咱家 APK）三者皆无，TTS 等于没有。现在：
+  - **桥脚本随包分发**：现役流式桥正本入包 `assets/edge_tts_server_stream.py`，缺脚本时自动释放到运行时探测到的桥目录（拷完 sha256 字节对账）；**已就位的脚本绝不覆盖**（幂等，升级/重装零扰动）。
+  - **缺包自动装**：诊断出 `import edge_tts` 失败时自动 `pip install edge-tts==7.4.2`（版本钉死），装完重探 import 才算过；pypi 网络不可达时失败原因报进提示（含网络判定），绝不静默。
+  - **路径全部运行时探测、不写死本机路径**：DSH_HOME（env 优先，缺了 `~/.dsh` / `~/.dsh-launch` 都试）、桥目录三级探测（现有脚本位置优先 > `$DSH_HOME` 同级 `workspace/` > `~/.dsh-launch/workspace/`）、python3 绝对路径候选（`/usr/local/bin/python3` / `/usr/bin/python3`）+ PATH 兜底。
+  - **拉起链兜底扩宽**：keepalive 工具在位（咱家设备现状）照走它，行为零变化；不在位（官方壳裸装机）直接 `setsid nohup` 拉起——linux 侧从"keepalive 在位才管"改为恒为目标平台，自足之后没有"管不了"。桥活着依旧零动作（幂等口径不变）。
+  - **诊断文案四型进注入**：自愈成功带"这次自动补了什么"（缺包 pip 装 / 缺脚本释放）、拉起失败带原因（截 200 字）；沿用 tts.json `healReportedAt` 去重（一次自愈只报一次）。
+  - 边界：面板 bootstrap（APK 侧随包背料+拉起钩子）不在此包范围，1.30.13 的 vc84 面板已闭环；官方壳用户靠本包自足链补齐。
+- 升级后 lib 侧改动需重启 DSH 生效；无破坏性变更。
+
 ## 1.30.13（2026-12-13）
 - **自举补装 dsh-aiyayi-model（新手机还原链最后一块拼图）**：dsh-aiyayi-model 是唯一无 npm 源的私有件（file: 依赖，npm 404）——清数据重导后它缺失，引擎活着但 aiyayi-model 预设 never started。现在包内自带 model tarball（`tools/dsh-aiyayi-model-<ver>.tgz`，发布时 prepack 从 model 仓 git 归档快照现打，`*.tgz` 不进 git），启动早期自动检测缺口并**异步**补装（tar 解包为主路 / npm install 兜底，绝不阻塞引擎）；装成自动落 `.mig-pending` 守卫标志 + 清 `.mig-guard-status.json`，引擎重启后守卫链收尾。安全约束全内置：dev-link（开发软链）形态直接跳过绝不覆盖；版本比对防降级（在位 ≥ 包内版本不装）；安装意图账本幂等（同版本已装成不再装；失败可重试、同版本超 5 次放弃防循环）；全程 try-catch 兜底，自举失败只写日志绝不影响本体激活。
 - **修复 npm 包缺件（1.30.12 alarm-ledger 缺件案）**：files 白名单从逐文件列举改为 `lib/` 全量收录——1.30.12 的包漏掉 `lib/alarm-ledger.js`，npm 装的干净机加载 presence 时必然 ERR_MODULE_NOT_FOUND（本机因 dev-link 软链指 src 未触发）。新增发布自检（prepublishOnly）：npm pack 产物清单与 git 跟踪的 lib/** 逐文件对账，缺一即拦发布；另加工作树干净检查（tracked 有未提交改动即 FATAL，防"同版本号不同内容"复发）。
