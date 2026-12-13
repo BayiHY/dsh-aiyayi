@@ -414,6 +414,7 @@ public class MainActivity extends Activity {
         // 给「拉起环境」明显插页（v0.5.4：不自动拉，用户点按钮才开跑）。
         if (!RuntimeExtractor.isInstalled(getFilesDir())) {
             buildBootstrapHome();
+            maybeShowImportCorpseHint(); // vc84 ③：导入中断尸体检测+提示（SwipeUpClean 案收口）
             runProbe();
             return;
         }
@@ -867,6 +868,35 @@ public class MainActivity extends Activity {
     // vc58 ③：升级开始时刻（自愈判据——账本 ts 晚于它=真在跑；早于/缺失=卡死可复位）
     private volatile long envUpgradingSince = 0;
 
+    // ---- vc84 ⑥：拉起三段进度（插页 bootProg TextView 的弱引用；EngineManager 链只
+    //      推静态 stage 对象，UI 端 ticker 拉取——避免跨线程碰视图。WeakReference 防
+    //      插页重建后旧视图泄漏；null/GONE=无进度可显示）----
+    static final String[] BOOT_STAGES = {"面板 proot", "引擎拉起", "HTTP+token"};
+    static final java.util.concurrent.atomic.AtomicInteger bootStageNow
+            = new java.util.concurrent.atomic.AtomicInteger(0); // 0=未开始/1/2/3=段序
+    private java.lang.ref.WeakReference<TextView> bootProgressView = null;
+
+    /** vc84：EngineManager 链各阶段推进时调（任意线程安全——只写原子量）。 */
+    static void markBootStage(int stage1to3) {
+        if (stage1to3 >= 1 && stage1to3 <= 3) bootStageNow.set(stage1to3);
+    }
+
+    /** vc84：插页 ticker 每拍拉取三段进度刷 bootProg 文本（UI 线程）。 */
+    private void refreshBootProgress() {
+        java.lang.ref.WeakReference<TextView> wr = bootProgressView;
+        TextView v = wr == null ? null : wr.get();
+        if (v == null) return;
+        int s = bootStageNow.get();
+        if (s < 1 || !relaunchTickerOn) { v.setVisibility(View.GONE); return; }
+        StringBuilder b = new StringBuilder("拉起进度：");
+        for (int i = 1; i <= 3; i++) {
+            b.append(i <= s ? "◉" : "○").append(BOOT_STAGES[i - 1]);
+            if (i < 3) b.append(' ');
+        }
+        v.setText(b.toString());
+        v.setVisibility(View.VISIBLE);
+    }
+
     /** aiyayi://env-upgrade 处理（先弹确认框——换代是大动作，用户可反悔）。
      *  vc56 ②：u 可空（既有调用兼容）——带 ?source=gitee 时走线上整包通道。 */
     private void handleEnvUpgradeLink(android.net.Uri u) {
@@ -1126,6 +1156,7 @@ public class MainActivity extends Activity {
     private static final String K_AUTOLAUNCH_VER = "autoLaunchDoneVer";
     /** vc70：自动点火钮 tag（autoTapRelaunch 按它命中——文案解耦，69 回炉案修复）。 */
     private static final String AUTO_TAP_TAG = "vc70.autoTapRelaunch";
+    private static final String REAL_CAUSE_TAG = "vc84.realCause"; // vc84：真实死因行 tag
 
     /** 本次安装后首启判定：包 versionCode 与标记不一致=新装/升级后首启。 */
     /** vc44 ④：自动拉起开关（默认关）——读 3091 面板 config.json 的 auto_relaunch
@@ -1212,6 +1243,31 @@ public class MainActivity extends Activity {
         st.setGravity(android.view.Gravity.CENTER);
         st.setPadding(0, dp(10), 0, 0);
         page.addView(st);
+
+        // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
+        //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
+        //      平时 GONE；失败路径 refreshEngineCause() 填充后可见。 ----
+        final TextView realCause = new TextView(this);
+        realCause.setTextColor(Color.parseColor("#FFB84C"));
+        realCause.setTextSize(12);
+        realCause.setTypeface(Typeface.MONOSPACE, Typeface.BOLD); // 等宽加粗（真死因原文行）
+        realCause.setGravity(android.view.Gravity.CENTER);
+        realCause.setPadding(0, dp(8), 0, 0);
+        realCause.setVisibility(View.GONE);
+        realCause.setTag(REAL_CAUSE_TAG); // vc70 教训：按 tag 命中（文案解耦）
+        page.addView(realCause);
+
+        // ---- vc84 ⑥拉起三段进度（面板 proot→引擎 spawn→HTTP+token）：复用 vc82
+        //      导入进度模式。bootStageEngine 静态对象由 EngineManager 链回调推进；
+        //      此 TextView 实时显示"⓿/➌ 引擎拉起中…"。 ----
+        final TextView bootProg = new TextView(this);
+        bootProg.setTextColor(Color.parseColor("#4CD97B"));
+        bootProg.setTextSize(12);
+        bootProg.setGravity(android.view.Gravity.CENTER);
+        bootProg.setPadding(0, dp(6), 0, 0);
+        bootProg.setVisibility(View.GONE);
+        page.addView(bootProg);
+        bootProgressView = new java.lang.ref.WeakReference<>(bootProg);
 
         Button back = new Button(this);
         back.setText("先回主面板");
@@ -1340,6 +1396,7 @@ public class MainActivity extends Activity {
                 if (bootElapsed != null) {
                     bootElapsed.setText("已用时 " + (System.currentTimeMillis() - relaunchT0) / 1000 + "s");
                 }
+                refreshBootProgress(); // vc84 ⑥：三段进度（面板→引擎→HTTP+token）
                 if (!isFinishing() && relaunchTickerOn) {
                     bootTerm.postDelayed(this, 500);
                 }
@@ -1367,6 +1424,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
+                    BootLogFeed.openDeathCauseCatch(); // vc84 ④：开死亡证据捕获窗（本轮专属）
                     EngineManager.start(MainActivity.this,
                             EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                     EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
@@ -1377,15 +1435,41 @@ public class MainActivity extends Activity {
                 } catch (final Exception e) {
                     relaunchTickerOn = false;
                     EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
+                    final String cause = BootLogFeed.takeDeathCause(); // vc84：关窗取死因
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             refreshTerminal(); // 失败行已由 fail() 写入流（红色置顶复述）
+                            // vc84 ④：真实死因行上屏（exitCode+引擎最后一行错误）——
+                            // 替代"笼统 adb 文案"（K20 误导案：真死因=llm 版本闸，APP 却引导用户查 adb）
+                            View pg = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            TextView rc = findRealCauseView(pg);
+                            if (rc != null) {
+                                String msg = e.getMessage() == null ? "" : e.getMessage();
+                                String shown = "";
+                                if (msg != null && !msg.isEmpty()) shown += msg + "\n";
+                                if (!cause.isEmpty()) shown += cause;
+                                if (!shown.isEmpty()) {
+                                    rc.setText(shown.trim());
+                                    rc.setVisibility(View.VISIBLE);
+                                }
+                            }
                             go.setEnabled(true);
                         }
                     });
                 }
             }
         }, "aiyayi-relaunch").start();
+    }
+
+    /** vc84 ④：插页里找真实死因行（按 tag 命中，文案解耦——vc70 教训）。 */
+    private TextView findRealCauseView(View page) {
+        if (!(page instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup pg = (android.view.ViewGroup) page;
+        for (int i = 0; i < pg.getChildCount(); i++) {
+            View c = pg.getChildAt(i);
+            if (REAL_CAUSE_TAG.equals(c.getTag()) && c instanceof TextView) return (TextView) c;
+        }
+        return null;
     }
 
     /** 顺手项（李浩 2026-11-29 拍板）：手点拉起 120s 异常线自动取证——复用 tools/smoke_test.sh
@@ -1630,6 +1714,21 @@ public class MainActivity extends Activity {
     /** 自举引导页（v0.5.0）：检测 DSH-Go → 展示状态 → 用户主动点「拉起环境」才开跑（绝不静默自动）。 */
     private void buildBootstrapHome() {
         setContentView(buildBootstrapView());
+    }
+
+    // ---- vc84 ③：导入中断尸体检测（SwipeUpClean 杀 APP 后账本残留 active=true 尸体）。
+    //      TODO(vc84+) 断点续传：解包阶段记账已落位条目数、重启后跳过已完成条目
+    //      （staging 目录保留是前提——现链 rmrf(staging) 全清重解）。本期做"检测+清理+提示"，
+    //      续传留桩：ImportResumer.checkAndClean 只复位账本不动 staging。 ----
+    private void maybeShowImportCorpseHint() {
+        final String hint = ImportResumer.checkAndClean(this);
+        if (hint == null) return;
+        bootStatus.post(new Runnable() { @Override public void run() {
+            if (bootStatus != null) {
+                bootStatus.setText("⚠ " + hint);
+                bootStatus.setTextColor(Color.parseColor("#E8B84C")); // 琥珀（vc77 引导行同款）
+            }
+        } });
     }
 
     private LinearLayout buildBootstrapView() {
@@ -2002,6 +2101,10 @@ public class MainActivity extends Activity {
                 if (!r.ok) throw new Exception("导入解包失败：" + r.error);
                 BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
                 MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version), "localpack:" + src.tar.getName());
+                // vc84 ②：导入收尾——profile 层声明补写+引擎版本核对/自动升级（失败不挡拉起）
+                BootLogFeed.stage("[vc84] 导入收尾：profile 声明核对+引擎版本核对");
+                final String fin = postImportFinalize();
+                BootLogFeed.ok("[vc84] 导入收尾完成（" + fin + "）");
                 // vc81 ④：装依赖阶段显性化——minimal 包首次拉起守卫 pnpm 现场装（约 1-2 分钟），
                 // 此前这段只有黑盒等待；boot_log 里 [mig] RAW 行滚动即装依赖进行中。
                 BootLogFeed.stage("重拉引擎（首次拉起守卫现场装依赖 pnpm，约 1-2 分钟）");
@@ -2028,6 +2131,71 @@ public class MainActivity extends Activity {
                 EngineManager.writeLocalPackLedger(false, "done", "", 0, 0);
             }
         } }, "localpack-import").start();
+    }
+
+    // ==================== vc84 ②：导入链收尾——自动核版本+补写声明（base 职责重划配套） ====================
+    // 新 base 镜像只含环境料（骨架 + phone 四件正本 + profile 层），不含引擎版本。
+    // 收尾两件事（导入完成后、重拉引擎前调）：
+    // ①profile 层 cordis.patch.yml 缺关键段（K20 stripped 变体案）→ 从 APK assets 模板补写；
+    // ②引擎版本 ≠ npmmirror latest 且联网可达 → 触发既有 npm 升级链（engine-npm-upgrade
+    //  同款执行体；镜像骨架态版本读不到按"需升级"处理，latest 查不到（离线）如实跳过）。
+    // 任何一步失败都只落日志不挡拉起（守卫链会现场装 ^latest，用户侧还有面板"检查更新"）。
+
+    /** 收尾主入口（导入线程调；返回摘要行落 boot-log）。 */
+    private String postImportFinalize() {
+        StringBuilder out = new StringBuilder();
+        try {
+            // ① profile 层关键段补写（幂等）
+            String heal = BootstrapHeal.ensureCordisPatchSections(
+                    EngineManager.rootfsDir(this));
+            if (heal != null) {
+                BootLogFeed.log("INFO", "[vc84] profile 层声明补写：" + heal);
+                out.append("声明补写:").append(heal).append("；");
+            } else {
+                BootLogFeed.ok("[vc84] profile 层关键声明段在位（无需补写）");
+                out.append("声明在位；");
+            }
+            // ①b profile 依赖补写（web-t 实载实验：insert 段要 dsh-aiyayi 包真在才有预设）
+            String dep = BootstrapHeal.ensureProfileDependency(
+                    EngineManager.rootfsDir(this));
+            if (dep != null) {
+                BootLogFeed.log("INFO", "[vc84] profile 依赖补写：" + dep);
+                out.append("依赖补写；");
+            }
+        } catch (Throwable t) {
+            BootLogFeed.fail("[vc84] profile 层声明补写异常（不挡拉起）："
+                    + t.getClass().getSimpleName() + " " + t.getMessage());
+            out.append("声明补写异常；");
+        }
+        try {
+            // ② 引擎版本核对（联网可达才动作）
+            String local = BootstrapHeal.engineVersionOnDisk(EngineManager.rootfsDir(this));
+            String latest = BootstrapHeal.npmLatestVersion();
+            if (latest == null) {
+                BootLogFeed.log("INFO", "[vc84] npmmirror 不可达（离线导入）——跳过版本核对"
+                        + "（盘上版本=" + (local == null ? "骨架态" : local) + "；"
+                        + "守卫链将按 package.json 区间现场装，面板可后续「检查更新」）");
+                out.append("离线跳过版本核对；");
+                return out.toString();
+            }
+            if (local == null || MainActivity.compareNpmVersions(local, latest) == -1) {
+                BootLogFeed.stage("[vc84] 引擎版本落后（盘上=" + (local == null ? "骨架态" : local)
+                        + " / latest=" + latest + "）——走既有 npm 升级链（静默，boot-log 围观）");
+                EngineManager.upgradeEngineNpm(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), latest);
+                BootLogFeed.ok("[vc84] 引擎自动升级完成 → " + latest);
+                out.append("引擎升级→").append(latest).append("；");
+            } else {
+                BootLogFeed.ok("[vc84] 引擎版本已是 latest（" + local + "）——无需升级");
+                out.append("引擎已是latest；");
+            }
+        } catch (Throwable t) {
+            // 升级失败不挡拉起：骨架态守卫链仍会现场装；如实落日志
+            BootLogFeed.fail("[vc84] 引擎自动升级未成（不挡拉起）：" + t.getMessage()
+                    + " —— 守卫链按 package.json 区间现场装，面板可后续「检查更新」");
+            out.append("自动升级未成(已留日志)；");
+        }
+        return out.toString();
     }
 
     /** 探测 DSH-Go 并刷引导页状态（onCreate 后异步跑）。 */

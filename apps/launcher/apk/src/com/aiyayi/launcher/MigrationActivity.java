@@ -646,6 +646,20 @@ public class MigrationActivity extends Activity {
                         if (!fr.firstMigration && fr.membersSkippedNewer > 0)
                             log("幂等保护命中（目标比包内新，未覆盖）：" + fr.conflictsDetail, WARN);
                         if (!fr.errorFiles.isEmpty()) log("坏件（未落位）：" + fr.errorFiles, RED);
+                        // vc84 ②：导入收尾——profile 层声明补写+引擎版本核对（K20 stripped 变体案）。
+                        // 失败只落 boot-log 不挡完成态（守卫链/面板"检查更新"兜底）。
+                        try {
+                            String heal = BootstrapHeal.ensureCordisPatchSections(
+                                    EngineManager.rootfsDir(self));
+                            BootLogFeed.log("INFO", "[vc84] 迁移包收尾 profile 声明："
+                                    + (heal == null ? "关键段在位（无需补写）" : heal));
+                            String dep = BootstrapHeal.ensureProfileDependency(
+                                    EngineManager.rootfsDir(self));
+                            if (dep != null) BootLogFeed.log("INFO", "[vc84] 迁移包收尾 profile 依赖：" + dep);
+                        } catch (Throwable healT) {
+                            BootLogFeed.log("INFO", "[vc84] 迁移包收尾 profile 声明核对异常："
+                                    + healT.getClass().getSimpleName());
+                        }
                         refreshDepsLine();
                         finishOk();
                     } });
