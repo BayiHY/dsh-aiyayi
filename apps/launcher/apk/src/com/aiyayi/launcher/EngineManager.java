@@ -1799,7 +1799,25 @@ public final class EngineManager {
             // vc81 ③a：四件套顺序重排——停引擎提前到收尸之前（旧序：面板隔离→收尸→停引擎，
             // 引擎活着时删 node_modules=句柄占用头号嫌疑；新序：面板隔离→停引擎→孤儿清扫→收尸→rename）。
             // vc13 ①+③：备份向 rename（errno+退避）在 upgradeInPlace 内部完成。
-            upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
+            // vc84 ②骨架态旁路：base 职责重划后 /opt/dsh 只有 package.json+lock（无 node_modules）
+            // ——旧链第一步 rename nm→backup 对缺失源 ENOENT 五连退避（1+3+6+10s）必炸。
+            // 骨架态（nm 下无 dsh package.json）跳过备份 rename 直接 npm install 定版；
+            // 失败无备份可回滚——rmrf 半残树+落 .mig-pending 守卫标志（下次拉起重试路）。
+            boolean skeleton = !new File(nm, "@deepseek-ai/dsh/package.json").isFile();
+            if (skeleton) {
+                BootLogFeed.log("INFO", "[vc84] 骨架态（/opt/dsh 无 node_modules）——跳过备份 rename，"
+                        + "npm install 直接定版（失败清残骸+落守卫标志留重试路）");
+                if (isRunning()) {
+                    BootLogFeed.stage("停引擎（骨架态安装前置，vc81 口径）");
+                    stop(ctx);
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                reapOrphanProots(ctx, true);
+            } else {
+                upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
+            }
             // ③ 一次性 proot 跑 npm install（定版，npmmirror 源——手机直连国内镜像）
             BootLogFeed.stage("npm install @deepseek-ai/dsh@" + target + "（一次性 proot）");
             ProotResult r = runInProot(ctx,
@@ -1827,6 +1845,13 @@ public final class EngineManager {
         } catch (Exception e) {
             // 回滚：备份 rename 回来（原子、秒级）
             BootLogFeed.fail("[vc56] 升级失败，自动回滚: " + e.getMessage());
+            // vc84 骨架态失败路：无备份可回滚——清半残树+落 .mig-pending 守卫标志（下次拉起重试）
+            if (!new File(nm, "@deepseek-ai/dsh/package.json").isFile() && !backup.isDirectory()) {
+                BootLogFeed.fail("[vc84] 骨架态安装失败——清半残树+落 .mig-pending（下次拉起守卫重试）");
+                try { rmrfQuiet(nm); } catch (Throwable ignore) {}
+                try { MigImporter.writeFlagAndHook(ctx.getFilesDir()); } catch (Throwable ignore) {}
+                throw e;
+            }
             if (backup.isDirectory()) {
                 try {
                     rollbackSwap(ctx, nm, backup);

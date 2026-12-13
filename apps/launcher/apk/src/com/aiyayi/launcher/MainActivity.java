@@ -2105,6 +2105,16 @@ public class MainActivity extends Activity {
                 BootLogFeed.stage("[vc84] 导入收尾：profile 声明核对+引擎版本核对");
                 final String fin = postImportFinalize();
                 BootLogFeed.ok("[vc84] 导入收尾完成（" + fin + "）");
+                // vc84 ②c：profile 依赖需 pnpm 现场装（dsh-aiyayi 等）——落守卫标志。
+                // 守卫脚本（vc84 版）检测 bin.js 在位则跳过引擎段，只装 panel 层（不降级引擎）。
+                try {
+                    MigImporter.writeFlagAndHook(getFilesDir());
+                    BootLogFeed.log("INFO", "[vc84] .mig-pending 守卫标志已落（首拉 pnpm 现场装 profile 依赖；"
+                            + "引擎 bin.js 在位则守卫跳过引擎段不降级）");
+                } catch (Throwable flagT) {
+                    BootLogFeed.fail("[vc84] 守卫标志落位失败：" + flagT.getMessage()
+                            + "（profile 依赖未装，aiyayi 预设可能缺失——面板补依赖后重拉）");
+                }
                 // vc81 ④：装依赖阶段显性化——minimal 包首次拉起守卫 pnpm 现场装（约 1-2 分钟），
                 // 此前这段只有黑盒等待；boot_log 里 [mig] RAW 行滚动即装依赖进行中。
                 BootLogFeed.stage("重拉引擎（首次拉起守卫现场装依赖 pnpm，约 1-2 分钟）");
