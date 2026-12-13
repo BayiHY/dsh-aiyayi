@@ -5,6 +5,12 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.30.13（2026-12-13）
+- **自举补装 dsh-aiyayi-model（新手机还原链最后一块拼图）**：dsh-aiyayi-model 是唯一无 npm 源的私有件（file: 依赖，npm 404）——清数据重导后它缺失，引擎活着但 aiyayi-model 预设 never started。现在包内自带 model tarball（`tools/dsh-aiyayi-model-<ver>.tgz`，发布时 prepack 从 model 仓 git 归档快照现打，`*.tgz` 不进 git），启动早期自动检测缺口并**异步**补装（tar 解包为主路 / npm install 兜底，绝不阻塞引擎）；装成自动落 `.mig-pending` 守卫标志 + 清 `.mig-guard-status.json`，引擎重启后守卫链收尾。安全约束全内置：dev-link（开发软链）形态直接跳过绝不覆盖；版本比对防降级（在位 ≥ 包内版本不装）；安装意图账本幂等（同版本已装成不再装；失败可重试、同版本超 5 次放弃防循环）；全程 try-catch 兜底，自举失败只写日志绝不影响本体激活。
+- **修复 npm 包缺件（1.30.12 alarm-ledger 缺件案）**：files 白名单从逐文件列举改为 `lib/` 全量收录——1.30.12 的包漏掉 `lib/alarm-ledger.js`，npm 装的干净机加载 presence 时必然 ERR_MODULE_NOT_FOUND（本机因 dev-link 软链指 src 未触发）。新增发布自检（prepublishOnly）：npm pack 产物清单与 git 跟踪的 lib/** 逐文件对账，缺一即拦发布；另加工作树干净检查（tracked 有未提交改动即 FATAL，防"同版本号不同内容"复发）。
+- **还原链守卫标志闭环（apps/launcher 配套）**：launcher.py 还原（_bk_apply_pack）成功后自动落 `.mig-pending` + 清 `.mig-guard-status.json`——还原包不含 node_modules，之前还原后守卫不触发、依赖链不铺；现在还原→重启→守卫 pnpm 重装→插件全链在位一条线跑通。顺带还原结果回写一行进 APP boot-log.jsonl（之前只落 /tmp 重启即清）。
+- 升级后 lib 侧改动需重启 DSH 生效；无破坏性变更。本机 dev-link 形态不受影响（自举对软链零动作）。
+
 ## 1.30.12（2026-12-12）
 - **memory_organize.triage 特征词分强弱**：治理预筛的教训特征词拆成强档（教训/坑/翻案/根因/铁律/规矩/定调）与弱档（订正/坐实）。弱词单独命中不再直接判 B 候选，落回 C/A/模糊带并降置信度、理由注明弱词；强弱混出按强档算并升置信；强词单独仍判 B。A/B/C/模糊带四档结构与"只读零写入、绝不自动动刀"纪律不变，只调判据降噪（密集档案里"坐实/订正"不再淹没真教训）。
 - **check-docs 单条已裁决豁免**：`docs-roots.json` 新增 `judgedDeadLinks`，支持 `{file, line, ref, reason}` 三因子全等命中（带理由留痕），也支持纯 ref 字符串的 refOnly 形式（全库同 ref 静音，慎用）。命中即 dead=false、归"已裁决静音"不报，refs 带 judged/judgedReason 并新增 judgedRefs 顶层数组、detail 报静音数；无配置/坏 JSON/非数组一律回退空，四档判定与设备标记判定不变。

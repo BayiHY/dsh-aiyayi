@@ -2178,6 +2178,22 @@ def _bk_line(msg):
         pass
 
 
+def _bootlog_line(text, level="INFO"):
+    """顺手项（2026-12-13 自举配套）：还原结果回写一行进 APP boot-log.jsonl
+    （插页围观页可见）。/tmp/aybk-apply.log 重启即清，boot-log 落 /sdcard 可留证。
+    文件不在/写不了（scoped storage 等场景）静默跳过，绝不影响还原本体。"""
+    path = "/sdcard/Download/DSH-Go/boot-log.jsonl"
+    try:
+        if not os.path.isfile(path):
+            return
+        with open(path, "a", encoding="utf-8") as _h:
+            _h.write(json.dumps({"ts": time.strftime("%H:%M:%S.000"),
+                                 "level": level, "text": str(text)[:200]},
+                                ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def _bk_build_config_pack(dest_dir):
     """vc42 备份：把当前 DSH 配置导出成迁移包（结构=现役 20261209 包实勘契约）。
     返回 (tar 路径, 包内成员数)。"""
@@ -2350,6 +2366,23 @@ def _bk_apply_pack(tarpath):
         except OSError as exc:
             err_log.append("symlink %s: %s" % (link, exc))
     removed = _bk_rotate(BK_ROOT, os.path.basename(tarpath))
+    # 2026-12-13 自举配套（口径订正：守卫脚本只认 .mig-pending 标志作触发闸，
+    # .mig-guard-status.json 只是执行状态记录——只清 status 守卫不会跑）：
+    # 还原后落 .mig-pending（守卫下次拉起必真跑一次 pnpm install，重铺
+    # node_modules——还原包不含 node_modules，_BK_ROOT_EXCLUDES 排除）+
+    # 清 .mig-guard-status.json（旧状态清场，守卫执行后覆盖写新状态）。
+    # 失败不阻断还原结果，只进 aybk 日志。
+    try:
+        with open(os.path.join(home, ".mig-pending"), "w") as _h:
+            _h.write(str(int(time.time())))
+        _bk_line("restore guard: .mig-pending dropped (守卫将重装依赖)")
+    except OSError as exc:
+        _bk_line("restore guard WARN: .mig-pending 未落地: %s" % exc)
+    try:
+        os.remove(os.path.join(home, ".mig-guard-status.json"))
+        _bk_line("restore guard: .mig-guard-status.json cleared")
+    except OSError:
+        pass
     return {"applied": len(apply_log), "backed_up": len(bak_log),
             "skipped": len(skip_log), "errors": err_log,
             "applied_list": apply_log[:12], "backed_up_list": bak_log[:8],
@@ -2366,11 +2399,14 @@ def _bk_apply_worker(tarpath):
         _BK_APPLY_LAST["state"] = r
         _bk_line("restore ok: %s applied=%s rotated=%s"
                  % (r["tar"], r["applied"], len(r["rotated_away"])))
+        _bootlog_line("[mig-restore] 还原完成 %s（%d 件）；重启引擎生效，守卫将重装依赖"
+                      % (r["tar"], r["applied"]))
     except Exception as exc:
         _BK_APPLY_LAST["state"] = {
             "ok": False, "error": "%s: %s" % (exc.__class__.__name__, exc)[:300],
             "tar": os.path.basename(str(tarpath))}
         _bk_line("restore FAIL: %s %s" % (exc.__class__.__name__, exc))
+        _bootlog_line("[mig-restore] 还原失败：%s %s" % (exc.__class__.__name__, exc))
     finally:
         _BK_APPLYING["on"] = False
 
