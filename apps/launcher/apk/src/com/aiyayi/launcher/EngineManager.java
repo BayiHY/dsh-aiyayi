@@ -902,17 +902,25 @@ public final class EngineManager {
         catch (Exception e) { assetsSha = ""; }
         try { dstSha = dst.isFile() ? MigImporter.sha256File(dst) : ""; }
         catch (Exception e) { dstSha = ""; }
-        boolean contentDiffers = !dstSha.isEmpty() && !assetsSha.isEmpty()
-                && !dstSha.equalsIgnoreCase(assetsSha);
-        if (!flagActive && !contentDiffers) return ""; // 无热修痕迹：正常 assets 覆盖
-
-        StringBuilder sb = new StringBuilder();
-        if (flagActive) sb.append("标记在位");
-        if (contentDiffers) {
-            if (sb.length() > 0) sb.append(" + ");
-            sb.append("落位件≠assets 版（sha 对尺兜底闸）");
+        // vc82 解冻（真机无进度条根因②，boot-log 实锤：vc81 装机后每次拉起都
+        // "vc41 面板热修闸门：落位件≠assets 版（sha 对尺兜底闸）——跳过 assets 覆盖"，
+        // 运行面板冻结在 vc80 时代部署件 bda319bd——upProgressTick/upgrade_lock 全部
+        // 到不了浏览器）：B 档"标记丢失但内容≠assets 就跳过覆盖"与"装机即更新"根本
+        // 冲突——每次正常发版 assets 必变、落位件必≠assets，闸门从此常闭，此后所有
+        // 版本的前端增量（含 vc81 进度面板）全被冻结。
+        // 新判据：A. 标记在位=真热修在场 → 守（跳过覆盖，原语义+原⑤对尺告警）；
+        // B. 标记丢失 → assets 版必胜（正常发版链，sha 差异降级为日志留痕不拦）。
+        // 真需要保内容的场景（热修包标记写盘失败）由热修包重放兜底。
+        if (!flagActive) {
+            if (!dstSha.isEmpty() && !assetsSha.isEmpty() && !dstSha.equalsIgnoreCase(assetsSha)) {
+                BootLogFeed.log("INFO", "[vc82] 面板部署件将更新：落位 sha=" + dstSha.substring(0, 8)
+                        + " → assets sha=" + assetsSha.substring(0, 8)
+                        + "（旧版 vc41 contentDiffers 冻结闸摘除——曾把运行面板冻结在 vc80 时代）");
+            }
+            return ""; // 无热修标记：assets 版必胜（装机即更新正常链）
         }
-        sb.append("——跳过 assets 覆盖 launcher.py");
+
+        StringBuilder sb = new StringBuilder("标记在位——跳过 assets 覆盖 launcher.py");
         // ⑤ 三方对尺告警（热修包 manifest 若在位）
         try {
             File[] pack = MigImporter.locatePanelHotfixPack(ctx);
@@ -1626,6 +1634,12 @@ public final class EngineManager {
      * decide() 走"进程消失=SKIP"分支不会中途拉回（PanelWatchdog 现行判定核语义）。
      * 升级窗收口后由 EngineManager.start() 的 panelBoot 并行线程自动带回来。
      */
+    /**
+     * vc13 ②：升级窗隔离面板 proot。
+     * vc82 注：调用点已全部摘除（杀面板=进度卡无渲染载体，真机无进度条根因③）；
+     * 方法保留作应急手动件（排障时可从断点/临时调用触发），不再进常规链。
+     */
+    @SuppressWarnings("unused")
     private static void quarantinePanelForUpgrade(Context ctx) {
         try {
             BootLogFeed.stage("[vc13] 升级窗隔离：停 3091 面板 proot（同 uid 句柄占用嫌疑源）");
@@ -1708,7 +1722,12 @@ public final class EngineManager {
     private static void upgradeInPlace(Context ctx, File nm, File backup,
                                        String tag, boolean forward, boolean stopEngineFirst) throws Exception {
         // ②升级窗隔离（3091 面板 proot=同 uid 句柄最大嫌疑）
-        quarantinePanelForUpgrade(ctx);
+        // vc82 摘除：隔离把面板 proot 杀掉，npm install 全程（1-10 分钟）面板不在服——
+        // 前端就算拿到锁态+bootlog 也没有渲染载体（真机无进度条根因③）。句柄嫌疑改由
+        // 既有三层兜：①引擎先停（本方法下一步）②孤儿清扫③rename 分段退避；
+        // 面板 python 绝不 open node_modules 下的文件（launcher.py 全代码无此路径）。
+        // 升级收尾 startEngineAndPanel 常态并行链自动带回面板。
+        BootLogFeed.log("INFO", "[vc82] 面板 proot 保留在服（vc13 隔离摘除：杀面板=进度卡无渲染载体，句柄风险由停引擎+退避 rename 兜）");
         // ①停引擎提前（vc81 ③a：先杀持句柄的大头，再动目录树）
         if (stopEngineFirst && isRunning()) {
             BootLogFeed.stage("停引擎（npm 升级前置，vc81 提前到收尸之前）");
@@ -1846,13 +1865,90 @@ public final class EngineManager {
                 fo.close();
             }
         } catch (Throwable ignore) {} // 账本失败不挡升级（内存标志仍是主闸）
+        // vc82：panel-ledger 镜像落点（面板 proot /root/.dsh-launch bind 实位——vc81 ②
+        // 只写 rootfs 树面板读不到，upgrade_lock 恒 false=真机升级进度卡永不显示根因①）。
+        try {
+            File led = panelLedgerDir();
+            if (led != null) {
+                org.json.JSONObject o = new org.json.JSONObject();
+                try {
+                    o.put("active", true);
+                    o.put("kind", "npm-upgrade");
+                    o.put("target", target == null ? "" : target);
+                    o.put("ts", System.currentTimeMillis());
+                } catch (Exception ignore) {}
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(led, "engine-upgrade-active.json"));
+                fo.write(o.toString().getBytes("UTF-8"));
+                fo.close();
+            }
+        } catch (Throwable ignore) {}
     }
 
     private static void deleteUpgradeLockLedger(Context ctx) {
         try {
             new File(ctx.getFilesDir(), "runtime/rootfs/root/.dsh-launch/engine-upgrade-active.json").delete();
         } catch (Throwable ignore) {}
+        // vc82：同步清 panel-ledger 镜像（vc81 ② 只写 rootfs 树、面板 bind 的是 panel-ledger，
+        // 升级窗拉起闸在面板侧形同虚设——写读两端正位后两侧同删，防读侧拿到删侧残留）
+        try {
+            new File(panelLedgerDir(), "engine-upgrade-active.json").delete();
+        } catch (Throwable ignore) {}
     }
+
+    // ==================== vc82：进度账本正位（升级锁/导入进度共用面板可见位） ====================
+    // 根因（2026-12-13 实锤）：面板 proot 的 /root/.dsh-launch bind 源=filesDir/panel/
+    // panel-ledger/（startPanel bind 段），而 vc81 ② 锁账本写 runtime/rootfs/root/
+    // .dsh-launch/（rootfs 树）——两个目录毫无交集，面板 /api/status 的 upgrade_lock
+    // 恒 false → 前端进度卡永不显示（李浩真机点升级无进度条的根因，boot-log
+    // "vc41 面板热修闸门：跳过覆盖" 是另一独立根因，见 panelHotfixGate）。
+    // 修法=双写：rootfs 树落点保留（app 侧自读惯例不破），panel-ledger 加镜像——
+    // 面板读 bind 位即得，零新权限零新 bind。
+    /** panel-ledger 实位（bind 源；AppCtx 未注入时回 null，调用方静默跳过）。 */
+    static File panelLedgerDir() {
+        try {
+            File d = new File(AppCtx.get().getFilesDir(), "panel/panel-ledger");
+            return d.isDirectory() || d.mkdirs() ? d : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** vc82：本地导入进度账本（/api/import_state 数据源）——active=true 进行中，
+     *  收尾写 active=false（面板据 started_ts 算总耗时）。panel-ledger 主落点 +
+     *  /sdcard/1/dsh/ 巡检位；mtime>30min 由面板侧兜底判残账（APP 被杀场景）。 */
+    public static void writeLocalPackLedger(boolean active, String phase, String note,
+                                            long done, long total) {
+        org.json.JSONObject o = new org.json.JSONObject();
+        try {
+            o.put("active", active);
+            o.put("kind", "localpack");
+            o.put("phase", phase == null ? "" : phase);
+            o.put("note", note == null ? "" : note);
+            o.put("done", done);
+            o.put("total", total);
+            o.put("ts", System.currentTimeMillis());
+            o.put("started_ts", startedTsHolder());
+        } catch (Throwable ignore) {}
+        String data = o.toString() + "\n";
+        File led = panelLedgerDir();
+        if (led != null) {
+            try {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(led, "localpack-active.json"));
+                fo.write(data.getBytes("UTF-8"));
+                fo.close();
+            } catch (Throwable ignore) {}
+        }
+        try {
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(new File("/sdcard/1/dsh/localpack-active.json"));
+            fo.write(data.getBytes("UTF-8"));
+            fo.close();
+        } catch (Throwable ignore) {}
+    }
+
+    /** 导入开始时刻（epoch ms；0=未知——进程重启后账本只剩 mtime 可依）。 */
+    private static volatile long localPackStartedTs = 0;
+    static long startedTsHolder() { return localPackStartedTs; }
+    static void setLocalPackStartedTs(long ts) { localPackStartedTs = ts; }
 
     /**
      * vc13 fix9：还原向换目录（升级失败回滚用）。与 preUpgradeSweep 的方向性区别：
@@ -1921,8 +2017,9 @@ public final class EngineManager {
         UPGRADE_PAUSE_UNTIL = System.currentTimeMillis() + 20 * 60_000L;
         EngineLog.append(ctx, "[vc58] 升级暂停窗开启（快修还原向，20min 兜底）");
         try {
-            // vc13 ②：快修还原向同样隔离面板 proot（11:20 快修 rename 失败案同嫌）
-            quarantinePanelForUpgrade(ctx);
+            // vc13 ②：快修还原向隔离面板 proot（11:20 快修 rename 失败案同嫌）
+            // vc82 摘除（同 upgradeInPlace 口径）：杀面板=升级窗内进度卡无渲染载体；
+            // 句柄风险由停引擎+rmrfChecked 逐字报错兜底。
             // 换文件前先停引擎（node 活着时换 lib/bin.js 是事故源；stop 对死引擎幂等）
             if (isRunning()) {
                 BootLogFeed.stage("停引擎（快修还原前置）");

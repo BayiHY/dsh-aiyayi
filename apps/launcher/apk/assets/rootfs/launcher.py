@@ -1369,6 +1369,55 @@ def api_boot_log():
     return {"ok": True, "count": len(events), "source": used, "events": events[-200:]}
 
 
+def _localpack_ledger_read():
+    """vc82：导入进度账本读取（APP 侧 localpack-active.json 三落点）。
+    数据语义：active=true=导入进行中（phase/done/total 实时）；active=false=收尾定格
+    （ts=收尾时刻，前端据 started_ts 算总耗时）。mtime>30min 视为 APP 被杀残账，
+    照常返回但置 stale=true（前端当已结束渲染，防永久转圈）。"""
+    import os as _os
+    candidates = [
+        "/root/.dsh-launch/localpack-active.json",      # panel-ledger bind 位（主）
+        "/sdcard/1/dsh/localpack-active.json",           # 巡检位
+        "/storage/emulated/0/Android/data/com.aiyayi.launcher/files/localpack-active.json",
+    ]
+    for p in candidates:
+        try:
+            st = _os.stat(p)
+            if time.time() - st.st_mtime > 30 * 60:
+                return {"ok": True, "ledger": None, "stale": True, "source": p}
+            with open(p, "r", encoding="utf-8") as f:
+                j = json.load(f)
+            return {"ok": True, "ledger": j, "stale": False, "source": p}
+        except FileNotFoundError:
+            continue
+        except Exception:
+            continue
+    return {"ok": True, "ledger": None, "stale": False, "source": None}
+
+
+def api_import_state():
+    """vc82：本地导入进度状态（面板导入页进度卡数据源）。
+    返回 {ok, active, phase, done, total, note, started_ts, ended_ts, source}；
+    账本不存在={active:False}（空闲态）。"""
+    j = _localpack_ledger_read()
+    led = j.get("ledger")
+    if not led:
+        return {"ok": True, "active": False, "stale": j.get("stale", False),
+                "source": j.get("source")}
+    return {
+        "ok": True,
+        "active": bool(led.get("active")),
+        "stale": j.get("stale", False),
+        "phase": led.get("phase", ""),
+        "done": led.get("done", 0),
+        "total": led.get("total", 0),
+        "note": led.get("note", ""),
+        "started_ts": led.get("started_ts", 0),
+        "ended_ts": led.get("ts", 0),
+        "source": j.get("source"),
+    }
+
+
 # ======================================================================
 # 5.4 「进入 DSH」动态地址（vc35 修复批：v0.5.7 commit cde189b 误删 def 行，
 #     函数体成了 api_boot_log 后面的不可达死代码，路由 404→500 已实测）。
@@ -1964,6 +2013,22 @@ def _bk_line(msg):
         pass
 
 
+def _bootlog_line(text, level="INFO"):
+    """顺手项（2026-12-13 自举配套）：还原结果回写一行进 APP boot-log.jsonl
+    （插页围观页可见）。/tmp/aybk-apply.log 重启即清，boot-log 落 /sdcard 可留证。
+    文件不在/写不了（scoped storage 等场景）静默跳过，绝不影响还原本体。"""
+    path = "/sdcard/Download/DSH-Go/boot-log.jsonl"
+    try:
+        if not os.path.isfile(path):
+            return
+        with open(path, "a", encoding="utf-8") as _h:
+            _h.write(json.dumps({"ts": time.strftime("%H:%M:%S.000"),
+                                 "level": level, "text": str(text)[:200]},
+                                ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def _bk_build_config_pack(dest_dir):
     """vc42 备份：把当前 DSH 配置导出成迁移包（结构=现役 20261209 包实勘契约）。
     返回 (tar 路径, 包内成员数)。"""
@@ -2139,6 +2204,23 @@ def _bk_apply_pack(tarpath):
         except OSError as exc:
             err_log.append("symlink %s: %s" % (link, exc))
     removed = _bk_rotate(BK_ROOT, os.path.basename(tarpath))
+    # 2026-12-13 自举配套（口径订正：守卫脚本只认 .mig-pending 标志作触发闸，
+    # .mig-guard-status.json 只是执行状态记录——只清 status 守卫不会跑）：
+    # 还原后落 .mig-pending（守卫下次拉起必真跑一次 pnpm install，重铺
+    # node_modules——还原包不含 node_modules，_BK_ROOT_EXCLUDES 排除）+
+    # 清 .mig-guard-status.json（旧状态清场，守卫执行后覆盖写新状态）。
+    # 失败不阻断还原结果，只进 aybk 日志。
+    try:
+        with open(os.path.join(home, ".mig-pending"), "w") as _h:
+            _h.write(str(int(time.time())))
+        _bk_line("restore guard: .mig-pending dropped (守卫将重装依赖)")
+    except OSError as exc:
+        _bk_line("restore guard WARN: .mig-pending 未落地: %s" % exc)
+    try:
+        os.remove(os.path.join(home, ".mig-guard-status.json"))
+        _bk_line("restore guard: .mig-guard-status.json cleared")
+    except OSError:
+        pass
     return {"applied": len(apply_log), "backed_up": len(bak_log),
             "skipped": len(skip_log), "errors": err_log,
             "applied_list": apply_log[:12], "backed_up_list": bak_log[:8],
@@ -2155,11 +2237,14 @@ def _bk_apply_worker(tarpath):
         _BK_APPLY_LAST["state"] = r
         _bk_line("restore ok: %s applied=%s rotated=%s"
                  % (r["tar"], r["applied"], len(r["rotated_away"])))
+        _bootlog_line("[mig-restore] 还原完成 %s（%d 件）；重启引擎生效，守卫将重装依赖"
+                      % (r["tar"], r["applied"]))
     except Exception as exc:
         _BK_APPLY_LAST["state"] = {
             "ok": False, "error": "%s: %s" % (exc.__class__.__name__, exc)[:300],
             "tar": os.path.basename(str(tarpath))}
         _bk_line("restore FAIL: %s %s" % (exc.__class__.__name__, exc))
+        _bootlog_line("[mig-restore] 还原失败：%s %s" % (exc.__class__.__name__, exc))
     finally:
         _BK_APPLYING["on"] = False
 
@@ -3459,6 +3544,16 @@ __MIG_TILE__
     </div>
     <div id="upProgStages" style="margin-top:6px;font-size:12px;line-height:1.8"></div>
   </div>
+  <div id="impProg" style="display:none;margin-top:10px;border:1px solid #2a3550;border-radius:8px;padding:10px 12px;background:#101828">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b id="impProgTitle" style="color:#5b9bd5;font-size:13px">环境导入进行中</b>
+      <span id="impProgElapsed" style="color:#8a93a6;font-size:11px">已用时 0s</span>
+    </div>
+    <div style="margin-top:6px;height:6px;background:#0a0f1a;border-radius:3px;overflow:hidden">
+      <div id="impProgBar" style="height:100%;width:0%;background:linear-gradient(90deg,#2d6cdf,#5b9bd5);transition:width .6s"></div>
+    </div>
+    <div id="impProgStages" style="margin-top:6px;font-size:12px;line-height:1.8"></div>
+  </div>
 </div>
 </div>
 
@@ -3578,6 +3673,7 @@ async function refresh(){
       }
     }catch(e){ /* 无日志文件时静默保持占位 */ }
     upProgressTick(s, bl0);   // vc81 ①：升级进度面板（数据源=锁态+bootlog 阶段行）
+    impProgressTick(bl0);     // vc82：导入进度面板（数据源=导入账本+bootlog [localpack] 行）
     const bd = $('btnDsh');
     // vc37：runtime_alive=false（自家环境 3090 未拉起）时按钮文案引导先拉起环境
     const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
@@ -3668,6 +3764,93 @@ function upProgressTick(s, bl){
     html = '<div style="color:#9fb3c8">升级链已启动（阶段行尚未写入 boot-log，约 1-2s 后出现）</div>';
   }
   $('upProgStages').innerHTML = html;
+}
+// ===== vc82：本地环境包导入进度面板 =====
+// 数据通道与升级进度（vc81 ①）同款：boot-log 阶段行过滤 + 账本态驱动。
+// 触发双源：①账本 active（/api/import_state，APP 写 panel-ledger——vc81 锁账本
+// 错位教训的正位版）；②bootlog 会话内有 [localpack] 行（账本残缺时兜底显示）。
+// 显示：阶段行列表（boot-log，人读）+ 进度条（账本 done/total，机器读）+ 计时。
+// 完成态（active=false 且 ended_ts 在 90s 内）定格显示总耗时后收卡。
+let impActive = false;        // 导入在途（供 refresh() 联动置灰）
+let impDoneShownAt = 0;       // 完成态收卡时刻
+const IMP_STAGE_PAT = /\[localpack\]|本地环境包导入开始|导入失败|导入完成/;
+function _impTsAgeSecs(tsStr){
+  // boot-log ts=HH:mm:ss.SSS 本地时区 → 距今秒数（跨午夜回退 86400 修正）
+  try{
+    const m = (tsStr || '').match(/(\d{2}):(\d{2}):(\d{2})/);
+    if (!m) return 1e9;
+    const d = new Date(); d.setHours(+m[1], +m[2], +m[3], 0);
+    let age = Math.round((Date.now() - d.getTime()) / 1000);
+    if (age < -43200) age += 86400;
+    return age;
+  }catch(e){ return 1e9; }
+}
+async function impProgressTick(bl){
+  const box = $('impProg'); if (!box) return;
+  let led = {};
+  try { led = (await jfetch('/api/import_state')) || {}; } catch(e) {}
+  const ledger = led.active ? led : null;
+  const events = (bl && bl.ok && bl.events) || [];
+  // 会话边界（与 upProgressTick 同款）：最后一条 session 分隔行之后
+  let startIdx = 0;
+  for (let i = 0; i < events.length; i++){
+    const t = events[i].text || '';
+    if (t.indexOf('=== session') >= 0 || events[i].t === 'init') startIdx = i;
+  }
+  const stageLines = events.filter((e, i) => i >= startIdx && IMP_STAGE_PAT.test(e.text || ''));
+  const hasLocalpack = stageLines.length > 0;
+  const lastFresh = hasLocalpack && _impTsAgeSecs(stageLines[stageLines.length - 1].ts) < 600;
+  // 完成态（账本收尾 10min 内且有阶段行）：展示 6s 后收卡，本会话旧行不再复活
+  const finished = !led.active && (led.ended_ts || 0) > 0
+      && (Date.now() - led.ended_ts) < 600000 && hasLocalpack;
+  if (ledger) impDoneShownAt = 0;   // 新一轮导入开始 → 清收卡记忆
+  if (impDoneShownAt && Date.now() - impDoneShownAt > 6000){
+    box.style.display = 'none'; impActive = false; return;
+  }
+  if (!ledger && !finished && !lastFresh){
+    box.style.display = 'none'; impActive = false; impDoneShownAt = 0; return;
+  }
+  box.style.display = '';
+  impActive = !!ledger;
+  // 进度条（账本口径：verify 按字节 / extract 按条目）
+  let pct = 0, phaseTxt = '';
+  if (ledger){
+    if (ledger.phase === 'verify') { pct = ledger.total > 0 ? Math.min(99, Math.round(ledger.done * 100 / ledger.total)) : 0; phaseTxt = '①/③ 校验中（sha256 流式）'; }
+    else if (ledger.phase === 'extract') { pct = ledger.total > 0 ? Math.min(100, Math.round(ledger.done * 100 / ledger.total)) : 0; phaseTxt = '②/③ 解包中'; }
+    else if (ledger.phase === 'proot') { pct = 99; phaseTxt = '③/③ proot 四件套'; }
+    else if (ledger.phase) { pct = 3; phaseTxt = ledger.phase; }
+    $('impProgBar').style.width = pct + '%';
+  }
+  // 阶段行列表（boot-log 人读流，升级卡同款渲染）
+  let html = stageLines.map(e => {
+    const lv = e.level || 'INFO';
+    const col = lv === 'OK' ? '#4ade80' : lv === 'FAIL' ? '#ff6b6b' : '#9fb3c8';
+    return '<div style="color:' + col + '">[' + esc(e.ts || '') + '] [' + esc(lv) + '] ' + esc(e.text || '') + '</div>';
+  }).join('');
+  if (!html) html = '<div style="color:#9fb3c8">导入链已启动（阶段行尚未写入 boot-log，约 1-2s 后出现）</div>';
+  $('impProgStages').innerHTML = (ledger
+      ? '<div style="color:#5b9bd5">' + esc(phaseTxt + ' ' + ledger.done + (ledger.total > 0 ? ' / ' + ledger.total : '') + '（' + pct + '%）') + '</div>'
+      : '') + html;
+  // 计时：started_ts（账本）或首条阶段行 ts
+  let startedMs = (led.started_ts || 0);
+  if (!startedMs && stageLines.length){
+    const m = (stageLines[0].ts || '').match(/(\d{2}):(\d{2}):(\d{2})/);
+    if (m){ const d = new Date(); d.setHours(+m[1], +m[2], +m[3], 0); startedMs = d.getTime(); }
+  }
+  const fmtSecs = (secs) => { const mm = Math.floor(secs / 60); return (mm > 0 ? mm + 'm ' : '') + (secs % 60) + 's'; };
+  if (startedMs && !finished){
+    const secs = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
+    $('impProgTitle').textContent = '环境导入进行中' + (phaseTxt ? '（' + phaseTxt + '）' : '');
+    $('impProgElapsed').textContent = '已用时 ' + fmtSecs(secs);
+  } else if (startedMs && finished){
+    const secs = Math.max(0, Math.round(((led.ended_ts || Date.now()) - startedMs) / 1000));
+    $('impProgTitle').textContent = '环境导入完成';
+    $('impProgBar').style.width = '100%';
+    $('impProgElapsed').textContent = '总耗时 ' + fmtSecs(secs);
+    if (!impDoneShownAt) impDoneShownAt = Date.now();
+  } else {
+    $('impProgElapsed').textContent = '…';
+  }
 }
 async function act(url){
   $('btnStart').disabled = true; $('btnStop').disabled = true;
@@ -4561,6 +4744,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 _send_mig_package(self, parse_qs(urlparse(self.path).query))
             elif path == "/api/boot_log":
                 self._send_json(api_boot_log())
+            elif path == "/api/import_state":
+                self._send_json(api_import_state())   # vc82：本地导入进度（账本读）
             elif path == "/api/plugin/status":
                 self._send_json(api_plugin_status())
             elif path == "/api/plugin/check":

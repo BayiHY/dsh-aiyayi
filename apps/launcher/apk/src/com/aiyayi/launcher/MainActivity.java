@@ -8,6 +8,7 @@ import android.os.Build;
 import android.content.Intent;
 import android.os.Bundle;
 import java.io.File;
+import java.util.Iterator;   // vc82：manifest.entries 求和用
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -1726,6 +1727,7 @@ public class MainActivity extends Activity {
         String expectSha256;  // 期望 sha256（minimal=manifest rootfsSha256；gitee 裸包=同名 .sha256 或 manifest）
         String version;       // 资产版本（写 rootfs.version）
         String describe;      // 人话描述（显示在按钮下）
+        long totalEntries;    // vc82：manifest.entries 条目总数（进度分母；读不到=0 退回估算）
     }
 
     /**
@@ -1905,6 +1907,18 @@ public class MainActivity extends Activity {
             s.expectSha256 = sha;
             s.version = m.optString("runtimeVersion", name);
             s.describe = name + " @ " + BASE_PACK_DIR;
+            // vc82：manifest.entries 条目总数 → 进度分母（entries={dir,file,symlink} 或标量皆兼容）
+            try {
+                org.json.JSONObject e = m.optJSONObject("entries");
+                if (e != null && e.length() > 0) {
+                    long t = 0;
+                    java.util.Iterator<String> it = e.keys();
+                    while (it.hasNext()) t += e.optLong(it.next(), 0);
+                    s.totalEntries = t;
+                } else {
+                    s.totalEntries = m.optLong("entries", 0);
+                }
+            } catch (Exception ignore) { s.totalEntries = 0; }
             return s;
         } catch (Exception e) {
             return null; // manifest 坏 = 当没找到（绝不盲解）
@@ -1942,7 +1956,16 @@ public class MainActivity extends Activity {
         envUpgradingSince = System.currentTimeMillis();
         BootLogFeed.resetSession();
         BootLogFeed.stage("本地环境包导入开始（LocalPackSource：" + src.tar.getName() + "）");
+        // vc82：导入进度账本（面板 /api/import_state 读）——写 panel-ledger（面板 proot
+        // /root/.dsh-launch bind 位，升级锁账本 vc81 的错位教训：只写 rootfs 树面板读不到），
+        // /sdcard 巡检位兜底。finally 必清；APP 被杀残账由面板侧 mtime>30min 超时兜底。
+        final long packBytes = src.tar.length();
+        final long totalEntries = src.totalEntries;
+        EngineManager.setLocalPackStartedTs(System.currentTimeMillis()); // vc82：账本 started_ts
+        EngineManager.writeLocalPackLedger(true, "localpack", src.tar.getName(),
+                packBytes, totalEntries);
         new Thread(new Runnable() { @Override public void run() {
+            final long[] lastLedgerMs = {0}; // 账本节流（≥1s 一写，别跟解包抢 IO；数组绕 inner-class final）
             try {
                 boolean wasRunning = EngineManager.isRunning();
                 if (wasRunning) {
@@ -1956,7 +1979,10 @@ public class MainActivity extends Activity {
                         // vc81 ④：本地导入进度落地——verify（sha256 流式）/extract（条目数）/
                         // proot（四件套）逐阶段回调进 boot_log（此前 verify 阶段零回调，
                         // 全程黑盒=李浩 08:08 报障根因）；ts 字段自带耗时锚点。
-                        if ("verify".equals(phase)) line = "①/③ 校验中 " + pct + "%（sha256 流式" + detail + "）";
+                        // vc82：verify/extract 换真百分比——verify 分母=tar.xz 实长，
+                        // extract 分母=manifest.entries 总数（RuntimeExtractor 按此算 pct），
+                        // 阶段行内不再重复出现两套百分比。
+                        if ("verify".equals(phase)) line = "①/③ 校验中（sha256 流式 " + done + "/" + total + " 字节）";
                         else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "%（已落位 " + done + " 条）· " + detail;
                         else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail + "（" + done + "/4）";
                         else line = detail;
@@ -1964,7 +1990,15 @@ public class MainActivity extends Activity {
                     }
                 };
                 RuntimeExtractor.Result r = RuntimeExtractor.bootstrapFromFile(
-                        src.tar, src.expectSha256, src.version, getFilesDir(), cb);
+                        src.tar, src.expectSha256, src.version, getFilesDir(), cb,
+                        totalEntries > 0 ? totalEntries : 0L, new RuntimeExtractor.ProgressTick() {
+                            @Override public void tick(String phase, long done, long total, int pct) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastLedgerMs[0] < 1000) return; // 1s 节流
+                                lastLedgerMs[0] = now;
+                                EngineManager.writeLocalPackLedger(true, phase, "", done, total);
+                            }
+                        });
                 if (!r.ok) throw new Exception("导入解包失败：" + r.error);
                 BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
                 MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version), "localpack:" + src.tar.getName());
@@ -1985,9 +2019,13 @@ public class MainActivity extends Activity {
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
+                EngineManager.writeLocalPackLedger(false, "fail", msg, 0, 0);
                 runOnUiThread(new Runnable() { @Override public void run() {
                     showEngineBanner("本地包导入失败：" + msg);
                 } });
+            } finally {
+                // vc82：成败都收账本（active=false 定格；面板读 active=false+ts 算总耗时）
+                EngineManager.writeLocalPackLedger(false, "done", "", 0, 0);
             }
         } }, "localpack-import").start();
     }
