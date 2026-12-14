@@ -735,16 +735,24 @@ def _tcp_refused(port):
         except OSError: pass
 
 
-def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0):
+def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0, retries=0):
     """HTTP 探活：任何 HTTP 应答（含 401）=活；拒连/超时=死。vc49 ② 口径
-    （TCP connect 在挂起态会被内核 backlog 代答=假活，HTTP 应答才算真活）。"""
-    try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=timeout)
-        return True
-    except Exception as exc:
-        # HTTPError=收到应答（401 门在听）=活；URLError/timeout=死
-        import urllib.error
-        return isinstance(exc, urllib.error.HTTPError)
+    （TCP connect 在挂起态会被内核 backlog 代答=假活，HTTP 应答才算真活）。
+    案N 反转修（vc95，15:01 实锤"探活在线但按钮卡拉起中"）：单次探活偶发超时
+    （重启负载/慢机 1.5s 窗不够）→ engine_alive 抖动假阴性 → 按钮态翻转。retries>0
+    =失败后补探（读端口径用 retries=1 消抖；三腿/stop 探死语义要快，默认 0 不变）。"""
+    for i in range(retries + 1):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=timeout)
+            return True
+        except Exception as exc:
+            # HTTPError=收到应答（401 门在听）=活；URLError/timeout=死
+            import urllib.error
+            if isinstance(exc, urllib.error.HTTPError):
+                return True
+            if i < retries:
+                time.sleep(0.4)
+    return False
 
 
 def _engine_pid_from_ledger():
@@ -1043,7 +1051,7 @@ def api_engine_restart_state():
     显示运行中。不改 worker 写路径（单写者纪律），只修读端口径。"""
     s = dict(RESTART_STATE)
     s["running"] = RESTART_STATE.get("phase") in ("stopping", "stopped", "starting")
-    s["engine_alive"] = _engine_http_alive(timeout=1.5) if SELF_MODE else None
+    s["engine_alive"] = _engine_http_alive(timeout=1.5, retries=1) if SELF_MODE else None
     if (s.get("phase") == "error" and s.get("engine_alive")
             and RESTART_LOCK.acquire(blocking=False)):
         try:
@@ -1360,7 +1368,7 @@ def api_status():
     # 案N（vc93，李浩 14:43"引擎状态至少要和进入按钮的拦截状态一致"）：单源探活字段
     # ——磁贴/状态行/进入按钮拦截全部以 _engine_http_alive 为准（与案F restart state
     # 同一函数），杜绝"账本运行中但 HTTP 未起"的两套判据分叉。
-    _eng_alive = _engine_http_alive(timeout=1.5) if SELF_MODE else None
+    _eng_alive = _engine_http_alive(timeout=1.5, retries=1) if SELF_MODE else None
     return {
         "ok": True,
         "engine_alive": _eng_alive,
@@ -3719,6 +3727,7 @@ const $ = (id) => document.getElementById(id);
 function esc(s){const d=document.createElement('div');d.textContent=String(s??'');return d.innerHTML;}
 let instRunning = false;
 let instRuntimeAlive = null;   // vc37：自家环境 3090 活性（点「进入 DSH」时现查 instance_url 得来）
+let engAliveStreak = 0;        // 案N 反转修（vc95）：engine_alive 连续 false 计数（粘滞判据）
 function toast(msg){
   const t = $('toast');
   t.textContent = msg;
@@ -3742,17 +3751,23 @@ async function refresh(){
     const running = inst.running === true;
     // 案N（vc93）：单源判据=engine_alive（后端 _engine_http_alive，与进入按钮语义对齐）
     // ——账本 running 但 HTTP 未起（重启中）时状态行显"拉起中"，进入按钮拦截。
+    // 案N 反转修（vc95）：前端粘滞——后端 retries=1 消抖之上，连续 2 次 false 才判"拉起中"
+    //（单次抖动假阴性不得翻转按钮态）；true 即刻恢复（先对后被盖回=单次 false 盖回实锤）。
     const engAlive = (s.engine_alive === true);
     const engAliveKnown = (s.engine_alive === true || s.engine_alive === false);
+    if (!engAliveKnown) engAliveStreak = 0;
+    else if (engAlive) engAliveStreak = 0;
+    else engAliveStreak = (engAliveStreak || 0) + 1;
+    const engAliveSolid = engAlive || engAliveStreak < 2; // 粘滞态（连续<2 次 false 视为仍活）
     // vc33：重启按钮显示逻辑（self 模式才显示；launcher 回执字段 launcher.self_mode 判）
     const isSelf = s.launcher && (s.launcher.panel_port === 3091);
     const rsBtn = $('btnEngineRestart');
     if (rsBtn) rsBtn.style.display = isSelf ? '' : 'none';
     $('port').textContent = inst.port ?? '—';
     $('status').textContent = engAliveKnown
-        ? (engAlive ? '● 运行中' : (running ? '◌ 拉起中/重启中…' : '○ 已停止'))
+        ? (engAliveSolid ? '● 运行中' : (running ? '◌ 拉起中/重启中…' : '○ 已停止'))
         : (running ? '● 运行中' : '○ 已停止');
-    $('status').className = 'status ' + (engAliveKnown ? (engAlive ? 'ok' : (running ? 'off' : 'off')) : (running ? 'ok' : 'off'));
+    $('status').className = 'status ' + (engAliveKnown ? (engAliveSolid ? 'ok' : 'off') : (running ? 'ok' : 'off'));
     // vc81 ②：升级窗拉起闸（UI 层）——锁在=禁「启动实例」并提示（引擎侧 upgradeActive
     // 拒绝是保险层，这里是引导层）；锁态未知（账本读不到）不误拦。
     const upLock = !!(s.upgrade_lock && s.upgrade_lock.active);
@@ -3779,7 +3794,7 @@ async function refresh(){
     // vc37：runtime_alive=false（自家环境 3090 未拉起）时按钮文案引导先拉起环境
     // 案N：拦截态对齐单源——engine_alive=false（HTTP 未起）一律拦截（即使账本 running）。
     const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
-    if (engAliveKnown && !engAlive && running) {
+    if (engAliveKnown && !engAliveSolid && running) {
       bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
       bd.textContent = '引擎拉起中/重启中…（HTTP 未就绪）稍候再进';
     } else if (running) {
