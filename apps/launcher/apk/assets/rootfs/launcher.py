@@ -5149,8 +5149,49 @@ def _tts_pip_fallback():
                     rep["recheck_fail"].append(_pkg)
             rep["installed"] = list(missing)
             if rep["recheck_fail"]:
-                print("[aiyayi-launcher] TTS 兜底：pip rc=0 但补装后仍缺（%s）pip尾: %s"
-                      % (",".join(rep["recheck_fail"]), rep["pip_tail"][-120:]), flush=True)
+                # 八批②（vc88）：pip rc=0 但复验仍缺=「已满足」假象（dist-info 在位而
+                # 模块文件缺——K20 base 解包不完整实锤：attrs dist-info 在/attr/ 缺，
+                # pip 永远 no-op 死循环）。force-reinstall --no-deps 强制重写本体，
+                # 不拉依赖链（edge_tts==7.4.2 钉版防漂移）。
+                _fpkgs = [p for p, m in _imports.items() if p in rep["recheck_fail"]]
+                _fpin = ["edge-tts==7.4.2"] if "edge-tts" in _fpkgs else []
+                try:
+                    rf = subprocess.run([py, "-m", "pip", "install",
+                                         "--break-system-packages", "--force-reinstall",
+                                         "--no-deps", "--quiet"] + _fpkgs + _fpin,
+                                        capture_output=True, timeout=180)
+                    rep["force_rc"] = rf.returncode
+                    if rf.returncode != 0:
+                        _fb = ((rf.stderr or b"") + (rf.stdout or b"")).decode(
+                            "utf-8", "replace").strip()
+                        if "unknown option" in _fb or "no such option" in _fb:
+                            rf = subprocess.run([py, "-m", "pip", "install",
+                                                 "--force-reinstall", "--no-deps",
+                                                 "--quiet"] + _fpkgs + _fpin,
+                                                capture_output=True, timeout=180)
+                            rep["force_rc"] = rf.returncode
+                        rep["pip_tail"] = ((rf.stderr or b"") + (rf.stdout or b"")).decode(
+                            "utf-8", "replace").strip()[-200:] or rep["pip_tail"]
+                except Exception as _fe:
+                    rep["force_rc"] = None
+                    rep["note"] = "force-reinstall 异常: %s" % _fe
+                # force 后二次复验
+                rep["recheck_fail"] = []
+                for _pkg, _mod in _imports.items():
+                    try:
+                        chk = subprocess.run([py, "-c", "import " + _mod],
+                                             capture_output=True, timeout=20)
+                        if chk.returncode != 0:
+                            rep["recheck_fail"].append(_pkg)
+                    except Exception:
+                        rep["recheck_fail"].append(_pkg)
+                if rep["recheck_fail"]:
+                    print("[aiyayi-launcher] TTS 兜底：force-reinstall 后仍缺（%s）force_rc=%s pip尾: %s"
+                          % (",".join(rep["recheck_fail"]), rep.get("force_rc"),
+                             rep["pip_tail"][-120:]), flush=True)
+                else:
+                    print("[aiyayi-launcher] TTS 兜底：rc=0 假满足已 force-reinstall 修复，复验全通（%s）"
+                          % " ".join(missing), flush=True)
             else:
                 print("[aiyayi-launcher] TTS 兜底：缺依赖已 pip 补装且复验 import 全通（%s）"
                       % " ".join(missing), flush=True)
@@ -5345,11 +5386,16 @@ if __name__ == "__main__":
         print("[aiyayi-launcher] TTS heal: ok=%s %s" % (_r.get("ok"), _r.get("message")), flush=True)
         if _r.get("out_tail"):
             print("[aiyayi-launcher] TTS heal out_tail: " + _r["out_tail"][-200:], flush=True)
-        # vc86 主修：err（含 pip 补装报告）单独成行放 stdout 最后——钩子 out= 尾 200
-        # 窗口必含此行（K20 三轮教训：pip 行打在 traceback 之前被尾 200 窗切掉，
-        # 现场只剩"缺 attr"，补装跑没跑/成没成全不可见）。
-        if _r.get("err"):
-            print("[aiyayi-launcher] TTS heal err: " + _r["err"][-260:], flush=True)
+        # 八批②（vc88）：pip 报告紧凑行独立成行放最后（钩子 out= 尾 800 窗必含）——
+        # vc86 的 err[-260:] 切片把 [pip补装] 头段切掉（traceback 500 字符占尾），现场
+        # 看不到 flags/rc/复验结论，误导判读"无新代码痕迹"（七批教训）。API/修复钮
+        # 回执的 err 字段仍是全量。
+        _pp = _r.get("pip") or {}
+        _pc = "missing=%s rc=%s flags=%s force_rc=%s 复验fail=%s note=%s" % (
+            ",".join(_pp.get("missing") or []) or "-",
+            _pp.get("pip_rc"), _pp.get("pip_flags"), _pp.get("force_rc"),
+            ",".join(_pp.get("recheck_fail") or []) or "-", _pp.get("note") or "-")
+        print("[aiyayi-launcher] TTS heal pip报告: " + _pc[:260], flush=True)
         sys.exit(0)
     # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
     # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。

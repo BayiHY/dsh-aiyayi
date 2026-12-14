@@ -231,6 +231,22 @@ public final class BootLogFeed {
     public static void fail(String text) { log("FAIL", text); }
     public static void raw(String text) { log("RAW", text); }
 
+    /** 八批③案A（vc88）：取最近 n 条事件行文本（心跳摘要用；空返空串）。只读不删。 */
+    public static String tail(int n) {
+        synchronized (LOCK) {
+            int k = LINES.size();
+            if (k == 0) return "";
+            int from = Math.max(0, k - n);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < k; i++) {
+                if (sb.length() > 0) sb.append(" | ");
+                sb.append(LINES.get(i).text);
+            }
+            String s = sb.toString();
+            return s.length() > 160 ? s.substring(s.length() - 160) : s;
+        }
+    }
+
     /** 全量快照（渲染行）。 */
     public static List<String> snapshot() {
         synchronized (LOCK) {

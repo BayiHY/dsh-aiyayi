@@ -2252,6 +2252,29 @@ public class MainActivity extends Activity {
                 if (!r.ok) throw new Exception("导入解包失败：" + r.error);
                 BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
                 MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version), "localpack:" + src.tar.getName());
+                // 八批③案A（vc88）：导入段 100% 后切「第二段=引擎安装阶段」——此前界面
+                // 停在满格不动，后面还有收尾+引擎 npm 定版链（8 分钟量级）+重拉，用户
+                // 茫然等（李浩 12:24）。心跳行+boot_log tail 摘要每 10s 刷新（无百分比
+                // 就用心跳），面板 ready（案B 监听）后自动跳控制页。
+                BootLogFeed.stage("第二段：引擎安装（npm 定版链，8 分钟量级，此段无百分比用心跳）");
+                final long[] t2 = {System.currentTimeMillis()};
+                final Thread hb2 = new Thread(new Runnable() {
+                    @Override public void run() {
+                        while (!Thread.currentThread().isInterrupted() && envUpgrading) {
+                            try { Thread.sleep(10_000); } catch (InterruptedException ie) { return; }
+                            final long sec = (System.currentTimeMillis() - t2[0]) / 1000;
+                            String tail = BootLogFeed.tail(1);
+                            final String t1s = (tail == null ? "" : tail.trim());
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                if (bootStatus != null && envUpgrading) {
+                                    bootStatus.setText("引擎安装中…已 " + (sec / 60) + " 分 "
+                                            + (sec % 60) + " 秒" + (t1s.isEmpty() ? "" : " · " + t1s));
+                                }
+                            } });
+                        }
+                    }
+                }, "localpack-heartbeat2");
+                hb2.start();
                 // vc84 ②：导入收尾——profile 层声明补写+引擎版本核对/自动升级（失败不挡拉起）
                 BootLogFeed.stage("[vc84] 导入收尾：profile 声明核对+引擎版本核对");
                 final String fin = postImportFinalize();
@@ -2269,17 +2292,38 @@ public class MainActivity extends Activity {
                 // vc81 ④：装依赖阶段显性化——minimal 包首次拉起守卫 pnpm 现场装（约 1-2 分钟），
                 // 此前这段只有黑盒等待；boot_log 里 [mig] RAW 行滚动即装依赖进行中。
                 BootLogFeed.stage("重拉引擎（首次拉起守卫现场装依赖 pnpm，约 1-2 分钟）");
+                // 八批④案B（vc88）：面板 ready 即跳 watcher——3091 探活通过立即进控制页，
+                // 不等引擎 token、不依赖生命周期/UI 回调时序（08:41/12:24 两次"满格不跳"
+                // 教训：跳转挂在 start() 全链完成之后，息屏/等待期被吞）。引擎继续后台装，
+                // 控制页自见真实状态；start() 返回后 switchToPanelAfterBoot 再以带 token
+                // 的 3090 终态收口（双跳幂等，后者升级为正式态）。15min 上限防挂死。
+                final Thread jumpW = new Thread(new Runnable() {
+                    @Override public void run() {
+                        long t0 = System.currentTimeMillis();
+                        while (envUpgrading) {
+                            if (panelProbe()) {
+                                runOnUiThread(new Runnable() { @Override public void run() {
+                                    enterPanel("http://127.0.0.1:3091/", true);
+                                } });
+                                return;
+                            }
+                            try { Thread.sleep(2000); } catch (InterruptedException ie) { return; }
+                            if (System.currentTimeMillis() - t0 > 15 * 60_000L) return;
+                        }
+                    }
+                }, "localpack-panel-jump");
+                jumpW.start();
                 EngineManager.start(MainActivity.this,
                         EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                 EngineLog.append(MainActivity.this, "[localpack] 导入完成 version=" + r.version);
                 BootLogFeed.ok("[localpack] 导入完成 " + r.version + " · 解包+重拉全链走完"
                         + "（依赖 pnpm 现场装在下次拉起守卫链）");
-                envUpgrading = false;
+                envUpgrading = false; // 心跳/跳转线程的 while 条件解除
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
                 } });
             } catch (final Exception e) {
-                envUpgrading = false;
+                envUpgrading = false; // 心跳/跳转线程退出
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");

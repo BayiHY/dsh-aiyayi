@@ -338,6 +338,33 @@ public final class RuntimeExtractor {
             try { tar.close(); } catch (Exception ignore) {}
             try { xz.close(); } catch (Exception ignore) {}
         }
+        // ---- 八批①（vc88）解包完整性校验（staging 上预检，先于换代 rename）：TTS
+        //      site-packages 闭包锚点——K20 12:24 实锤「四件套就位进度满」但 attr/ 模块
+        //      文件缺失（attrs dist-info 在位→pip 永远"已满足"no-op→heal 死循环）。
+        //      锚点=目录级存在性，缺失=解包截断。预检在 staging 上做，失败=抛异常走
+        //      导入失败报丧+重试，旧 rootfs 原位不动（不换入半截环境）。 ----
+        {
+            String[] anchors = {
+                    "opt/python/lib/python3.12/site-packages/attr",
+                    "opt/python/lib/python3.12/site-packages/attrs",
+                    "opt/python/lib/python3.12/site-packages/aiohttp",
+                    "opt/python/lib/python3.12/site-packages/edge_tts",
+                    "opt/python/lib/python3.12/site-packages/pip"
+            };
+            java.util.List<String> missingAnchors = new java.util.ArrayList<>();
+            for (String a : anchors) {
+                File f = new File(staging, a);
+                if (!f.isDirectory()) missingAnchors.add(a.substring(a.lastIndexOf('/') + 1));
+            }
+            if (!missingAnchors.isEmpty()) {
+                rmrf(staging);
+                try { resumeMarker.delete(); } catch (Throwable ignore) {}
+                throw new Exception("[八批①解包完整性校验] TTS 闭包锚点缺失（"
+                        + android.text.TextUtils.join(",", missingAnchors)
+                        + "）——tar 解包截断/损坏，staging 已清，请重导整包（旧环境未动）");
+            }
+            BootLogFeed.ok("[swap-verify] 八批① TTS 闭包锚点全在（attr/attrs/aiohttp/edge_tts/pip ✓）");
+        }
         // ---- vc85 ②：extract→install 阶段切换，账本续写（此前 extract 后 tick 断供，
         //      账本冻结在 extract 终值、面板进度条假死——12-13 K20 实测病灶）----
         if (cb != null) cb.on("install", "解包完成 " + entries + " 条，换代落位（旧环境保留 rootfs.old 可回滚）",
