@@ -3824,7 +3824,38 @@ __MIG_TILE__
 </div>
 <div id="toast"></div>
 <script>
+// 案X②（vc102）：JS 死亡自白——任何未捕获错误显到页面顶部错误条（红底常驻），
+// 不再静默死页（WebView console 不进 logcat 的取证盲区收口）。
+window.addEventListener('error', function(ev){
+  try{
+    const b = document.getElementById('jsErrBar') || (() => {
+      const bar = document.createElement('div');
+      bar.id = 'jsErrBar';
+      bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#7a1f1f;color:#fff;font-size:11px;padding:6px 8px;word-break:break-all;';
+      (document.body || document.documentElement).appendChild(bar);
+      return bar;
+    })();
+    b.textContent = '⚠ 页面脚本错误：' + (ev.message || 'unknown')
+        + ' @' + (ev.lineno ?? '?') + ':' + (ev.colno ?? '?');
+  }catch(_e){}
+});
 const $ = (id) => document.getElementById(id);
+// 案X③：元素守卫——缺失元素返回哑对象（warn 可见）而非 null，DOM 与 JS 永不互相炸级联
+const __missingEl = (id) => {
+  console.warn('[案X守卫] 缺元素 #' + id + '（addEventListener/setText 落哑对象）');
+  const el = document.createElement('div');
+  el.id = '_missing_' + id;
+  el.style.display = 'none';
+  el.classList.add('__missing');
+  el.setAttribute = function(){}; el.removeAttribute = function(){};
+  el.addEventListener = function(){};
+  return el;
+};
+const _$raw = document.getElementById.bind(document);
+document.getElementById = function(id){
+  const el = _$raw(id);
+  return el || __missingEl(id);
+};
 function esc(s){const d=document.createElement('div');d.textContent=String(s??'');return d.innerHTML;}
 let instRunning = false;
 let instRuntimeAlive = null;   // vc37：自家环境 3090 活性（点「进入 DSH」时现查 instance_url 得来）
@@ -4158,8 +4189,8 @@ let rsDeeplinkFired = false;  // vc85 ⑩②：本轮重启的深链腿已发过
 let rsErrPolls = null;        // bug2 修（vc90）：error 态自愈观察窗计数（新轮重启复位）
 let rsStartTs = null;         // 案Q（vc96）：重启计时锚（onclick 置）
 let rsDoneProbe = 0;          // 案Q（vc96）：done 后探活观察窗计数
-let stopActive = false;       // 案S（vc97）：停止实例生命周期接管（点停瞬间 status 恒"停止中"）
-let stopDoneAt = null;        // 案S：停止完成时刻（5s 内账本残留 running 强制视为已停止）
+// 案X（vc102）审计收编：stopActive/stopStartTs/stopDoneAt 声明统一在 refresh 前段
+// （L3832 区）——此处重复 let 曾是 SyntaxError 全页死根因（两机两壳 16:xx 实锤）。
 function rsSetNote(html, isErr){
   const el = $('rsNote');
   if (!html) { el.style.display = 'none'; el.textContent = ''; return; }
