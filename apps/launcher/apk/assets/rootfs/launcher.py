@@ -3516,10 +3516,11 @@ body.view-console #viewDsh{display:none}
   </div>
   <div class="tabwrap" style="padding:10px 2px">
     <div class="card" style="border:1px solid #2a3550">
-      <p class="note">edgeTTS 桥（52123）状态与合成试听。检查/试听在此页；拉起/安装归自测面板 3093。</p>
+      <p class="note">edgeTTS 桥（52123）状态与合成试听。检查/试听在此页；桥由本面板常驻拉起（案6c「启动/修复」钮）。</p>
       <p class="note" id="ttsPageState" style="margin-top:6px">状态检测中…</p>
-      <div class="actions" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="actions" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
         <button id="btnTtsCheck" class="btn primary" style="padding:10px 6px">🔍 检查桥状态</button>
+        <button id="btnTtsFix" class="btn ghost" style="padding:10px 6px">🔧 启动/修复</button>
         <button id="btnTtsTry" class="btn ghost" style="padding:10px 6px">▶ 试听一句</button>
       </div>
       <audio id="ttsAudio" controls style="width:100%;margin-top:10px;display:none"></audio>
@@ -3654,7 +3655,7 @@ __MIG_TILE__
     <li><code>GET /api/migrate/status</code> — vc35：打包状态轮询（包路径/sha256/manifest 路径）</li>
     <li><code>GET/POST /api/config</code> — 读写配置（engine_cmd / instance_port / dsh_url / env_whitelist / remote_hosts）。⚠ remote_hosts.url 含远端 token，GET 会原样带出——面板仅 owner 本机使用，勿把该接口暴露给他人</li>
     <li><code>GET/POST /api/plugin/status·check·update</code> — 插件健康：查版本/查最新/后台更新（仅 dsh-aiyayi，先停实例再装再重启）</li>
-    <li><code>GET /api/tts/status</code> — edgeTTS 桥 52123 探活+合成试（生产壳只读展示；拉起/安装归自测面板 3093）</li>
+    <li><code>GET /api/tts/status</code> — edgeTTS 桥 52123 探活+合成试（只读展示）；<code>POST /api/tts/start</code> — 启动/修复桥（本面板常驻 proot 内 诊断→清 stale→拉→实探，案6b/6c）</li>
     <li><code>POST /api/exec</code> — 预留门，默认锁死（exec_enabled:false）</li>
     <li><code>GET /manifest.webmanifest · /sw.js · /icons/*</code> — PWA 支持</li>
   </ul>
@@ -4027,7 +4028,7 @@ async function ttsTileRefresh(){
   try {
     const j = await jfetch('/api/tts/status');
     const icon = j.state === 'ok' ? '🟢' : (j.state === 'degraded' ? '🟡' : '🔴');
-    el.textContent = icon + (j.state === 'ok' ? ('edgeTTS 运行中' + (j.pid ? ' · pid=' + j.pid : '')) : (j.state === 'degraded' ? 'edgeTTS 合成异常' : 'edgeTTS 未运行（修复→自测面板 3093）'));
+    el.textContent = icon + (j.state === 'ok' ? ('edgeTTS 运行中' + (j.pid ? ' · pid=' + j.pid : '')) : (j.state === 'degraded' ? 'edgeTTS 合成异常' : 'edgeTTS 未运行（点「启动/修复」钮，案6c）'));
   } catch(e){ el.textContent = 'edgeTTS 状态获取失败'; }
 }
 ttsTileRefresh();
@@ -4040,10 +4041,26 @@ async function ttsPageRefresh(){
     const icon = j.state === 'ok' ? '🟢' : (j.state === 'degraded' ? '🟡' : '🔴');
     el.textContent = icon + (j.state === 'ok'
       ? ('edgeTTS 桥运行中' + (j.pid ? ' · pid=' + j.pid : '') + '（52123 /health ok）')
-      : (j.state === 'degraded' ? 'edgeTTS 合成异常（桥活着但合成失败）' : 'edgeTTS 未运行（拉起/安装归自测面板 3093）'));
+      : (j.state === 'degraded' ? 'edgeTTS 合成异常（桥活着但合成失败）' : 'edgeTTS 未运行（点下方「启动/修复」钮）'));
   }catch(e){ el.textContent = '状态获取失败：' + e.message; }
 }
 $('btnTtsCheck').onclick = () => { $('ttsPageState').textContent = '检测中…'; ttsPageRefresh(); };
+// 案6c：「启动/修复」钮——POST /api/tts/start（常驻面板 proot 内 诊断→清 stale→拉→实探），
+// 回执即真实探活结果；起不来显示真实错误+桥输出尾，不装死。
+$('btnTtsFix').onclick = async () => {
+  const b = $('btnTtsFix'); const st = $('ttsPageState');
+  b.disabled = true; b.textContent = '修复中…'; st.textContent = '诊断→清 stale→拉起→实探中…（最多 ~4s）';
+  try{
+    const j = await jfetch('/api/tts/start', {method:'POST'});
+    if(j.ok){ st.textContent = '🟢 ' + (j.message || '桥已就绪（52123 /health 200）'); }
+    else {
+      st.textContent = '🔴 ' + (j.message || '启动失败（实探未通）');
+      if(j.out_tail) st.textContent += '\n桥输出尾：' + j.out_tail;
+      if(j.stale_killed) st.textContent += '\n（已清 stale 桥进程 ' + j.stale_killed + ' 个）';
+    }
+  }catch(e){ st.textContent = '🔴 请求失败：' + e.message; }
+  b.disabled = false; b.textContent = '🔧 启动/修复';
+};
 $('btnTtsTry').onclick = async () => {
   const au = $('ttsAudio'); const b = $('btnTtsTry');
   b.disabled = true; b.textContent = '合成中…';
@@ -4358,9 +4375,16 @@ function ekRender(s){
   const selfMode = !!(p.self_mode);
   const ev = p.env_version || null;   // vc54 ②：环境版本对比结果（check 后经 status 透传）
   ekDeployPending = !!(selfMode && ev && ev.deploy_pending);
-  $('ekVer').textContent = selfMode ? ('当前 ' + (p.local_now || '未知') + ' · 随环境版本走'
+  // 案7（李浩 08:50"提示版本信息不全"）：三字段齐——当前版本（package.json 实读）、
+  // npm latest（registry 查询）、是否需更新（compare 判定）；数据源=同一套
+  // _engine_local_version/_npm_latest_compare（与案3/案5 对齐链同源，不造第三套）。
+  const npmUpd = !!(p.npm && p.npm.ok && p.npm.upgrade_pending);
+  $('ekVer').textContent = selfMode ? ('当前 ' + (p.local_now || '未知')
+      + ' · npm 最新 ' + (p.npm && p.npm.ok ? (p.npm.latest || '未知') : '查询失败')
+      + (npmUpd ? ' · ⬆ 可升级' : ' · 已最新')
       + (ev && ev.upstream ? ' · APK 资产 ' + (ev.upstream.runtime_version || '未知') : ''))
-    : ('当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查'));
+    : ('当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查')
+      + (npmUpd ? ' · ⬆ 可升级' : ''));
   const rows = [['状态', p.step || p.phase]];
   if(p.updated_to) rows.push(['已更新到', p.updated_to]);
   if(p.error) rows.push(['错误', p.error]);
@@ -4422,7 +4446,10 @@ $('btnEkCheck').onclick = async () => {
       else if(j.deploy_pending) msg = '检测到新资产 ' + j.env_version.upstream.runtime_version + '（APK ' + (j.env_version.upstream.apk_version || '?') + '）待部署';
       else if(j.gitee && j.gitee.available) msg = 'gitee 整包资产 v' + j.gitee.version + ' 待下载部署';
       else if(j.up_to_date === true) msg = '引擎与 APP 资产均已是最新（' + (j.env_version && j.env_version.local ? (j.env_version.local.rootfs || j.npm.local || '未知') : j.npm.local || '未知') + '）';
-      else msg = j.npm.ok ? '版本信息不全：以 APP 侧为准（重装 APK 后再查）' : ('对比失败：' + (j.npm.error || '未知'));
+      else if(j.npm.ok) msg = '当前 ' + (j.npm.local || '未知') + ' · npm 最新 ' + (j.npm.latest || '未知')
+        + ' · ' + (j.npm.local && j.npm.latest ? '版本相同，无需更新（rootfs 换代另行「检查更新」资产通道）'
+                   : '本地版本读不到（案5 全新装机中/骨架态）——npm latest 供参考');
+      else msg = '对比失败：' + (j.npm.error || '未知');
       toast(msg);
       await ekRefresh(); return;
     }
@@ -4865,6 +4892,13 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_config_post(self._read_body_json()))
             elif path == "/api/plugin/update":
                 self._send_json(api_plugin_update(self._read_body_json()))
+            elif path == "/api/tts/start":
+                # 案6c（李浩 08:43 三连问）：控制页 TTS「启动/修复」钮——本面板 proot
+                # 就是常驻 proot（vc52 拓扑：面板 python 常住），在自家进程里拉桥=
+                # 桥生命周期跟面板（K60 对照实证形态）。修法取代 --tts-heal 一次性
+                # proot 路线（案6b 根因：--kill-on-exit 退出时连带杀掉 nohup 桥，
+                # 报成功不办事）。返回前实探 /health（≥1s 等就绪），不实探不报成功。
+                self._send_json(api_tts_start())
             elif path == "/api/engine/update":
                 self._send_json(api_engine_update(self._read_body_json()))
             else:
@@ -4914,6 +4948,96 @@ def _tts_bridge_alive():
         return False
 
 
+def _tts_stale_bridge_pids():
+    """案6b（新判词）：桥"活着"但 52123 无服务=stale 桥。判据链：
+    pid 文件（桥自写 /root/workspace/edge_tts_server_stream.pid）→ 进程存在
+    且 cmdline 含 edge_tts_server_stream.py → 但 /health 不通。返回待清 pid 列表。"""
+    pids = []
+    try:
+        with open(PID_PATH, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        with open("/proc/%d/cmdline" % pid, "r", "utf-8" if False else "utf-8") as f:
+            cmd = f.read()
+        if "edge_tts_server_stream.py" in cmd.replace("\x00", " "):
+            pids.append(pid)
+    except Exception:
+        pass
+    # 兜底扫：pid 文件丢/换人的 stale 实例（cmdline 直读自家 uid 全可读）
+    try:
+        for d in os.listdir("/proc"):
+            if not d.isdigit() or int(d) == os.getpid():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % d, "r", encoding="utf-8", errors="replace") as f:
+                    if "edge_tts_server_stream.py" in f.read().replace("\x00", " "):
+                        if int(d) not in pids:
+                            pids.append(int(d))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return pids
+
+
+def _tts_heal_bridge():
+    """案6b：诊断→清 stale→拉→实探 的完整自愈链（--tts-heal 与 /api/tts/start 共用）。
+    返回 dict（与 /api/tts/start 回执同形），纪律=实探通过才 ok:true。"""
+    # ① 诊断：/health 通 → 直接成功（幂等快路径）
+    if _tts_bridge_alive():
+        return {"ok": True, "state": "ok", "already": True,
+                "message": "桥已在运行（52123 /health 200）"}
+    # ② 清 stale：守卫认为在（哨兵/进程在）但 /health 不通 → 杀旧桥进程再拉
+    stale = _tts_stale_bridge_pids()
+    killed = 0
+    for pid in stale:
+        try:
+            os.kill(pid, 9)
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        time.sleep(0.5)  # 让端口/句柄收口
+    # ③ 拉（常驻面板 proot 内：本 python 即常驻进程，桥随面板活=K60 对照形态）
+    if not os.path.isfile(TTS_BRIDGE_SCRIPT):
+        return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
+                "message": "桥脚本缺失: " + TTS_BRIDGE_SCRIPT}
+    _tts_pip_fallback()
+    with open(TTS_BRIDGE_SENTINEL, "a"):
+        os.utime(TTS_BRIDGE_SENTINEL, None)
+    outf = open(TTS_BRIDGE_OUT, "a", encoding="utf-8", errors="replace")
+    subprocess.Popen(
+        ["/usr/local/bin/python3", TTS_BRIDGE_SCRIPT],
+        cwd=os.path.dirname(TTS_BRIDGE_SCRIPT),
+        stdin=subprocess.DEVNULL,
+        stdout=outf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    outf.close()
+    # ④ 实探（3s×3 窗口；不通=如实报 fail+诊断尾，绝不报成功）
+    for i in range(3):
+        time.sleep(1.0)
+        if _tts_bridge_alive():
+            return {"ok": True, "state": "ok", "already": False, "stale_killed": killed,
+                    "message": "桥已拉起并实探通过（52123 /health 200，第 %d 秒）" % (i + 1)}
+    tail = ""
+    try:
+        with open(TTS_BRIDGE_OUT, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-300:]
+    except Exception:
+        pass
+    return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
+            "message": "拉起动作已执行（stale 清理 %d 个）但 3s 实探未通（52123 无 /health 200）" % killed,
+            "out_tail": tail}
+
+
+def api_tts_start():
+    """案6c：POST /api/tts/start——控制页「启动/修复」钮（与 --tts-heal 同链）。"""
+    try:
+        return _tts_heal_bridge()
+    except Exception as exc:
+        return {"ok": False, "state": "down", "already": False,
+                "message": "启动失败: %s: %s" % (exc.__class__.__name__, str(exc)[:120])}
 def _tts_pip_fallback():
     """vc85 ⑧：TTS pip 兜底安装（极端缺包场景的保险层）。
     场景：base 镜像的 TTS_SITE_PACKAGES 闭包（vc84 追加①）被损/被清/装了旧裁剪镜像
@@ -5008,7 +5132,7 @@ def api_tts_status():
     script_ok = os.path.isfile("/root/workspace/edge_tts_server_stream.py")
     res = {"ok": True, "port": TTS_BRIDGE_PORT, "health": probe,
            "script_exists": script_ok, "pid": None,
-           "can_repair": False, "can_install": False, "mode": "prod"}
+           "can_repair": True, "can_install": False, "mode": "prod"}  # 案6c：本面板常驻 proot 可修（/api/tts/start）
     if probe["up"]:
         t0 = time.time()
         try:
@@ -5027,7 +5151,7 @@ def api_tts_status():
     else:
         res["synth"] = {"ok": False, "bytes": 0, "ms": 0, "verdict": "未运行"}
         res["state"] = "down"
-        res["message"] = "未运行（拉起请到自测面板 3093，或让娅依经工具修复）"
+        res["message"] = "未运行（点控制页「启动/修复」钮，或等 watchdog 钩子自愈——案6b/6c）"
     return res
 
 
@@ -5121,7 +5245,12 @@ if __name__ == "__main__":
     # 调用：python3 launcher.py --tts-heal）。只跑 bootstrap 就退——幂等（桥活着
     # 零动作）、哨兵防抖、脚本存在性检查全在 _tts_bridge_bootstrap 里；不进面板主链。
     if len(sys.argv) > 1 and sys.argv[1] == "--tts-heal":
-        _tts_bridge_bootstrap()
+        # 案6b（新判词版）：诊断→清 stale→拉→实探——实探通过才算成功；
+        # 结果打印进 stdout（APP 侧钩子把尾 200 字进 EngineLog，实探证据可溯）。
+        _r = _tts_heal_bridge()
+        print("[aiyayi-launcher] TTS heal: ok=%s %s" % (_r.get("ok"), _r.get("message")), flush=True)
+        if _r.get("out_tail"):
+            print("[aiyayi-launcher] TTS heal out_tail: " + _r["out_tail"][-200:], flush=True)
         sys.exit(0)
     # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
     # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。
