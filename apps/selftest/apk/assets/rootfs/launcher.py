@@ -4051,7 +4051,10 @@ $('btnTtsFix').onclick = async () => {
   const b = $('btnTtsFix'); const st = $('ttsPageState');
   b.disabled = true; b.textContent = '修复中…'; st.textContent = '诊断→清 stale→拉起→实探中…（最多 ~4s）';
   try{
-    const j = await jfetch('/api/tts/start', {method:'POST'});
+    // vc86 热修：不走 jfetch（它对 ok:false 抛 "HTTP 200"=像网络错误，err 摘要成死
+    // 代码）——专用 fetch，ok:false 走真实失败分支，有 err 显 err 摘要（pip 报告在 err 头部）。
+    const r = await fetch('/api/tts/start', {method:'POST'});
+    const j = await r.json().catch(() => ({}));
     if(j.ok){ st.textContent = '🟢 ' + (j.message || '桥已就绪（52123 /health 200）'); }
     else {
       st.textContent = '🔴 ' + (j.message || '启动失败（实探未通）');
@@ -5058,6 +5061,8 @@ def _tts_heal_bridge():
             _pe.append("pip探测缺: " + ",".join(pip_rep["missing"]))
         if pip_rep.get("pip_rc") is not None:
             _pe.append("pip_rc=%s" % pip_rep["pip_rc"])
+        if pip_rep.get("pip_flags"):
+            _pe.append("flags=%s" % pip_rep["pip_flags"])
         if pip_rep.get("recheck_fail"):
             _pe.append("补装后仍缺: " + ",".join(pip_rep["recheck_fail"]))
         if pip_rep.get("pip_tail"):
@@ -5110,9 +5115,24 @@ def _tts_pip_fallback():
         rep["note"] = "三件全在（import 探测通过），零动作"
         return rep  # 三件全在：零动作
     try:
-        r = subprocess.run([py, "-m", "pip", "install", "--quiet"] + missing
-                           + (["edge-tts==7.4.2"] if "edge-tts" in missing else []),
-                           capture_output=True, timeout=180)
+        # vc86 热修：PEP 668 externally-managed-environment——K20 实弹 11:52:03 实锤
+        # pip 拒装（pip.pypa.io/warnings/venv 指纹），三件全没装进去、08:41 起"已补装"
+        # 全是假话。标准解法 --break-system-packages；pip<23.0 不认该标志（unknown
+        # option），兼容=两次尝试（带标志失败→无标志重试），rc/stderr 全进报告。
+        _pin = ["edge-tts==7.4.2"] if "edge-tts" in missing else []
+        _cmd_tail = ["--quiet"] + missing + _pin
+        r = subprocess.run([py, "-m", "pip", "install", "--break-system-packages"]
+                           + _cmd_tail, capture_output=True, timeout=180)
+        rep["pip_flags"] = "--break-system-packages"
+        if r.returncode != 0:
+            _b = ((r.stderr or b"") + (r.stdout or b"")).decode("utf-8", "replace").strip()
+            if "unknown option" in _b or "no such option" in _b:
+                rep["note"] = "pip 不认 --break-system-packages（<23 旧 pip），退无标志重试"
+                r = subprocess.run([py, "-m", "pip", "install"] + _cmd_tail,
+                                   capture_output=True, timeout=180)
+                rep["pip_flags"] = "无标志重试"
+            elif "externally-managed-environment" in _b:
+                rep["note"] = "PEP 668 拒装且无 --break-system-packages 救场（未知环境形态）"
         rep["pip_rc"] = r.returncode
         rep["pip_tail"] = ((r.stderr or b"") + (r.stdout or b"")).decode(
             "utf-8", "replace").strip()[-200:]
