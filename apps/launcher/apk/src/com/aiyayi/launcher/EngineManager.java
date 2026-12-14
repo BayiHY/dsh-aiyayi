@@ -78,7 +78,11 @@ public final class EngineManager {
     private static void checkEngineBin(Context ctx, File rootfs, File filesDir) throws Exception {
         File binJs = new File(rootfs, "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js");
         if (binJs.isFile()) { BootLogFeed.ok("[precheck] 引擎在位（bin.js ✓）"); return; }
-        BootLogFeed.fail("[precheck] 依赖守卫未安装 node_modules（缺 bin.js）——转守卫正装（.mig-pending → pnpm install）");
+        // 案5②（引擎解耦）：引擎缺失从「fail+中止风险」改口径为「全新安装前置」——
+        // 清引擎 base（案5①）这是常态而非事故。落守卫标志后照常放行拉起
+        // （innerCmd 前缀自动 pnpm install；bin.js 在位后守卫脚本自动跳过引擎段）。
+        BootLogFeed.log("INFO", "[precheck] 引擎未安装（/opt/dsh 无 bin.js）——按案5②口径走"
+                + "全新安装链（.mig-pending → 拉起时 pnpm install 现场装）；面板不受影响");
         // r9 裁决②：守卫报过 ok 后仍缺 bin.js 的取证线索——pnpm 实际把包装哪了
         File root = rootfs;
         File[] nmHits = findDirs(new File(root, "opt/dsh"), "node_modules", 4);
@@ -354,6 +358,13 @@ public final class EngineManager {
             BootLogFeed.fail("[vc81] " + m);
             throw new Exception(m);
         }
+        // 案5②（引擎解耦·关键放宽）：引擎缺失（/opt/dsh 无 bin.js，清引擎 base 或换代
+        // 漏装的常态）不再中断拉起——checkEngineBin 已自带「落守卫标志→本次拉起
+        // innerCmd 前缀 pnpm install」的自愈链；拉起链自身就是「从零装」的载体
+        // （清引擎 base：npm 按 package.json 区间/守卫三级链现场装 latest）。
+        // 面板 proot 与引擎进程无依赖（独立实例，vc52 分层），APK 装上/rootfs 就绪后
+        // start 链必须能走完：面板拉起+launcher 部署+token 轮询即使引擎半路自杀，
+        // 面板与插页功能照常（引擎失败由拉起链如实报丧）。
         // v0.5.5 孤儿接管：proot/node 还活着（3090 可达）但本进程 statics 已清（覆盖装/
         // 闪退重启）——prefs 里有 token 就直接恢复，绝不重复拉起（会撞端口/杀孤儿的坑）。
         {
@@ -879,6 +890,12 @@ public final class EngineManager {
      *  幂等设计允许重复部署），只包一层"不再嵌套触发看门狗"的语义隔离。 */
     static boolean startPanelForWatchdog(Context ctx, File rootfs) {
         return startPanel(ctx, rootfs);
+    }
+
+    /** 案5②（引擎解耦）：面板独立拉起公共入口——MainActivity 引擎解耦启动链用
+     *  （面板起来=APP 正常启动，不等引擎）。startPanel 本体私有，此处包装。 */
+    public static boolean startPanelDirect(Context ctx) {
+        return startPanel(ctx, rootfsDir(ctx));
     }
 
     /**
@@ -1815,6 +1832,21 @@ public final class EngineManager {
         File engineDir = new File(rootfs, "opt/dsh");
         File nm = new File(engineDir, "node_modules");
         File backup = new File(engineDir, "node_modules.vc56-backup");
+        // 案5②（引擎解耦·全新安装）：清引擎 base 后 /opt/dsh 可能整个不存在——
+        // 落最小骨架（package.json）让 npm install 有落位目录；硬闸「rootfs 资产不完整」
+        // 改为自愈补建（引擎目录缺失不再是升级/安装前置失败面）。
+        if (!engineDir.isDirectory()) {
+            //noinspection ResultOfMethodCallIgnored
+            engineDir.mkdirs();
+            try {
+                java.io.PrintStream ps = new java.io.PrintStream(
+                        new java.io.FileOutputStream(new File(engineDir, "package.json")));
+                ps.print("{\"name\":\"dsh-engine\",\"private\":true,"
+                        + "\"dependencies\":{\"@deepseek-ai/dsh\":\"*\"}}");
+                ps.close();
+            } catch (Throwable ignore) {}
+            EngineLog.append(ctx, "[案5] /opt/dsh 缺失（清引擎 base）——已落最小骨架 package.json，npm install 从零装");
+        }
         EngineLog.append(ctx, "[vc56] 引擎 npm 升级开始 target=" + target
                 + " engineDir=" + engineDir.getAbsolutePath());
         if (!engineDir.isDirectory() || !new File(engineDir, "package.json").isFile()) {

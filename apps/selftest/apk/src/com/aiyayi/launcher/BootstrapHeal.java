@@ -1,0 +1,183 @@
+package com.aiyayi.launcher;
+
+import android.content.Context;
+
+import java.io.File;
+import java.io.FileOutputStream;
+
+/**
+ * vc84 base 职责重划配套：导入链收尾自愈件。
+ *
+ * <p>来历（K20 全链测试 2026-12-13 定案）：base minimal 镜像按新职责重划后只含环境料
+ * （运行时骨架 + phone 四件正本 + profile 层骨架），不含引擎版本；导入收尾由 APP 负责
+ * ①核引擎版本（骨架态 ≠ npm latest 且联网可达时走既有 npm 升级链）②补写 profile 层
+ * cordis.patch.yml 关键声明段（K20 案例：stripped 变体只有两段，缺 dsh-aiyayi-client
+ * insert 段/agent-preset-registry/selectedDefault → aiyayi 预设整个缺失）。</p>
+ *
+ * <p>红线：本类只补"结构性"声明段，绝不生成用户配置段（llm-pi-ai providers /
+ * ui-settings-general welcomeNoticeVersion 等账号口径不属 APK 职责）。</p>
+ */
+final class BootstrapHeal {
+
+    private BootstrapHeal() {}
+
+    /** 引擎 npm 包坐标（版本权威源=/opt/dsh/node_modules/.../dsh/package.json）。 */
+    static final String DSH_PKG_PATH = "opt/dsh/node_modules/@deepseek-ai/dsh/package.json";
+
+    /**
+     * 读盘上引擎版本。骨架态（未装 node_modules）返回 null——调用方按"latest"口径处理
+     * （守卫正装链拉起时会装 package.json 里 ^ 区间的最新版）。
+     */
+    static String engineVersionOnDisk(File rootfs) {
+        try {
+            File pkg = new File(rootfs, DSH_PKG_PATH);
+            org.json.JSONObject j = new org.json.JSONObject(
+                    new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+            String v = j.optString("version", null);
+            return (v == null || v.isEmpty()) ? null : v;
+        } catch (Exception e) {
+            return null; // package.json 骨架态/读失败 = 版本未知
+        }
+    }
+
+    /**
+     * 查 npmmirror 的 dsh latest 版本（GET registry 元数据 JSON，dist-tags.latest）。
+     * 联网不通/响应异常返回 null——调用方按"不可达"跳过升级（绝不瞎猜版本）。
+     */
+    static String npmLatestVersion() {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection)
+                    new java.net.URL("https://registry.npmmirror.com/@deepseek-ai%2Fdsh/latest")
+                            .openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(6000);
+            c.setRequestProperty("User-Agent", "aiyayi-launcher");
+            int code = c.getResponseCode();
+            if (code != 200) return null;
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(c.getInputStream(), "UTF-8"));
+            StringBuilder b = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) b.append(line);
+            r.close();
+            org.json.JSONObject j = new org.json.JSONObject(b.toString());
+            String v = j.optString("version", null);
+            return (v == null || v.isEmpty()) ? null : v;
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (c != null) try { c.disconnect(); } catch (Throwable ignore) {}
+        }
+    }
+
+    /** profile 层 web 工程 package.json（守卫 pnpm install 的依赖正本）。 */
+    static final String PROFILE_PKG = "root/.dsh-launch/profiles/web/package.json";
+
+    /**
+     * vc84 ②b：profile 依赖补写——web-t 实载实验实锤：cordis.patch.yml 的 insert 段
+     * （dsh-aiyayi-client）只是声明，预设要真正出现，profile 依赖里必须有 dsh-aiyayi 包
+     * （守卫 pnpm install 现场装；K20 案发现场=stripped 变体缺段+空 deps 双断链）。
+     * 盘上 package.json dependencies 缺 dsh-aiyayi 时补上（幂等；npm 语义=有值就装，
+     * 版本取 1.30.13=发布线现役定版）。
+     *
+     * @return 补写说明；null=无需补写
+     */
+    static String ensureProfileDependency(File rootfs) {
+        File pkg = new File(rootfs, PROFILE_PKG);
+        try {
+            if (!pkg.isFile()) return null; // profile 骨架都没建：不越权造（base 镜像/守卫链职责）
+            String text = new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8");
+            org.json.JSONObject j = new org.json.JSONObject(text);
+            org.json.JSONObject deps = j.optJSONObject("dependencies");
+            if (deps != null && deps.length() > 0 && deps.has("dsh-aiyayi")) return null; // 幂等
+            if (deps == null) {
+                deps = new org.json.JSONObject();
+                j.put("dependencies", deps);
+            }
+            deps.put("dsh-aiyayi", "1.30.13");
+            // bundles 同步登记（dsh.profile.bundles 数组；已含则跳过）
+            org.json.JSONObject dshObj = j.optJSONObject("dsh");
+            if (dshObj != null) {
+                org.json.JSONObject prof = dshObj.optJSONObject("profile");
+                org.json.JSONArray bundles = prof == null ? null : prof.optJSONArray("bundles");
+                boolean has = false;
+                if (bundles != null) for (int i = 0; i < bundles.length(); i++) {
+                    if ("dsh-aiyayi".equals(bundles.opt(i))) { has = true; break; }
+                }
+                if (!has && prof != null) {
+                    if (bundles == null) prof.put("bundles", new org.json.JSONArray());
+                    prof.getJSONArray("bundles").put("dsh-aiyayi");
+                }
+            }
+            java.nio.file.Files.write(pkg.toPath(),
+                    j.toString(2).getBytes("UTF-8"));
+            return "dependencies.dsh-aiyayi=1.30.13 已补写（守卫链现场装）";
+        } catch (Throwable t) {
+            return "依赖补写异常 " + t.getClass().getSimpleName() + ": " + t.getMessage();
+        }
+    }
+
+    /**
+     * profile 层 cordis.patch.yml 关键段自愈：缺"结构段"时从 APK assets 模板补写
+     * （append 到顶层 YAML 数组尾部；模板自身=合法 patch 数组，三重验证见交卷）。
+     *
+     * <p>判据：按段判缺——agent-default-model / agent-preset-registry /
+     * dsh-aiyayi-client 三者任一缺失即补（幂等：全在则零写盘）。模板里 5 段一次全补
+     * （缺失即说明该机从没长全过，补齐优于逐段拼）；agent-default-model 段自带
+     * "provider: scnet" 行（K60 正版口径）——scnet 未配 key 时引擎按无源处理，不炸。</p>
+     *
+     * @return 补写说明（boot-log 用）；null=无需补写（全段在位）
+     */
+    static String ensureCordisPatchSections(File rootfs) {
+        File patch = new File(rootfs, "root/.dsh-launch/profiles/web/cordis.patch.yml");
+        String need = "";
+        try {
+            String text = patch.isFile()
+                    ? new String(java.nio.file.Files.readAllBytes(patch.toPath()), "UTF-8")
+                    : "";
+            if (!text.contains("agent-default-model")) need += " agent-default-model";
+            if (!text.contains("agent-preset-registry")) need += " agent-preset-registry";
+            if (!text.contains("dsh-aiyayi-client")) need += " dsh-aiyayi-client";
+            if (need.isEmpty()) return null; // 全在：幂等零写盘
+            String tpl = readAssetText("rootfs/bootstrap/cordis-patch-template.yml");
+            if (tpl == null || tpl.isEmpty()) {
+                return "模板缺失（assets/rootfs/bootstrap/cordis-patch-template.yml）——跳过补写";
+            }
+            // append 前补一行空行（盘上文件以注释行结尾时也保持数组元素边界清晰）
+            StringBuilder out = new StringBuilder();
+            out.append(text);
+            if (text.length() > 0 && !text.endsWith("\n")) out.append('\n');
+            if (!text.trim().isEmpty()) out.append('\n');
+            out.append("# [vc84] 导入链收尾自动补写（缺段：").append(need.trim()).append("；模板=K60 正版段落结构）\n");
+            out.append(tpl);
+            File parent = patch.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                return "目录创建失败：" + parent.getAbsolutePath();
+            }
+            FileOutputStream fo = new FileOutputStream(patch, false); // 整写（已含原文本）
+            fo.write(out.toString().getBytes("UTF-8"));
+            fo.close();
+            try { patch.setLastModified(System.currentTimeMillis()); } catch (Throwable ignore) {}
+            return "补写段：" + need.trim();
+        } catch (Throwable t) {
+            return "补写异常 " + t.getClass().getSimpleName() + ": " + t.getMessage();
+        }
+    }
+
+    /** 读 APK assets 小文件（模板/正本件）。 */
+    static String readAssetText(String assetPath) {
+        try {
+            java.io.InputStream is = AppCtx.get().getAssets().open(assetPath);
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+            is.close();
+            return new String(bo.toByteArray(), "UTF-8");
+            // 读失败（缺件）返回 null，调用方如实跳过
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+}

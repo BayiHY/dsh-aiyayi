@@ -452,6 +452,36 @@ public class MainActivity extends Activity {
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
+                // ===== 案5②（引擎解耦·启动与引擎脱钩，李浩 07:33 定调）=====
+                // 先保面板：3091 没起来就先拉面板 proot（不等引擎）——面板起来 APP 就算
+                // 「正常启动」。引擎缺失/未装 → 插页显示「引擎未安装」+ 自动触发全新安装
+                // （npm 一次性装 dsh latest + 配套插件，从零装无旧版本可错位）；引擎只是
+                // 没跑但已安装 → 保持既有自动拉起链（vc69 口径）。
+                final boolean engineInstalled = new File(EngineManager.rootfsDir(MainActivity.this),
+                        "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js").isFile();
+                if (!panelProbe()) {
+                    // 面板没起来：后台拉面板（失败如实留日志，不挡插页——插页本身就是
+                    // APP 原生 UI，不依赖 3091）
+                    new Thread(new Runnable() { @Override public void run() {
+                        boolean ok = false;
+                        try { ok = EngineManager.startPanelDirect(MainActivity.this); } catch (Throwable ignore) {}
+                        EngineLog.append(MainActivity.this, "[案5] 面板预拉（引擎解耦态）: "
+                                + (ok ? "ok" : "未确认（引擎链并行时再拉）"));
+                    } }, "aiyayi-panel-first").start();
+                }
+                if (!engineInstalled) {
+                    final MainActivity selfCtx = MainActivity.this; // 内部类用（Context 形参收口）
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (isFinishing()) return;
+                        showEngineDown(); // 插页就位（引擎卡会显示未安装态）
+                        markEngineCardState(false);
+                        // 自动触发全新安装（幂等：EngineEnsure 内部自旋互斥）
+                        new Thread(new Runnable() { @Override public void run() {
+                            EngineEnsure.ensure(selfCtx, "engine-missing");
+                        } }, "aiyayi-engine-ensure-auto").start();
+                    }});
+                    return;
+                }
                 // vc69（李浩 16:26 启动改制令）：自动进入=默认态——环境死即自动拉（插页就位后
                 // 替用户点火，成功直进面板；失败错误页带诊断+环境修复钮）。原"首启一次/开关
                 // 默认关"分级退役：auto_relaunch 开关语义反转为 false=也自动（保留兜底逃生口：
@@ -1445,6 +1475,27 @@ public class MainActivity extends Activity {
                     relaunchTickerOn = false;
                     EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
                     final String cause = BootLogFeed.takeDeathCause(); // vc84：关窗取死因
+                    // 案4（relaunch 版本闸自愈）：死因命中「disabling profile plugin row」
+                    // +「incompatible with dsh」双指纹（K20 07:04 logcat 实锤判词）且未超限
+                    // （2 次防风暴）→ 合流触发 EngineEnsure 定版对齐+重试拉起（同一状态机内
+                    // 的分支，不另起线程族；ensure 内部 upgradeEngineNpm→start→进面板全链）。
+                    // 超限/非指纹 → 走原报丧态（realCause 行+钮恢复）。
+                    final String deathText = (e.getMessage() == null ? "" : e.getMessage() + "\n")
+                            + cause;
+                    if (EngineEnsure.versionGateHealEligible(deathText)) {
+                        runOnUiThread(new Runnable() { @Override public void run() {
+                            refreshTerminal();
+                            View pg2 = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            TextView rc2 = findRealCauseView(pg2);
+                            if (rc2 != null) {
+                                rc2.setText("版本闸拦截（插件与引擎代次错位）——自动定版对齐中（案4，"
+                                        + EngineEnsure.healCountForTest() + "/2）…\n" + deathText.trim());
+                                rc2.setVisibility(View.VISIBLE);
+                            }
+                        }});
+                        EngineEnsure.ensure(MainActivity.this, "version-gate-heal");
+                        return;
+                    }
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             refreshTerminal(); // 失败行已由 fail() 写入流（红色置顶复述）
@@ -2294,6 +2345,21 @@ public class MainActivity extends Activity {
                 out.append("离线跳过版本核对；");
                 return out.toString();
             }
+            // 案3（重铺后自动版本对齐，07:33 定调）：幸存插件实物（公共存储 proot bind
+            // 装的 @deepseek-ai/dsh-llm）版本 vs 引擎骨架——不一致按定版链对齐（升级链
+            // 本身会把 @deepseek-ai 全家升到同代，插件错位自然消解）。幂等：同代跳过。
+            String survivor = EngineEnsure.survivorLlmVersion();
+            if (survivor != null && local != null
+                    && !EngineEnsure.versionsAligned(this)) {
+                BootLogFeed.stage("[案3] 重铺后插件代次错位（幸存 llm=" + survivor
+                        + " vs 引擎=" + local + "）——自动触发引擎 npm 定版链对齐");
+                out.append("插件代次对齐（案3）；");
+                EngineManager.upgradeEngineNpm(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), latest);
+                BootLogFeed.ok("[案3] 定版对齐完成 → " + latest + "（幸存插件同代装载）");
+                out.append("定版→").append(latest).append("；");
+                return out.toString(); // 已升级到 latest，②后续判断不再需要
+            }
             if (local == null || MainActivity.compareNpmVersions(local, latest) == -1) {
                 BootLogFeed.stage("[vc84] 引擎版本落后（盘上=" + (local == null ? "骨架态" : local)
                         + " / latest=" + latest + "）——走既有 npm 升级链（静默，boot-log 围观）");
@@ -2565,7 +2631,7 @@ public class MainActivity extends Activity {
         BootLogFeed.ok("引擎已就绪（3090），「进入 DSH」不受影响——管理页问题单独修，不挡用");
     }
 
-    private void switchToPanelAfterBoot(final Button go) {
+    void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调（原 private）
         // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
         // vc42 状态机重排（李浩拍板）：判活中=插页"拉起中（已用时 Ns）"；60s 失败=停插页
         // 红字+重试钮（不静默回落——原回落 3090 方案作废）；成功=正常跳 3091 控制页。
@@ -2614,7 +2680,18 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return false; }
     }
 
-    private void showBootError(String err) {
+    /** 案5：EngineEnsure 失败报丧入口（语义别名，同 showBootError）。 */
+    void showBootErrorPublic(String err) { showBootError(err); }
+    /** 案5③：引擎卡状态标注（引擎未安装时在插页 bootStatus 打标，供用户看清）。
+     *  引擎在位时调用无害（bootStatus==null 面板态护栏零动作）。 */
+    void markEngineCardState(boolean installed) {
+        if (!installed && bootStatus != null) {
+            bootStatus.setText("引擎未安装——正在自动安装（npm 最新版，从零装无旧版本可错位）…");
+            bootStatus.setTextColor(Color.parseColor("#E8B84C"));
+        }
+    }
+
+    void showBootError(String err) { // 案5：EngineEnsure 同包调（原 private）
         bootBar.setProgress(0);
         setBootStatus("✗ 自举失败：" + err, true);
         setBootHint("日志：Download/DSH-Go/engine-boot.log。修正后点「拉起环境」重试；"
@@ -2651,7 +2728,7 @@ public class MainActivity extends Activity {
      *  bootBar 百分比（pct<=0 只动文案不动条）。面板态（bootStatus==null）零动作。
      *  与 postBoot 同 UI 语义，但容后台线程直调（内部 runOnUiThread）；另见 postBoot 尾部
      *  的复位逻辑（新链起跑先清残留文案/进度，防误读）。 */
-    private void uiBoot(final String s, final int pct) {
+    void uiBoot(final String s, final int pct) { // 案5：EngineEnsure 同包调（原 private）
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 if (bootStatus != null) bootStatus.setText(s);

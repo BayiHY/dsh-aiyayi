@@ -860,6 +860,11 @@ public final class EngineManager {
         return startPanel(ctx, rootfs);
     }
 
+    /** 案5②：面板独立拉起公共入口（引擎解耦启动链用；生产壳同款）。 */
+    public static boolean startPanelDirect(Context ctx) {
+        return startPanel(ctx, rootfsDir(ctx));
+    }
+
     /**
      * vc40 ①⑤：面板热修闸门判定（单点核，startPanel 消费）。
      * 双保险语义（对齐 vc39 注释原意"热修件防被装机更新链冲回 APK 内置版本"，
@@ -1702,6 +1707,20 @@ public final class EngineManager {
         File engineDir = new File(rootfs, "opt/dsh");
         File nm = new File(engineDir, "node_modules");
         File backup = new File(engineDir, "node_modules.vc56-backup");
+        // 案5②（引擎解耦·全新安装）：清引擎 base 后 /opt/dsh 可能整个不存在——
+        // 落最小骨架（package.json）让 npm install 有落位目录（生产壳同款）。
+        if (!engineDir.isDirectory()) {
+            //noinspection ResultOfMethodCallIgnored
+            engineDir.mkdirs();
+            try {
+                java.io.PrintStream ps = new java.io.PrintStream(
+                        new java.io.FileOutputStream(new File(engineDir, "package.json")));
+                ps.print("{\"name\":\"dsh-engine\",\"private\":true,"
+                        + "\"dependencies\":{\"@deepseek-ai/dsh\":\"*\"}}");
+                ps.close();
+            } catch (Throwable ignore) {}
+            EngineLog.append(ctx, "[案5] /opt/dsh 缺失（清引擎 base）——已落最小骨架 package.json");
+        }
         EngineLog.append(ctx, "[vc56] 引擎 npm 升级开始 target=" + target
                 + " engineDir=" + engineDir.getAbsolutePath());
         if (!engineDir.isDirectory() || !new File(engineDir, "package.json").isFile()) {

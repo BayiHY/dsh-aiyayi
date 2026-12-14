@@ -466,6 +466,29 @@ public class MainActivity extends Activity {
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
+                // ===== 案5②（引擎解耦·与生产壳同款，3093 面板口径）=====
+                final boolean engineInstalled = new File(EngineManager.rootfsDir(MainActivity.this),
+                        "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js").isFile();
+                if (!panelProbe()) {
+                    new Thread(new Runnable() { @Override public void run() {
+                        boolean ok = false;
+                        try { ok = EngineManager.startPanelDirect(MainActivity.this); } catch (Throwable ignore) {}
+                        EngineLog.append(MainActivity.this, "[案5] 面板预拉（引擎解耦态）: "
+                                + (ok ? "ok" : "未确认"));
+                    } }, "aiyayi-panel-first").start();
+                }
+                if (!engineInstalled) {
+                    final MainActivity selfCtx = MainActivity.this;
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (isFinishing()) return;
+                        showEngineDown();
+                        postBoot("引擎未安装——正在自动安装（npm 最新版）…", 0);
+                        new Thread(new Runnable() { @Override public void run() {
+                            EngineEnsure.ensure(selfCtx, "engine-missing");
+                        } }, "aiyayi-engine-ensure-auto").start();
+                    }});
+                    return;
+                }
                 // vc46（李浩 16:26 启动改制令，同生产 vc69）：自动进入=默认态——本壳 vc22 B
                 // 起就是 opt-out 默认开，此处语义对齐生产（显式 false=手点模式）。
                 boolean autoGo = isFirstLaunchAfterInstall() || autoRelaunchEnabled()
@@ -1929,7 +1952,7 @@ public class MainActivity extends Activity {
         BootLogFeed.ok("引擎已就绪（3092），「进入 DSH」不受影响——管理页问题单独修，不挡用");
     }
 
-    private void switchToPanelAfterBoot(final Button go) {
+    void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调
         // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
         // vc42 状态机重排（李浩拍板）：判活中=插页"拉起中（已用时 Ns）"；60s 失败=停插页
         // 红字+重试钮（不静默回落——原回落 3090 方案作废）；成功=正常跳 3091 控制页。
@@ -1978,7 +2001,8 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return false; }
     }
 
-    private void showBootError(String err) {
+    void showBootError(String err) { // 案5：EngineEnsure 同包调
+
         bootBar.setProgress(0);
         setBootStatus("✗ 自举失败：" + err, true);
         setBootHint("日志：Download/DSH-Go/engine-boot.log。修正后点「拉起环境」重试；"
@@ -2002,7 +2026,12 @@ public class MainActivity extends Activity {
         return (bytes >> 20) + "MB";
     }
 
-    private void postBoot(final String s, final int pct) {
+    /** 案5：EngineEnsure 进度入口（=postBoot 同义；与生产壳 uiBoot 同名对齐）。 */
+    void uiBoot(final String s, final int pct) { postBoot(s, pct); }
+    /** 案5：EngineEnsure 失败报丧入口（语义别名，同 showBootError）。 */
+    void showBootErrorPublic(String err) { showBootError(err); }
+
+    void postBoot(final String s, final int pct) { // 案5：EngineEnsure 同包调
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 if (bootStatus != null) bootStatus.setText(s);
@@ -2012,15 +2041,8 @@ public class MainActivity extends Activity {
     }
 
     /** vc85 追加件（导入进度显示链，与生产壳同款）：后台线程喂自举页 UI 的统一口——
-     *  bootStatus 文案 + bootBar 百分比（pct<=0 只动文案不动条）。面板态零动作。 */
-    private void uiBoot(final String s, final int pct) {
-        runOnUiThread(new Runnable() {
-            @Override public void run() {
-                if (bootStatus != null) bootStatus.setText(s);
-                if (bootBar != null && pct > 0) bootBar.setProgress(pct);
-            }
-        });
-    }
+     *  uiBoot 落点合并说明：原 private uiBoot（二批加）与本批别名 uiBoot 重复，
+     *  保留 postBoot 直调版（本条注释即原实现占位），原方法体已并入上方 postBoot。 */
 
     // v0.5.0 自举引导页控件引用
     private TextView bootStatus, bootHint;

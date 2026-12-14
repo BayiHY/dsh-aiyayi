@@ -63,6 +63,21 @@ def norm_name(name):
     return name.rstrip("/") if name not in ("/", "") else name
 
 
+def is_engine_tree(name):
+    """案5①（李浩 07:33 定调「APP 与引擎解耦+环境清引擎」）：判定条目是否属引擎装位。
+
+    判定=精确前缀 opt/dsh（目录本身或其子路径）——引擎 rc.1 骨架、node_modules
+    全套 @deepseek-ai 包（引擎+九插件）、package.json、package-lock.json 全在这棵树里，
+    整树清掉=base 零引擎版本痕迹（新装机 npm 从零装 latest，无旧版本可错位）。
+    ★红线：opt/dsh-app/（phone 四件+ay-mig-pnpm.sh 守卫脚本）是应用层，前缀 opt/dsh-a…
+    与 opt/dsh 相邻但绝不含在内——startswith("opt/dsh/") 不会匹配 opt/dsh-app/
+    （app 在斜杠前已分叉），再用精确等值守 opt/dsh 目录项本身。
+    保留区（绝不删）：opt/python（python+TTS 闭包）、opt/node（node 本体）、
+    opt/dsh-app、root/.dsh-launch（profile 层）、root/workspace（launcher.py/TTS 脚本）。
+    """
+    return name == "opt/dsh" or name.startswith("opt/dsh/")
+
+
 def read_source_entries(src_path):
     """流式读源 tar.xz → {name: (kind, mode, data|link, mtime)}；目录只记 path。"""
     entries = {}
@@ -112,19 +127,40 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--cordis-patch", required=True, help="cordis.patch.yml 正本（K60 提取段）")
     ap.add_argument("--runtime-version", default="rc5base-dsh0.2.2rc5-phone4-profile1-20261213")
+    ap.add_argument("--keep-engine", action="store_true",
+                    help="案5① 逃生口：保留 opt/dsh 引擎装位（默认清引擎=李浩 07:33 定调）")
     ap.add_argument("--epoch", type=int, default=VC84_EPOCH)
     ap.add_argument("--site-packages", default="/opt/python/lib/python3.12/site-packages",
                     help="TTS 闭包源（构建机 site-packages）")
     ap.add_argument("--tts-script", required=True, help="edge_tts_server_stream.py 正本（APK assets 同件）")
+    ap.add_argument("--out-name", default=None, help="产物基名（默认 base-YYYYMMDD，案5① 命名换代）")
     args = ap.parse_args()
 
     src_name = os.path.basename(args.source)
     entries = read_source_entries(args.source)
     print("[load] %s: %d entries" % (src_name, len(entries)))
 
-    # ---- ② /opt/dsh 骨架现状核对（不含引擎版本）----
+    # ---- 案5①：清引擎装位（--keep-engine 可关；默认清）----
+    # 判定=is_engine_tree()（opt/dsh 精确前缀）；清完 base 只剩运行时（node/python/proot 系）、
+    # python 包闭包（TTS 等）、phone 四件、profile 层、引导脚本——引擎零痕迹。
+    # 注：源里 bin.js 理论上不该有（vc84 已定案 base 不含引擎版本），清引擎后连
+    # package.json 骨架也不留，upgradeEngineNpm 的目录硬闸已在 APP 侧同步放宽
+    # （无 package.json 自动落最小骨架，见 EngineManager 案5① 注释）。
+    if not args.keep_engine:
+        eng = sorted(n for n in entries if is_engine_tree(n))
+        for n in eng:
+            del entries[n]
+        print("[strip] 引擎装位清出 %d 条目（opt/dsh 整树；opt/dsh-app/phone/profile/TTS/运行时全保留）"
+              % len(eng))
+        if not any(is_engine_tree(n) for n in entries):
+            pass  # 清干净（预期态）
+        bin_js = "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"
+        if bin_js in entries:
+            sys.exit("FATAL: 清引擎后仍见 bin.js——判定函数漏了，停")
+
+    # ---- ② /opt/dsh 骨架现状核对（案5① 清引擎后此段仅 --keep-engine 时有意义）----
     opt_dsh = sorted(n for n in entries if n.startswith("opt/dsh/") or n == "opt/dsh")
-    print("[check] opt/dsh 条目=%d（骨架现状）" % len(opt_dsh))
+    print("[check] opt/dsh 条目=%d" % len(opt_dsh))
     bin_js = "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"
     if entries.get(bin_js):
         sys.exit("FATAL: 源 tar 已含引擎 bin.js——与『base 不含引擎版本』定案冲突，停")
@@ -205,8 +241,10 @@ def main():
     print("[add-tts] %s (%dB, 0755)" % (TTS_SCRIPT_TAR, len(script)))
 
     # ---- 写 tar.xz（mtime/uid/gid 归一；GNU_FORMAT 与 rtbuild 同制）----
+    # 案5①：命名换 base-YYYYMMDD 惯例（"rc5"是引擎时代残留命名，李浩 06:27 质疑过；
+    # 可 --out-name 显式覆盖兜底）。
     os.makedirs(args.out_dir, exist_ok=True)
-    out_base = "rootfs-arm64-v8a-minimal-rc5base"
+    out_base = args.out_name or ("base-" + __import__("datetime").date.today().strftime("%Y%m%d"))
     out_tar = os.path.join(args.out_dir, out_base + ".tar.xz")
     cmd = ["xz", "-T0", "-6", "-c"]
     xz = __import__("subprocess").Popen(cmd, stdin=__import__("subprocess").PIPE,
@@ -257,7 +295,10 @@ def main():
         "uncompressedBytes": uncomp,
         "entries": counts,
         "vc84": {
-            "role": "base=环境料（骨架+phone四件正本+profile层）；引擎版本不进 base，归导入链收尾自动升级",
+            "role": ("案5① base=纯环境料（运行时+python/TTS 闭包+phone四件+profile层+引导脚本）；"
+                     "引擎装位整树清出（opt/dsh），新装机引擎由 APP 引导链 npm 从零装 latest"
+                     if not args.keep_engine else
+                     "base=环境料（骨架+phone四件正本+profile层）；引擎版本不进 base，归导入链收尾自动升级"),
             "phoneFiles": phone_added,
             "profileFiles": prof,
             "ttsFiles": tts_added,
