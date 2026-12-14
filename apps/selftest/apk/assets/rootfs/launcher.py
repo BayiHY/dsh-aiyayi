@@ -79,6 +79,13 @@ SELF_HOME = "/root/.dsh-launch"
 SELF_RUNTIME_PID = SELF_HOME + "/runtime.pid"
 SELF_ENGINE_PORT = 3090
 SELF_PANEL_PORT = 3091
+# 案6 批后修（覆盖事故自愈）：selftest 壳（yayiselftest）面板=3093/引擎=3092，
+# 生产壳=3091/3090。此前两壳 launcher.py 逐字同源导致 selftest 端口语义被生产壳
+# 覆盖（SELF_PANEL_PORT 3093→3091）——改回按 AY_SELF_PANEL_PORT env 注入自适应
+# （startPanel env 白名单注入；无 env=生产壳默认），同源双壳+双端口形态兼得。
+import os as _os_sp
+SELF_PANEL_PORT = int(_os_sp.environ.get("AY_SELF_PANEL_PORT", SELF_PANEL_PORT))
+SELF_ENGINE_PORT = int(_os_sp.environ.get("AY_SELF_ENGINE_PORT", SELF_ENGINE_PORT))
 
 def _detect_self_mode():
     """vc41 双保险判据（双定义清理合一，本函数为唯一权威）：主判据=EngineManager 判活
@@ -99,9 +106,11 @@ def _detect_self_mode():
 
 SELF_MODE = _detect_self_mode()
 if SELF_MODE:
-    # ④自家端口组并入保护名单：面板永不 start/stop 撞 3090/3091 的命令
-    PROTECTED_PORTS = PROTECTED_PORTS | {3090, 3091}
-    PROTECTED_PORTS_DESC = "自家端口组：3090=自家引擎 3091=自家面板（面板不 start/stop 它们）"
+    # ④自家端口组并入保护名单：面板永不 start/stop 撞自家引擎/面板的命令
+    # （案6 批后修：端口值走 AY_SELF_*_PORT env 注入，selftest=3092/3093 生产=3090/3091）
+    PROTECTED_PORTS = PROTECTED_PORTS | {SELF_ENGINE_PORT, SELF_PANEL_PORT}
+    PROTECTED_PORTS_DESC = ("自家端口组：%d=自家引擎 %d=自家面板（面板不 start/stop 它们）"
+                            % (SELF_ENGINE_PORT, SELF_PANEL_PORT))
 # ★ 受保护进程标识：/proc cmdline 命中即拒绝 stop/start
 PROC_BANNED_TOKENS = (
     "@deepseek-ai/dsh/lib/bin.js",   # DSH 官方引擎

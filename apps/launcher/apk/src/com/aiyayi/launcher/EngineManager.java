@@ -1068,6 +1068,10 @@ public final class EngineManager {
             argv.add("TZ=Asia/Shanghai");
             argv.add("SSH_CONNECTION=1");
             argv.add("AY_SELF_MODE=1");
+            // 案6 批后修：launcher.py 双壳同源后端口改 env 自适应（生产壳默认 3091/3090
+            // 与文件默认一致，显式注入=同源双壳下端口语义显式化）。
+            argv.add("AY_SELF_PANEL_PORT=" + GuestSetup.PANEL_PORT);
+            argv.add("AY_SELF_ENGINE_PORT=" + GuestSetup.ENGINE_PORT);
             argv.add("/bin/sh");
             argv.add("-c");
             // vc53【死锁根修·b 拓扑拆分】：面板只管 HTTP，绝不 spawn 引擎。
