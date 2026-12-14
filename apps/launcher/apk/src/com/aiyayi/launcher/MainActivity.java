@@ -332,6 +332,23 @@ public class MainActivity extends Activity {
             }
         }
         mWebView.setWebViewClient(new WebViewClient() {
+            /** 案Y2②（vc105，k20-navbug-evidence 铁证 19:05:22-23 renderer unbind→rebind）：
+             *  渲染器被系统杀（低内存回收）时默认=白屏/内容丢失无恢复，返回面板=从残态恢复
+             *  →元素缺失。自愈=EngineLog 记录+整页 reload（面板 URL 重载后案Z② 渲染链——
+             *  autoRefresh checked+showView 强制 refresh——接管完整恢复）。
+             *  返回 true=App 不崩、渲染器重建走 reload。 */
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                EngineLog.append(MainActivity.this, "[案Y2] WebView 渲染器被杀（crashed="
+                        + (detail == null ? "?" : detail.didCrash()) + "）——自愈 reload 面板页");
+                if (view == mWebView && mWebView != null) {
+                    try { mWebView.reload(); } catch (Throwable t) {
+                        EngineLog.append(MainActivity.this, "[案Y2] reload 失败: " + t);
+                    }
+                }
+                return true; // 已处理：不宿主崩
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 android.net.Uri u = req.getUrl();
