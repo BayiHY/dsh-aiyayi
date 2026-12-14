@@ -37,8 +37,8 @@ const check = (label, cond, extra = '') => {
 /* ── 1. own-tools 前缀放行 ── */
 check('OWN_TOOL_PREFIXES 含 mcp__phone__', OWN_TOOL_PREFIXES.includes('mcp__phone__'), OWN_TOOL_PREFIXES)
 check('mcp__phone__screen 放行', isOwnTool('mcp__phone__screen') === true)
-check('mcp__phone__handoff 放行', isOwnTool('mcp__phone__handoff') === true)
-check('mcp__phone__android_shell 放行', isOwnTool('mcp__phone__android_shell') === true)
+check('mcp__phone__handoff 退役（不再特殊放行意义，前缀规则本身不变）', isOwnTool('mcp__phone__handoff') === true)
+check('前缀规则覆盖新工具名', isOwnTool('mcp__phone__shadow_display') === true && isOwnTool('mcp__phone__intent') === true)
 check('别的 mcp 前缀不放行', isOwnTool('mcp__other__x') === false)
 check('schedule_ 前缀照旧放行（不回归）', isOwnTool('schedule_create') === true)
 
@@ -113,14 +113,15 @@ check('完整守则带 [手机] 头', first.text.startsWith('[手机] '), first.
 check('守则讲清"住在手机里"', /Android 手机/.test(first.text), first.text)
 check('守则含先读屏纪律', /screen/.test(first.text) && /编号只在本屏有效/.test(first.text), first.text)
 check('守则含 intent 优先', /intent/.test(first.text), first.text)
-check('守则含 handoff 分寸', /handoff/.test(first.text), first.text)
+check('守则含敏感步骤他说了才碰（handoff 已退役）', /他说了才碰/.test(first.text) && !/handoff/.test(first.text), first.text)
+check('守则无已退役工具名（open/collect/android_shell）', !/\bopen\b/.test(first.text) && !/collect/.test(first.text) && !/android_shell/.test(first.text), first.text)
 check('守则含敏感不碰清单', /银行/.test(first.text) && /验证码/.test(first.text), first.text)
 check('守则含产出目录（Download 根，不写死子目录）', /sdcard\/Download\/（手机存储挂在 \/sdcard）/.test(first.text), first.text)
 check('守则含 engine_whoami 查门牌号', /engine_whoami/.test(first.text) && /别认上下文标头/.test(first.text), first.text)
 check('守则含不抢实体屏焦点红线', /实体屏焦点/.test(first.text) && /他明确让你占屏/.test(first.text), first.text)
 check('守则含影子屏=分享欲开关', /shadow_display/.test(first.text) && /分享欲/.test(first.text) && /平时隐形/.test(first.text), first.text)
 check('守则含勿扰工具经百宝袋授权口径', /百宝袋/.test(first.text) && /selftest_cdp/.test(first.text) && /wurao_app/.test(first.text), first.text)
-check('守则三份模板不写死 DSH-Go', !/DSH-Go/.test(first.text), first.text)
+check('守则不写死 DSH-Go 也不写现役面外的通道名', !/DSH-Go/.test(first.text), first.text)
 check('守则含不派小伙伴', /不派小伙伴/.test(first.text), first.text)
 
 // 3b. 同会话第二轮：只给短行，不重复长守则。
