@@ -2030,8 +2030,15 @@ public class MainActivity extends Activity {
         BootLogFeed.stage("[base] 下载 base 环境包 → " + BASE_PACK_DIR);
         // 案H③防呆（vc91）+案J③（vc93）：下载+自动导入全程导入/下载钮灰态；下载中
         // 下载钮文案变"下载中…"（禁点）；失败报真话+恢复+手动放置指引。
+        // 案O①（vc94）：下载全程 localPackBtn+basePackRefreshBtn+basePackDlBtn 三钮
+        // 一并灰态——下载中导入=点了半成品包（比 ETXTBSY 更隐蔽）；恢复时机=下载失败
+        // 报真话（本函数 catch）/导入链尾与报丧（案E 链已管理 localPackBtn，本补刀
+        // 给 refreshBtn 同款）。
         if (localPackBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
             localPackBtn.setEnabled(false);
+        } });
+        if (basePackRefreshBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
+            basePackRefreshBtn.setEnabled(false);
         } });
         if (basePackDlBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
             basePackDlBtn.setEnabled(false);
@@ -2070,6 +2077,7 @@ public class MainActivity extends Activity {
                         basePackDlBtn.setText("① 下载 base 环境包（gitee Release）——重试点此");
                     }
                     if (localPackBtn != null) localPackBtn.setEnabled(true);
+                    if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(true); // 案O①
                     toast("下载失败：" + msg);
                 } });
             }
@@ -2414,6 +2422,7 @@ public class MainActivity extends Activity {
                 // 直调 setEnabled 抛 Animators 异常，主链成功被污染成报丧）
                 runOnUiThread(new Runnable() { @Override public void run() {
                     if (localPackBtn != null) localPackBtn.setEnabled(true);
+                    if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(true); // 案O①
                 } });
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
@@ -2424,6 +2433,7 @@ public class MainActivity extends Activity {
                 // 但 setEnabled 本身也要包）
                 runOnUiThread(new Runnable() { @Override public void run() {
                     if (localPackBtn != null) localPackBtn.setEnabled(true);
+                    if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(true); // 案O①
                 } });
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
