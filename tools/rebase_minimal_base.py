@@ -183,8 +183,12 @@ def main():
     cordis = open(args.cordis_patch, "rb").read()
     add_file(entries, PROFILE_DIR + "/cordis.patch.yml", cordis, 0o644)
     prof.append({"tar": PROFILE_DIR + "/cordis.patch.yml", "size": len(cordis), "sha256": file_sha(cordis)})
+    # ---- 案G（vc88-r1，李浩 13:27 定调）：dsh-aiyayi 声明改活水——彻底不预装、不钉
+    #      版（vc84 原声明硬编码 1.30.13=K20 旧插件实例的根），守卫链 pnpm/npm install
+    #      按 latest 拉最新，与引擎 npm latest 哲学同源。node_modules 保持空目录壳
+    #      （本就不背插件本体，r2 取证已证）。
     pkg_json = (b'{\n  "name": "dsh-profile-web",\n  "private": true,\n'
-                b'  "dependencies": {\n    "dsh-aiyayi": "1.30.13"\n  },\n'
+                b'  "dependencies": {\n    "dsh-aiyayi": "latest"\n  },\n'
                 b'  "dsh": {\n    "profile": {\n      "bundles": [\n'
                 b'        "@deepseek-ai/dsh-base",\n        "@deepseek-ai/dsh-web-app",\n'
                 b'        "dsh-aiyayi"\n'

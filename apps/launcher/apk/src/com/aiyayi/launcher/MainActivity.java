@@ -582,8 +582,13 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT < 30
                     && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                         != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8001);
+                if (storageAuthRequested) {
+                    // 案C：42 已发过/在途——不再发 8001 二弹；授权结果由回调/resume 复检
+                } else {
+                    storageAuthRequested = true;
+                    requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                            android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8001);
+                }
             }
         } catch (Throwable ignore) { /* 个别 ROM 异常不挡主流程（主战场是 MANAGE） */ }
         // MANAGE_EXTERNAL_STORAGE 引导（Android 11+ 才有这个概念）
@@ -2197,6 +2202,10 @@ public class MainActivity extends Activity {
         toast("已交给 APP：导入解包进行中");
         envUpgrading = true;
         envUpgradingSince = System.currentTimeMillis();
+        // 八批案E（vc88-r1）：导入/第二段引擎安装全程导入钮灰态——逻辑互斥（envUpgrading
+        // 锁）已在，但按钮本身全程可点（点了只 toast）=防并发缺 UI 面提示。禁用+恢复点：
+        // 成功切面板态前 / 失败报丧后。刷新钮不动（重扫目录无害且 packScanRunning 已防抖）。
+        if (localPackBtn != null) localPackBtn.setEnabled(false);
         // vc85 追加件（导入进度显示链）：新导入链起跑前清自举页残留文案/进度条，
         // 防上一次（bootstrap 探测/尸体验收）遗留被误读成本次进度。
         postBoot("", 0);
@@ -2267,6 +2276,7 @@ public class MainActivity extends Activity {
                             final String t1s = (tail == null ? "" : tail.trim());
                             runOnUiThread(new Runnable() { @Override public void run() {
                                 if (bootStatus != null && envUpgrading) {
+                                    bootStatus.setTextColor(Color.parseColor("#7FE39B")); // 案D：进度=淡绿
                                     bootStatus.setText("引擎安装中…已 " + (sec / 60) + " 分 "
                                             + (sec % 60) + " 秒" + (t1s.isEmpty() ? "" : " · " + t1s));
                                 }
@@ -2319,11 +2329,13 @@ public class MainActivity extends Activity {
                 BootLogFeed.ok("[localpack] 导入完成 " + r.version + " · 解包+重拉全链走完"
                         + "（依赖 pnpm 现场装在下次拉起守卫链）");
                 envUpgrading = false; // 心跳/跳转线程的 while 条件解除
+                if (localPackBtn != null) localPackBtn.setEnabled(true); // 案E：链尾恢复可用
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
                 } });
             } catch (final Exception e) {
                 envUpgrading = false; // 心跳/跳转线程退出
+                if (localPackBtn != null) localPackBtn.setEnabled(true); // 案E：报丧后恢复
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
@@ -2415,6 +2427,10 @@ public class MainActivity extends Activity {
                 BootLogFeed.ok("[vc84] 引擎版本已是 latest（" + local + "）——无需升级");
                 out.append("引擎已是latest；");
             }
+            // 案G③（vc88-r1）：导入收尾段插件对齐——dsh-aiyayi 落后即升（升级链已带
+            // 最新插件时幂等跳过）；失败不挡拉起。latest==null（离线）内跳。
+            out.append("插件对齐:").append(
+                    EngineManager.alignDshAiyayi(this, EngineManager.rootfsDir(this), latest)).append("；");
         } catch (Throwable t) {
             // 升级失败不挡拉起：骨架态守卫链仍会现场装；如实落日志
             BootLogFeed.fail("[vc84] 引擎自动升级未成（不挡拉起）：" + t.getMessage()
@@ -2762,7 +2778,14 @@ public class MainActivity extends Activity {
     private void postBoot(final String s, final int pct) {
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (bootStatus != null) bootStatus.setText(s);
+                if (bootStatus != null) {
+                    // 追加案D（vc88-r1，李浩 13:15）：进度类文案固定淡绿（bootElapsed 同
+                    // 款 #7FE39B），红色语义只归报丧位（setBootStatus(true)/showPanelFail/
+                    // showBootError）——此前 postBoot/uiBoot 不设色沿用上次颜色，报丧后
+                    // 重试的进度行残留红色=语义错乱。
+                    bootStatus.setTextColor(Color.parseColor("#7FE39B"));
+                    bootStatus.setText(s);
+                }
                 if (bootBar != null && pct > 0) bootBar.setProgress(pct);
             }
         });
@@ -2775,7 +2798,10 @@ public class MainActivity extends Activity {
     void uiBoot(final String s, final int pct) { // 案5：EngineEnsure 同包调（原 private）
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (bootStatus != null) bootStatus.setText(s);
+                if (bootStatus != null) {
+                    bootStatus.setTextColor(Color.parseColor("#7FE39B")); // 案D：进度=淡绿
+                    bootStatus.setText(s);
+                }
                 if (bootBar != null && pct > 0) bootBar.setProgress(pct);
             }
         });
@@ -2836,10 +2862,23 @@ public class MainActivity extends Activity {
 
     /** v0.5.1：首启主动申请 legacy 存储权限（targetSdk 28 运行时权限）——
      *  诊断 §1.5：全新安装授权被清后 EngineLog 的 Download 落点永远失败且无提示。
-     *  拒绝也不阻塞主功能（filesDir 主落点照写）。 */
+     *  拒绝也不阻塞主功能（filesDir 主落点照写）。
+     *  追加案C（vc88-r1/vc89，李浩 13:14 实测首启弹两次授权框）：42（onCreate 首启）
+     *  与 8001（onResume 自检）此前各发各的——onCreate 发 42 后权限还在途，onResume
+     *  的 checkSelfPermission 判定仍不过 → 又发 8001，两个系统框毫秒级叠弹。
+     *  修=storageAuthRequested 统一互斥（在途/已发过即不再发），granted 回调保留
+     *  （重扫幂等无害）；拒绝后不再自动重弹 legacy 框（MANAGE 引导仍在）。 */
+    private volatile boolean storageAuthRequested = false;
+
     private void requestLegacyStorage() {
         try {
             if (Build.VERSION.SDK_INT >= 23) {
+                if (storageAuthRequested) return; // 案C：已发过/在途，绝不二弹
+                if (checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE")
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        && checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE")
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) return; // 已授权零动作
+                storageAuthRequested = true;
                 requestPermissions(new String[]{
                         "android.permission.READ_EXTERNAL_STORAGE",
                         "android.permission.WRITE_EXTERNAL_STORAGE"}, 42);

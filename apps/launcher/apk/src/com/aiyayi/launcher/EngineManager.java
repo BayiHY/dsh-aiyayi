@@ -1835,6 +1835,43 @@ public final class EngineManager {
         return "引擎升级进行中，请勿拉起（npm install 全程约 1-10 分钟）——升级完成后会自动重拉";
     }
 
+    /** 案G③（vc88-r1，李浩 13:27"插件跟引擎一样实时拉取最新"）：dsh-aiyayi 对齐——
+     *  盘上 profiles/web 版本 vs npm latest，缺/落后即 proot npm install dsh-aiyayi@latest
+     *  （一次性 proot，npmmirror）。离线（latest==null）跳过；失败不挡拉起（守卫链
+     *  pnpm install 按 latest 声明兜底）。返回摘要串（落 boot-log）。 */
+    public static String alignDshAiyayi(Context ctx, File rootfs, String latest) {
+        try {
+            if (latest == null) return "离线跳过";
+            File pkg = new File(rootfs, "root/.dsh-launch/profiles/web/node_modules/dsh-aiyayi/package.json");
+            String local = null;
+            try {
+                org.json.JSONObject j = new org.json.JSONObject(
+                        new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+                local = j.optString("version", null);
+            } catch (Exception ignore) {}
+            boolean need = (local == null)
+                    || MainActivity.compareNpmVersions(local, latest) == -1;
+            if (!need) return "已是latest(" + local + ")";
+            BootLogFeed.stage("[案G] dsh-aiyayi 落后即升（盘上=" + (local == null ? "缺" : local)
+                    + " / latest=" + latest + "）");
+            ProotResult r = runInProot(ctx,
+                    "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1",
+                    300_000);
+            String got = null;
+            try {
+                org.json.JSONObject j2 = new org.json.JSONObject(
+                        new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+                got = j2.optString("version", null);
+            } catch (Exception ignore) {}
+            BootLogFeed.ok("[案G] dsh-aiyayi 对齐完成 → " + (got == null ? "校验失败(守卫链兜底)" : got));
+            return "升→" + (got == null ? "失败(兜底)" : got);
+        } catch (Throwable t) {
+            BootLogFeed.fail("[案G] dsh-aiyayi 对齐异常（不挡拉起）：" + t.getMessage());
+            return "异常(不挡)";
+        }
+    }
+
     public static void upgradeEngineNpm(Context ctx, File rootfs, String target) throws Exception {
         File engineDir = new File(rootfs, "opt/dsh");
         File nm = new File(engineDir, "node_modules");
@@ -1890,9 +1927,17 @@ public final class EngineManager {
             }
             // ③ 一次性 proot 跑 npm install（定版，npmmirror 源——手机直连国内镜像）
             BootLogFeed.stage("npm install @deepseek-ai/dsh@" + target + "（一次性 proot）");
+            // 案G②（vc88-r1，李浩 13:27 定调"插件跟引擎一样实时拉取最新"）：同一 npm
+            // 会话串行第二段——profiles/web 装/升 dsh-aiyayi@latest（插件与引擎同 latest
+            // 同时机一次带出，新机不再吃 base 钉版旧件）。第二段失败不挡引擎定版
+            // （守卫链 pnpm install 兜底重试）。
             ProotResult r = runInProot(ctx,
                     "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1",
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
+                            + " ; echo '[caseG] profile deps:' ; "
+                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
+                            + " || echo '[caseG] dsh-aiyayi npm install 失败（守卫链兜底重试）'",
                     600_000);
             if (r.timedOut) throw new Exception("npm install 超时（600s）——网络慢/镜像抖动，已中止");
             // ④ 版本校验（package.json 实读，不信 npm 退出码）

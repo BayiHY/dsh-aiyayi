@@ -912,35 +912,63 @@ def _restart_worker():
         #      引擎死期间本线程独立存活把流程走完。 ----
         app = _restart_world_app()
         legs = []
+        delivered = False  # 案F①②（vc88-r1）：送达唯一定义=引擎 HTTP 探活确认（open/允许≠送达）
         _restart_set(phase="starting", step="交 APP 拉起链（①桥通道）")
         ok, detail = _bridge_open_app(app)
         legs.append("桥:" + ("通" if ok else detail[-60:]))
-        if not ok:
-            _restart_set(step="①桥通道未通，②前端深链已交页面轮询（starting 段自动发）")
-            # 深链腿没有"回执"可等（发没发出去只有页面知道）；给 WebView 一段预算，
-            # 期间轮询页若发了 location.href，APP handleDeepLinkIntent 会走拉起链。
-            # 预算走完仍不通才掉 adb 兜底——WebView 场景多数在这 3s 内已送达。
-            time.sleep(3.0)
-            legs.append("深链:已交页面轮询")
-        if not ok and not _engine_http_alive():
-            _restart_set(step="①②未生效，③adb 兜底（预检 which adb）")
-            ok3, detail3 = _adb_open_deeplink(ENGINE_START_DEEPLINK, app)
-            legs.append("adb:" + ("通" if ok3 else detail3[-60:]))
-            ok = ok3
-            detail = detail3
-        if not ok:
-            # vc85 ⑩收口：adb 缺席时深链腿可能仍在途（APP 收到 scheme 后拉引擎要几秒），
-            # 别把"正在拉起"误判成失败——给深链一个宽限窗，窗内探活恢复=成功收口。
-            grace_deadline = time.time() + 12.0
-            while time.time() < grace_deadline:
+        if ok:
+            # 案F①：桥 open=把 APP 带前台，EngineManager.start 是否被触发只有引擎探活
+            # 能证明（boot 链自动拉起仅新版窗口/auto_relaunch 场景生效）——8s 确认窗，
+            # 窗内引擎活=真送达；不活=未确认，落深链腿重试而不是算已送达。
+            _restart_set(step="①桥通道已通——8s 确认窗等引擎探活（open≠送达）")
+            t_bd = time.time()
+            while time.time() - t_bd < 8.0:
                 if _engine_http_alive():
-                    ok = True
-                    detail = "宽限窗:深链/APP链生效（" + "；".join(legs) + "）"
+                    delivered = True
+                    detail = "桥通道生效（引擎探活确认）"
                     break
                 time.sleep(0.5)
+            if not delivered:
+                legs[-1] = "桥:通但未确认送达"
+        if not delivered:
+            # 案F②：深链确认闭环——页面轮询见 starting 段标记自动发深链，本线程 12s
+            # 窗口轮询探 3090，引擎活=送达成功；窗口结束未活才走 adb 腿。
+            _restart_set(step="①桥通道未确认送达，②前端深链已交页面轮询（starting 段自动发）")
+            t_dl = time.time()
+            while time.time() - t_dl < 12.0:
+                if _engine_http_alive():
+                    delivered = True
+                    detail = "深链/APP 链生效（引擎探活确认）"
+                    break
+                time.sleep(0.5)
+            legs.append("深链:" + ("通" if delivered else "12s 窗未生效"))
+            if not delivered and not _engine_http_alive():
+                _restart_set(step="①②未生效，③adb 兜底（预检 which adb）")
+                ok3, detail3 = _adb_open_deeplink(ENGINE_START_DEEPLINK, app)
+                legs.append("adb:" + ("通" if ok3 else detail3[-60:]))
+                if ok3:
+                    # adb 腿预算窗：APP 收 scheme 后拉引擎要几秒（stop 收尾竞态宽容）
+                    t_ad = time.time()
+                    while time.time() - t_ad < 12.0:
+                        if _engine_http_alive():
+                            delivered = True
+                            detail = "adb 腿生效（引擎探活确认）"
+                            break
+                        time.sleep(0.5)
+        if not delivered:
+            # 终宽限窗：三腿瞬时都未确认但 APP 侧拉起链可能迟到（stop 收尾/首启安装），
+            # 再给 12s——窗内复活=成功收口，窗内仍死才真报丧。
+            t_g = time.time()
+            while time.time() - t_g < 12.0:
+                if _engine_http_alive():
+                    delivered = True
+                    detail = "宽限窗生效（" + "；".join(legs) + "）"
+                    break
+                time.sleep(0.5)
+        ok = delivered
         if not ok:
             raise RuntimeError(
-                "start 腿失败（三腿均未送达 APP：桥/深链/adb）——" + " || ".join(legs)
+                "start 腿失败（三腿均未确认送达 APP：桥/深链/adb）——" + " || ".join(legs)
                 + "。若是浏览器开的控制页：把 APP 切到前台（或进面板页）即可由深链腿接手拉起")
         _restart_set(step="拉起链已触发（" + detail[:60] + "），等引擎探活")
         # ---- ④ 探活：HTTP 应答恢复（最长 RESTART_ALIVE_TIMEOUT）----
@@ -1009,10 +1037,21 @@ def api_engine_restart():
 
 
 def api_engine_restart_state():
-    """GET /api/engine/restart/state：前端轮询用（phase/step/error/new_pid）。"""
+    """GET /api/engine/restart/state：前端轮询用（phase/step/error/new_pid）。
+    案F③（vc88-r1，12:33 实锤"报错弹出后引擎实际已拉起，弹窗不撤"）：error 态读端
+    自愈——引擎探活已复活=状态过期，当场改判 done（带自愈标记），前端轮询下帧撤红字
+    显示运行中。不改 worker 写路径（单写者纪律），只修读端口径。"""
     s = dict(RESTART_STATE)
     s["running"] = RESTART_STATE.get("phase") in ("stopping", "stopped", "starting")
     s["engine_alive"] = _engine_http_alive(timeout=1.5) if SELF_MODE else None
+    if (s.get("phase") == "error" and s.get("engine_alive")
+            and RESTART_LOCK.acquire(blocking=False)):
+        try:
+            _restart_set(phase="done", step="引擎已重启（过期报错自愈：state 读端探活复活改判）",
+                         error=None, finished_ts=time.time())
+            s = dict(RESTART_STATE)
+        finally:
+            RESTART_LOCK.release()
     return {"ok": True, "restart": s}
 
 

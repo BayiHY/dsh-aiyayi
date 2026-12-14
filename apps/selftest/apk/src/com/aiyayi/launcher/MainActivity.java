@@ -583,8 +583,13 @@ public class MainActivity extends Activity {
             if (android.os.Build.VERSION.SDK_INT < 30
                     && checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                         != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8001);
+                if (storageAuthRequested) {
+                    // 案C：42 已发过/在途——不再发 8001 二弹
+                } else {
+                    storageAuthRequested = true;
+                    requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                            android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8001);
+                }
             }
         } catch (Throwable ignore) { /* 个别 ROM 异常不挡主流程（主战场是 MANAGE） */ }
         // MANAGE_EXTERNAL_STORAGE 引导（Android 11+ 才有这个概念）
@@ -2034,7 +2039,10 @@ public class MainActivity extends Activity {
     void postBoot(final String s, final int pct) { // 案5：EngineEnsure 同包调
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (bootStatus != null) bootStatus.setText(s);
+                if (bootStatus != null) {
+                    bootStatus.setTextColor(Color.parseColor("#7FE39B")); // 案D：进度=淡绿
+                    bootStatus.setText(s);
+                }
                 if (bootBar != null && pct > 0) bootBar.setProgress(pct);
             }
         });
@@ -2092,10 +2100,20 @@ public class MainActivity extends Activity {
 
     /** v0.5.1：首启主动申请 legacy 存储权限（targetSdk 28 运行时权限）——
      *  诊断 §1.5：全新安装授权被清后 EngineLog 的 Download 落点永远失败且无提示。
-     *  拒绝也不阻塞主功能（filesDir 主落点照写）。 */
+     *  拒绝也不阻塞主功能（filesDir 主落点照写）。
+     *  追加案C（vc88-r1，李浩 13:14 实测首启弹两次授权框）：42（onCreate 首启）
+     *  与 8001（onResume 自检）此前各发各的——统一互斥标记，同一次首启只发一次。 */
+    private volatile boolean storageAuthRequested = false;
+
     private void requestLegacyStorage() {
         try {
             if (Build.VERSION.SDK_INT >= 23) {
+                if (storageAuthRequested) return; // 案C：已发过/在途，绝不二弹
+                if (checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE")
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        && checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE")
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+                storageAuthRequested = true;
                 requestPermissions(new String[]{
                         "android.permission.READ_EXTERNAL_STORAGE",
                         "android.permission.WRITE_EXTERNAL_STORAGE"}, 42);
