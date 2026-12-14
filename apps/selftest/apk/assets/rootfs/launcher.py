@@ -808,8 +808,11 @@ class _StatusOracle(object):
                 self._alive_last = bool(alive)
                 if alive:
                     self._streak = 0
-                    if st in ("BOOTING", "RESTARTING"):
-                        self._to("RUNNING", "探活确认（粘滞解除）")
+                    # 案W补丁（vc101，k20-page-dead 实锤 lifecycle 卡 STOPPED）：探活即真话——
+                    # STOPPED/INSTALLING/ERROR 态 alive=true 一律转 RUNNING（ensure 自动装链
+                    # 不喂 start 事件的等价覆盖：探活事件源已全家覆盖，无需 Java 桥接）。
+                    if st in ("BOOTING", "RESTARTING", "STOPPED", "INSTALLING", "ERROR"):
+                        self._to("RUNNING", "探活确认（%s→RUNNING）" % st)
                     # RUNNING 内 alive=true=零转移；STOPPING 内不转（探死语义优先）
                 else:
                     self._streak += 1
