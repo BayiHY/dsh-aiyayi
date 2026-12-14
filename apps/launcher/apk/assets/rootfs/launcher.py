@@ -3737,7 +3737,7 @@ __MIG_TILE__
 
 <div class="card">
   <h2>DeepSeek Harness 引擎实例（端口 <span id="port">…</span>）</h2>
-  <div class="status off" id="status">加载中…</div>
+  <div class="status off" id="status">状态获取中…（自动刷新已开启，3s 内出数据）</div>
   <div class="actions">
     <button id="btnStart" class="btn primary">启动实例</button>
     <button id="btnEngineRestart" class="btn" style="background:#2b3b52;color:#e8eaed;display:none">重启引擎</button>
@@ -3802,7 +3802,7 @@ __MIG_TILE__
   <pre id="log" class="log">（尚未加载）</pre>
   <div class="actions">
     <button id="btnRefresh" class="btn ghost">刷新日志</button>
-    <label class="auto"><input type="checkbox" id="autoRefresh"> 自动刷新(3s)</label>
+    <label class="auto"><input type="checkbox" id="autoRefresh" checked> 自动刷新(3s)</label>
   </div>
 </details>
 
@@ -4463,6 +4463,10 @@ function showView(v){
   // 不重渲染 → 磁贴显示"未运行"而页内状态"运行正常"脱节（李浩 12:59）。进 tts 视图
   // 时强制重拉（数据源与朗读页同源 /api/tts/status，口径统一 52123 /health 实探）。
   if (v === 'tts') { try { ttsTileRefresh(); } catch(e){} }
+  // 案Z②（vc104，18:52 两机实锤"进 DSH 返回后进入按钮和磁贴全消失"）：返回路径=
+  // 页面重载/视图插回，渲染链不能依赖 interval 的 autoRefresh 勾选态——console 视图
+  // 插回即强制 refresh（api_status+lifecycle+按钮态一次拉齐）。
+  if (v === 'console' && typeof refresh === 'function') { try { refresh(); } catch(e){} }
   const vc = $('viewConsole');
   if (v === 'dsh') {
     // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
