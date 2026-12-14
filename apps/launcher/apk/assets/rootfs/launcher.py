@@ -77,8 +77,12 @@ PROTECTED_PORTS_DESC = "3080=DSH官方引擎(活会话，绝不能动), 52123=TT
 # ---- vc38：3091 自家环境模式（面板只描述/管理自家环境，不碰 3081 账本）----
 SELF_HOME = "/root/.dsh-launch"
 SELF_RUNTIME_PID = SELF_HOME + "/runtime.pid"
-SELF_ENGINE_PORT = 3090
-SELF_PANEL_PORT = 3091
+# 案Y②（vc103，k60-shot-ocr 实锤自测页监控生产引擎）：端口常量 env 自适应——案5 双壳
+# 同源注入链（startPanel env 注入 AY_SELF_PANEL_PORT/AY_SELF_ENGINE_PORT，selftest=
+# 3093/3092、生产=3091/3090）此前声明了 env 但本文件零消费（grep 零命中）=
+# SELF_ENGINE_PORT 恒 3090 硬编码 → 自测壳探活/显示全指生产引擎（跨引擎误操作风险）。
+SELF_ENGINE_PORT = int(os.environ.get("AY_SELF_ENGINE_PORT", "").strip() or 3090)
+SELF_PANEL_PORT = int(os.environ.get("AY_SELF_PANEL_PORT", "").strip() or 3091)
 
 def _detect_self_mode():
     """vc41 双保险判据（双定义清理合一，本函数为唯一权威）：主判据=EngineManager 判活
@@ -90,8 +94,8 @@ def _detect_self_mode():
         return forced == "1"
     try:
         cfg = load_config()
-        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == 3091:
-            return True
+        if int(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])) == SELF_PANEL_PORT:
+            return True  # 案Y②：次判据自适应（selftest 3093 同判）
     except Exception:
         pass
     return False
@@ -591,7 +595,7 @@ def _self_instance_status():
     info = {"running": running, "pid": pid, "port": SELF_ENGINE_PORT,
             "self_mode": True, "pidfile": SELF_RUNTIME_PID, "pidfile_exists": os.path.isfile(SELF_RUNTIME_PID)}
     if running:
-        info["message"] = "自家环境引擎 3090 在线" + ("" if tcp_ok else "（TCP 未应答，仅 pidfile 记账）")
+        info["message"] = "自家环境引擎 %d 在线" % SELF_ENGINE_PORT + ("" if tcp_ok else "（TCP 未应答，仅 pidfile 记账）")
         if isinstance(pid, int):
             try:
                 import time as _t
@@ -1191,7 +1195,7 @@ def api_start(self=None):
         # 引擎也不可能升级中——升级执行件是 APP 自己）。
         if _tcp_alive(SELF_ENGINE_PORT):
             return {"ok": False, "already_running": True, "self_mode": True,
-                    "error": "自家环境引擎 3090 已在运行（无需启动）"}
+                    "error": "自家环境引擎 %d 已在运行（无需启动）" % SELF_ENGINE_PORT}
         _up = _engine_upgrade_active()
         if _up is True:
             return {"ok": False, "self_mode": True, "upgrade_active": True,
@@ -1475,6 +1479,8 @@ def api_status():
         "lifecycle": STATUS_ORACLE.snapshot() if SELF_MODE else None,  # 案W：状态机投影（新字段）
         "launcher": {
             "version": LAUNCHER_VERSION,
+            "self_mode": SELF_MODE,          # 案Y①：重启钮判定单源（JS 写死 3091 退役）
+            "engine_port": SELF_ENGINE_PORT,  # 案Y②：探活/显示端口单源
             "panel_port": cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]),
             "dir": LAUNCHER_DIR,
             "pidfile": PIDFILE_PATH,
@@ -3905,7 +3911,7 @@ async function refresh(){
     else engAliveStreak = (engAliveStreak || 0) + 1;
     const engAliveSolid = engAlive || engAliveStreak < 2; // 粘滞态（连续<2 次 false 视为仍活）
     // vc33：重启按钮显示逻辑（self 模式才显示；launcher 回执字段 launcher.self_mode 判）
-    const isSelf = s.launcher && (s.launcher.panel_port === 3091);
+    const isSelf = s.launcher && s.launcher.self_mode === true; // 案Y①：单源 self_mode（写死 3091 退役——自测 3093 重启钮恢复）
     const rsBtn = $('btnEngineRestart');
     if (rsBtn) rsBtn.style.display = isSelf ? '' : 'none';
     $('port').textContent = inst.port ?? '—';
@@ -3985,7 +3991,7 @@ async function refresh(){
       ['运行时长', inst.uptime || '—'],
       ['启动时间', inst.started_at || '—'],
       selfMode
-        ? ['引擎探活 · 自家 3090', engUp ? ('在线' + (inst.pid ? ' pid=' + inst.pid : '')) : '无监听（APP 拉起后显示）']
+        ? ['引擎探活 · 自家 ' + (inst.port ?? 3090), engUp ? ('在线' + (inst.pid ? ' pid=' + inst.pid : '')) : '无监听（APP 拉起后显示）']
         : ['watchdog · 引擎 ' + (w.port ?? ''), w.state === 'watch' ? ('在线 pid=' + w.pid) : (w.state || '—')],  // vc44：3080 字样数据化（w.port 自带）
     ];
     $('kv').innerHTML = rows.map(([k,v]) =>
@@ -4742,7 +4748,21 @@ function ekRender(s){
       : '更新引擎');
   $('btnEkUpdate').disabled = running || !ekUpReady;   // 由服务端对比结果驱动（vc56 三通道）
   const ekIdle = p.desc_idle || '';
-  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : (selfMode ? (ekDeployPending ? '新资产待部署：点击按钮交给 APP（重解包+迁移+拉起，boot_log 实时围观）' : (ev && ev.up_to_date ? '环境与 APP 资产版本一致' : (p.desc_idle || ''))) : ekIdle)));
+  // 案Y④（vc103，李浩 18:41"版本不一致但升级钮无法点"）：禁点必须带解释——ekUpReady=false
+  // 时把 npm 通道的真实原因显出来（blocked=node 门槛拦/local_unreadable=残骸态/npm.error=
+  // 查询失败/无差），不让按钮"死了没解释"。SELF_MODE 路由=aiyayi:// 深链两 APP 均注册、
+  // 自测壳 WebView 自拦自执行（升级执行件=自测壳自己），路由可用性已验。
+  let ekBlockReason = '';
+  if (selfMode && !ekUpReady && !running && !ekDeployPending) {
+    const np = p.npm || {};
+    if (np.blocked) ekBlockReason = '可升级被拦：' + np.blocked;
+    else if (np.local_unreadable) ekBlockReason = np.local_unreadable;
+    else if (np.error) ekBlockReason = 'npm 对比失败：' + np.error;
+    else if (np.ok && np.local && np.latest && np.local !== np.latest)
+      ekBlockReason = '版本有差（' + np.local + ' → ' + np.latest + '）但升级被拒（见上方原因）';
+    else ekBlockReason = '三通道均无动作（npm 无新版/gitee 无资产/环境一致）';
+  }
+  $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : (selfMode ? (ekDeployPending ? '新资产待部署：点击按钮交给 APP（重解包+迁移+拉起，boot_log 实时围观）' : (ekBlockReason ? ekBlockReason + '（升级经 aiyayi:// 深链交 APP 执行，自测/生产壳均可用）' : (ev && ev.up_to_date ? '环境与 APP 资产版本一致' : (p.desc_idle || '')))) : ekIdle)));
 }
 async function ekRefresh(){ try{ ekRender(await jfetch('/api/engine/status')); }catch(e){} }
 async function ekPoll(){
