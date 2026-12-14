@@ -1938,6 +1938,8 @@ public class MainActivity extends Activity {
      *   （GuestSetup/EngineManager）零改动。
      */
     private void probeLocalPackAsync() {
+        ensureBasePackDir(); // 案U根治（vc98）：调度扫描前目录必在（fresh 首启 base 目录未建时
+                             // listFiles null=UNKNOWN 态，:2221 渲染分支裸调 tar.getName() 炸）
         new Thread(new Runnable() { @Override public void run() {
             final LocalPackSource src = scanLocalPack();
             // vc77：无本地包时探一次线上源可用性（只 query 不下载，给「下载」按钮定显隐）
@@ -1979,6 +1981,7 @@ public class MainActivity extends Activity {
                         setBootStatus("fresh 环境——双源不可达，等待手动放置或网络恢复（点「刷新」重试）…", true);
                     }
                 } else {
+                    if (src.tar == null) return; // 案U①：UNKNOWN 态不进自动链（同 :2221 判空）
                     localPackBtn.setEnabled(true);
                     localPackBtn.setText("② 从本地环境包导入：" + src.tar.getName()
                             + "（" + fmtMb(src.tar.length()) + "）");
@@ -2212,6 +2215,14 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() { @Override public void run() {
                         if (localPackBtn == null) return; // 已切面板态：没有这个钮了
                         boolean busyNow = "downloading".equals(busyState) || "importing".equals(busyState);
+                        // 案U①（vc98，15:31/15:50 两同型 FATAL 实锤）：UNKNOWN 态（扫描异常/
+                        // 目录未建，tar=null）裸调 tar.getName() NPE 闪退——判空挂起+落日志。
+                        if (src != null && src.tar == null) {
+                            localPackBtn.setEnabled(false);
+                            localPackBtn.setText("base 目录扫描异常——点「刷新」重试");
+                            EngineLog.append(MainActivity.this, "[案U] scanLocalPack UNKNOWN 态上渲染分支（已拦截）");
+                            return;
+                        }
                         if (src == null) {
                             // 无新文件：文案恢复「未找到」原样，列表原地不动（不清空不闪屏）
                             localPackBtn.setEnabled(!busyNow); // 案P伴生：状态机守卫（下载/导入中不得点亮）
