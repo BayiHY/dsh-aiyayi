@@ -755,6 +755,88 @@ def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0, retries=0):
     return False
 
 
+# ======================================================================
+# 案W（vc100）StatusOracle：引擎生命周期状态机——单一事实源（第一期 py 后端）
+# 设计稿=workspace/20261214-案W状态机设计稿.md（lead 批准版，范围=引擎生命周期 6 态+ERROR）。
+# 单写者：transition(event) 唯一入口；探活/生命周期按钮/自动链/观察窗只喂事件。
+# 消费方读 snapshot() 投影（api_status/api_engine_restart_state 双发兼容字段）。
+# 第一期收编范围=py 可达 4 消费方（api_status/api_engine_restart_state/restart worker
+# 三腿/api_start+api_stop 事件源）；JS 侧 refresh/btnDsh/rsPoll 留第二期（payload 已就绪）。
+# ======================================================================
+class _StatusOracle(object):
+    STATES = ("BOOTING", "INSTALLING", "RESTARTING", "STOPPING", "STOPPED", "RUNNING", "ERROR")
+    # 观察窗 CONFIG（既有语义收编：案Q 60s 探活接力/案S 12s 探死/案F 12s 宽限/150s token 预算）
+    WINDOWS = {"RESTART_DONE_PROBE": 60.0, "RESTART_GRACE": 12.0,
+               "STOP_CONFIRM": 12.0, "BOOT_MAX": 150.0}
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._state = "STOPPED"
+        self._since = time.time()
+        self._detail = ""
+        self._streak = 0            # alive=false 连续计数（粘滞，案N 反转修语义）
+        self._alive_last = False
+
+    def _to(self, st, detail=""):
+        self._state = st
+        self._since = time.time()
+        if detail:
+            self._detail = str(detail)[:200]
+
+    def probe(self, retries=0):
+        """唯一探活入口：retries=0 三腿/探死快失败；retries=1 读端口径消抖（案N）。"""
+        return _engine_http_alive(timeout=1.5, retries=retries)
+
+    def feed(self, event, alive=None, detail=""):
+        """唯一写者：transition(event)。事件=start/stop/restart/install/alive/done/timeout。
+        幂等：同态事件零转移（防风暴）。"""
+        with self._lock:
+            st = self._state
+            if event == "restart" and st != "RESTARTING":
+                self._streak = 0
+                self._to("RESTARTING", detail or "重启流程开始")
+            elif event == "stop" and st not in ("STOPPING", "STOPPED"):
+                self._streak = 0
+                self._to("STOPPING", detail or "停止流程开始")
+            elif event == "start" and st != "BOOTING":
+                self._streak = 0
+                self._to("BOOTING", detail or "启动链开始")
+            elif event == "install" and st != "INSTALLING":
+                self._streak = 0
+                self._to("INSTALLING", detail or "引擎 npm 安装中")
+            elif event == "alive" and alive is not None:
+                self._alive_last = bool(alive)
+                if alive:
+                    self._streak = 0
+                    if st in ("BOOTING", "RESTARTING"):
+                        self._to("RUNNING", "探活确认（粘滞解除）")
+                    # RUNNING 内 alive=true=零转移；STOPPING 内不转（探死语义优先）
+                else:
+                    self._streak += 1
+                    # T10 粘滞：RUNNING 内连续<2 次 false 不转态（降级显示由投影表达）
+                    if st in ("BOOTING", "RESTARTING") and self._streak >= 2:
+                        self._detail = "done 后探活未恢复（观察窗）"  # BOOTING 观察窗语义
+                    if st == "RUNNING" and self._streak >= 3:
+                        self._to("ERROR", "运行中探活连续失败（%d 次）" % self._streak)
+            elif event == "dead" and st in ("STOPPING", "RESTARTING"):
+                self._streak = 0
+                self._to("STOPPED", detail or "探活确认死")
+            elif event == "timeout" and st in ("BOOTING", "RESTARTING", "STOPPING"):
+                self._streak = 0
+                self._to("ERROR", detail or "观察窗超时")
+        # 幂等：不匹配的 event 零转移
+
+    def snapshot(self):
+        with self._lock:
+            return {"state": self._state, "since": self._since,
+                    "detail": self._detail, "alive_streak": self._streak,
+                    "alive_last": self._alive_last,
+                    "windows": dict(self.WINDOWS)}
+
+
+STATUS_ORACLE = _StatusOracle()  # 案W：引擎生命周期唯一事实源（模块级单例）
+
+
 def _engine_pid_from_ledger():
     """runtime.pid 账本读 pid（不校验活性，仅记录用）。"""
     try:
@@ -931,7 +1013,8 @@ def _restart_worker():
             _restart_set(step="①桥通道已通——8s 确认窗等引擎探活（open≠送达）")
             t_bd = time.time()
             while time.time() - t_bd < 8.0:
-                if _engine_http_alive():
+                if STATUS_ORACLE.probe():
+                    STATUS_ORACLE.feed('alive', alive=True)
                     delivered = True
                     detail = "桥通道生效（引擎探活确认）"
                     break
@@ -944,13 +1027,15 @@ def _restart_worker():
             _restart_set(step="①桥通道未确认送达，②前端深链已交页面轮询（starting 段自动发）")
             t_dl = time.time()
             while time.time() - t_dl < 12.0:
-                if _engine_http_alive():
+                if STATUS_ORACLE.probe():
+                    STATUS_ORACLE.feed('alive', alive=True)
                     delivered = True
                     detail = "深链/APP 链生效（引擎探活确认）"
                     break
                 time.sleep(0.5)
             legs.append("深链:" + ("通" if delivered else "12s 窗未生效"))
-            if not delivered and not _engine_http_alive():
+            if not delivered and not STATUS_ORACLE.probe():
+                STATUS_ORACLE.feed('alive', alive=False)
                 _restart_set(step="①②未生效，③adb 兜底（预检 which adb）")
                 ok3, detail3 = _adb_open_deeplink(ENGINE_START_DEEPLINK, app)
                 legs.append("adb:" + ("通" if ok3 else detail3[-60:]))
@@ -958,7 +1043,8 @@ def _restart_worker():
                     # adb 腿预算窗：APP 收 scheme 后拉引擎要几秒（stop 收尾竞态宽容）
                     t_ad = time.time()
                     while time.time() - t_ad < 12.0:
-                        if _engine_http_alive():
+                        if STATUS_ORACLE.probe():
+                            STATUS_ORACLE.feed('alive', alive=True)
                             delivered = True
                             detail = "adb 腿生效（引擎探活确认）"
                             break
@@ -968,7 +1054,8 @@ def _restart_worker():
             # 再给 12s——窗内复活=成功收口，窗内仍死才真报丧。
             t_g = time.time()
             while time.time() - t_g < 12.0:
-                if _engine_http_alive():
+                if STATUS_ORACLE.probe():
+                    STATUS_ORACLE.feed('alive', alive=True)
                     delivered = True
                     detail = "宽限窗生效（" + "；".join(legs) + "）"
                     break
@@ -983,7 +1070,8 @@ def _restart_worker():
         deadline = time.time() + RESTART_ALIVE_TIMEOUT
         alive = False
         while time.time() < deadline:
-            if _engine_http_alive():
+            if STATUS_ORACLE.probe():
+                STATUS_ORACLE.feed('alive', alive=True)
                 alive = True
                 break
             time.sleep(2.0)
@@ -1022,6 +1110,7 @@ def api_engine_restart():
         cur = dict(RESTART_STATE)
         raise ApiError('restart in progress（phase=%s：%s）'
                        % (cur.get("phase"), cur.get("step") or "进行中"), 409)
+    STATUS_ORACLE.feed("stop", detail="停止实例信号")  # 案W：生命周期事件喂状态机
     # 幂等保护②（防御性）：锁自由但 phase 残留在途值=上次 worker 异常残账，同样拒绝
     cur = dict(RESTART_STATE)
     if cur.get("phase") in ("stopping", "stopped", "starting"):
@@ -1034,6 +1123,7 @@ def api_engine_restart():
                               "old_pid": None, "new_pid": None,
                               "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
                               "started_ts": time.time(), "finished_ts": None})
+        STATUS_ORACLE.feed("restart", detail="重启流程开始")  # 案W：生命周期事件喂状态机
         threading.Thread(target=_restart_worker, daemon=True).start()
         return {"ok": True, "message": "重启流程已启动（stop→探死→交 APP 拉起→探活）",
                 "state": dict(RESTART_STATE)}
@@ -1051,7 +1141,11 @@ def api_engine_restart_state():
     显示运行中。不改 worker 写路径（单写者纪律），只修读端口径。"""
     s = dict(RESTART_STATE)
     s["running"] = RESTART_STATE.get("phase") in ("stopping", "stopped", "starting")
-    s["engine_alive"] = _engine_http_alive(timeout=1.5, retries=1) if SELF_MODE else None
+    s["engine_alive"] = STATUS_ORACLE.probe(retries=1) if SELF_MODE else None  # 案W 收编
+    if SELF_MODE:
+        # 案W：探活事件喂状态机（读端口径）+投影双发
+        STATUS_ORACLE.feed("alive", alive=s["engine_alive"])
+        s["lifecycle"] = STATUS_ORACLE.snapshot()
     if (s.get("phase") == "error" and s.get("engine_alive")
             and RESTART_LOCK.acquire(blocking=False)):
         try:
@@ -1083,6 +1177,7 @@ def _engine_upgrade_active():
 
 
 def api_start(self=None):
+    STATUS_ORACLE.feed("start", detail="启动实例信号")  # 案W：生命周期事件喂状态机
     if SELF_MODE:
         # vc45 ①→vc53：启停权交还 3091 只保留"停"；"起"回归 APP——vc53 拓扑拆分
         # （面板 proot 内 spawn 引擎=vc52 ptrace 死锁扳机，_self_engine_start 已改引导）。
@@ -1368,10 +1463,13 @@ def api_status():
     # 案N（vc93，李浩 14:43"引擎状态至少要和进入按钮的拦截状态一致"）：单源探活字段
     # ——磁贴/状态行/进入按钮拦截全部以 _engine_http_alive 为准（与案F restart state
     # 同一函数），杜绝"账本运行中但 HTTP 未起"的两套判据分叉。
-    _eng_alive = _engine_http_alive(timeout=1.5, retries=1) if SELF_MODE else None
+    _eng_alive = STATUS_ORACLE.probe(retries=1) if SELF_MODE else None  # 案W：唯一探活入口收编
+    if SELF_MODE:
+        STATUS_ORACLE.feed("alive", alive=_eng_alive)  # 案W：探活事件喂状态机（读端口径）
     return {
         "ok": True,
-        "engine_alive": _eng_alive,
+        "engine_alive": _eng_alive,  # 旧字段兼容保留（双发）
+        "lifecycle": STATUS_ORACLE.snapshot() if SELF_MODE else None,  # 案W：状态机投影（新字段）
         "launcher": {
             "version": LAUNCHER_VERSION,
             "panel_port": cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]),
