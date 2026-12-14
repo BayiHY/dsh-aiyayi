@@ -3728,6 +3728,8 @@ function esc(s){const d=document.createElement('div');d.textContent=String(s??''
 let instRunning = false;
 let instRuntimeAlive = null;   // vc37：自家环境 3090 活性（点「进入 DSH」时现查 instance_url 得来）
 let engAliveStreak = 0;        // 案N 反转修（vc95）：engine_alive 连续 false 计数（粘滞判据）
+let panelFailSince = null;     // 案R（vc96）：面板自身不可达起始时刻（启动窗/观察窗语义）
+let panelFailStreak = 0;       // 案R：连续失败计数
 function toast(msg){
   const t = $('toast');
   t.textContent = msg;
@@ -3746,6 +3748,7 @@ async function refresh(){
     // vc19：对话视图已把 #viewConsole 摘出 DOM——内部节点 getElementById 落空，静默跳过渲染
     if ($('autoRefresh') == null) return;
     const s = await jfetch('/api/status');
+    panelFailSince = null; panelFailStreak = 0; // 案R：面板可达即复位启动窗
     hdCheck(s);   // 件C：半死横幅（有则显示人工修复按钮）
     const inst = s.instance || {};
     const running = inst.running === true;
@@ -3764,10 +3767,19 @@ async function refresh(){
     const rsBtn = $('btnEngineRestart');
     if (rsBtn) rsBtn.style.display = isSelf ? '' : 'none';
     $('port').textContent = inst.port ?? '—';
-    $('status').textContent = engAliveKnown
-        ? (engAliveSolid ? '● 运行中' : (running ? '◌ 拉起中/重启中…' : '○ 已停止'))
-        : (running ? '● 运行中' : '○ 已停止');
-    $('status').className = 'status ' + (engAliveKnown ? (engAliveSolid ? 'ok' : 'off') : (running ? 'ok' : 'off'));
+    // 案Q（vc96，15:19 实锤两阶段各错一半）：重启生命周期接管状态显示——rsActive
+    // （restart 在途/观察窗）期间 status 恒"重启中"（带计时），探活/缓存一律不参与
+    // 渲染（单一状态机=唯一事实源，engine_alive 只在非 restart 态参与）。
+    if (rsActive) {
+        const rsTs = (rsStartTs ? Math.floor((Date.now() - rsStartTs) / 1000) : 0);
+        $('status').textContent = '◌ 重启中…（' + rsTs + 's）';
+        $('status').className = 'status off';
+    } else {
+        $('status').textContent = engAliveKnown
+            ? (engAliveSolid ? '● 运行中' : (running ? '◌ 拉起中/重启中…' : '○ 已停止'))
+            : (running ? '● 运行中' : '○ 已停止');
+        $('status').className = 'status ' + (engAliveKnown ? (engAliveSolid ? 'ok' : 'off') : (running ? 'ok' : 'off'));
+    }
     // vc81 ②：升级窗拉起闸（UI 层）——锁在=禁「启动实例」并提示（引擎侧 upgradeActive
     // 拒绝是保险层，这里是引导层）；锁态未知（账本读不到）不误拦。
     const upLock = !!(s.upgrade_lock && s.upgrade_lock.active);
@@ -3793,8 +3805,12 @@ async function refresh(){
     const bd = $('btnDsh');
     // vc37：runtime_alive=false（自家环境 3090 未拉起）时按钮文案引导先拉起环境
     // 案N：拦截态对齐单源——engine_alive=false（HTTP 未起）一律拦截（即使账本 running）。
+    // 案Q：重启生命周期期间恒拦截（"重启中…稍候"，探活接力由 rsPoll done 分支管）。
     const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
-    if (engAliveKnown && !engAliveSolid && running) {
+    if (rsActive) {
+      bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
+      bd.textContent = '重启中…（探活接力后可进）';
+    } else if (engAliveKnown && !engAliveSolid && running) {
       bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
       bd.textContent = '引擎拉起中/重启中…（HTTP 未就绪）稍候再进';
     } else if (running) {
@@ -3820,8 +3836,19 @@ async function refresh(){
     $('kv').innerHTML = rows.map(([k,v]) =>
       '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   }catch(e){
-    $('status').textContent = '● 面板异常';
-    $('status').className = 'status err';
+    // 案R（vc96，李浩 15:22"停止实例→点启动→面板 proot 拉起几十秒期间被判面板异常"）：
+    // 面板自身不可达≠面板异常——启动/重启窗语义。60s 内=启动中等待恢复（interval 自愈），
+    // 超 60s 才转异常态+重试指引（面板子状态独立于引擎磁贴，busyState 骨架两子状态并存）。
+    panelFailStreak++;
+    if (panelFailSince === null) panelFailSince = Date.now();
+    const secs = Math.floor((Date.now() - panelFailSince) / 1000);
+    if (secs < 60) {
+      $('status').textContent = '◌ 面板连接断开——启动中/重启中，等待恢复（' + secs + 's）…';
+      $('status').className = 'status off';
+    } else {
+      $('status').textContent = '● 面板异常（' + secs + 's 未恢复）——回 APP 重启面板或检查引擎';
+      $('status').className = 'status err';
+    }
   }
   await refreshLog();
 }
@@ -4002,6 +4029,8 @@ let rsTimer = null;           // state 轮询定时器
 let rsActive = false;         // 重启在途标志（供 refresh() 同步置灰）
 let rsDeeplinkFired = false;  // vc85 ⑩②：本轮重启的深链腿已发过（会话级防重复）
 let rsErrPolls = null;        // bug2 修（vc90）：error 态自愈观察窗计数（新轮重启复位）
+let rsStartTs = null;         // 案Q（vc96）：重启计时锚（onclick 置）
+let rsDoneProbe = 0;          // 案Q（vc96）：done 后探活观察窗计数
 function rsSetNote(html, isErr){
   const el = $('rsNote');
   if (!html) { el.style.display = 'none'; el.textContent = ''; return; }
@@ -4026,11 +4055,25 @@ async function rsPoll(){
       rsStopPoll(); rsSetNote(''); await refresh(); return;
     }
     if (r.phase === 'done'){
-      rsStopPoll();
-      rsSetNote('✅ 引擎已重启' + (r.new_pid ? ('（新 pid=' + esc(String(r.new_pid)) + '）') : ''), false);
-      toast('引擎重启完成');
-      dshIframeRefresh();   // 件B：DSH iframe 开着就换新 token 地址（不等下次手点 401）
-      await refresh(); return;
+      // 案Q（vc96）③④：done≠立即终态——探活接力（state.engine_alive 后端每轮现探）。
+      // true=转"运行中"+按钮亮（同一帧）；false=保持"重启中"+60s 观察窗（3s 轮），
+      // 窗内探活真了即转；超时仍 false=报错+重试钮。
+      if (r.engine_alive === true || rsDoneProbe >= 20){ // 20×3s=60s 观察窗
+        rsStopPoll();
+        if (r.engine_alive === true){
+          rsSetNote('✅ 引擎已重启' + (r.new_pid ? ('（新 pid=' + esc(String(r.new_pid)) + '）') : ''), false);
+          toast('引擎重启完成');
+          dshIframeRefresh();
+          rsActive = false; await refresh(); return;
+        }
+        rsActive = false;
+        rsSetNote('❌ 重启后 60s 探活未恢复——引擎启动失败？看 APP boot_log 取证', true);
+        rsSyncButtons('error'); await refresh(); return;
+      }
+      rsDoneProbe++;
+      rsSetNote('⏳ 重启完成，等待引擎探活（观察窗 ' + (rsDoneProbe*3) + '/60s）…', false);
+      rsTimer = setTimeout(rsPoll, 3000);
+      return;
     }
     if (r.phase === 'error'){
       // bug2 修（vc90，13:50 实锤）：error 即 rsStopPoll 停轮 → 服务端 state 读端自愈
@@ -4086,6 +4129,9 @@ $('btnEngineRestart').onclick = async () => {
   $('btnEngineRestart').disabled = true;
   rsDeeplinkFired = false; // vc85 ⑩：新一轮重启，深链腿允许再发
   rsErrPolls = null;       // bug2 修（vc90）：新一轮重启，自愈观察窗计数复位
+  rsDoneProbe = 0;         // 案Q（vc96）：探活观察窗计数复位
+  rsStartTs = Date.now();  // 案Q：重启计时锚
+  rsActive = true;         // 案Q①：点重启瞬间状态立即置"重启中"（不等下一轮 refresh）
   try{
     const j = await jfetch('/api/engine/restart', {method:'POST'});
     rsSetNote('⏳ ' + esc((j.state && j.state.step) || '开始重启流程') + '…', false);

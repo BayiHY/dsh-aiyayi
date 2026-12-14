@@ -1955,6 +1955,19 @@ public class MainActivity extends Activity {
                 // →ready 跳控制页，全程无人值守。已有环境的机器不碰（防升级用户被自动重导）；
                 // 手动导入路径（startLocalPackImport 确认框）保留不变。
                 final boolean freshAuto = !RuntimeExtractor.isInstalled(getFilesDir());
+                // 案P①（vc96，李浩 15:13"首启未授权扫描假空→误判自动下载"）：权限门——
+                // MANAGE_EXTERNAL_STORAGE 未授予时不做导入/下载决策（扫描结果被权限状态
+                // 污染），挂起等待既有 onResume 授权钩子（授权回来触发重扫→重扫后再进判据）。
+                final boolean permOk = android.os.Environment.isExternalStorageManager();
+                final boolean unknown = (src != null && "UNKNOWN".equals(src.describe)); // 案P②未知态
+                if (freshAuto && (!permOk || unknown)) {
+                    setBootStatus(permOk
+                        ? "base 目录扫描异常——挂起自动链，点「刷新」重试"
+                        : "等待「所有文件访问」授权——授权后自动继续（导入/下载决策在授权前不发起）…", false);
+                    if (!permOk) checkStoragePermGuide(); // 引导授权（既有 MANAGE 对话框链）
+                    setState("idle", null); // 案P伴生：挂起态三钮恢复（手动授权/刷新可点）
+                    return; // 权限门：决策不发起（含下载）
+                }
                 if (src == null) {
                     localPackBtn.setEnabled(true);
                     localPackBtn.setText("② 从本地环境包导入…（未找到包）");
@@ -2034,16 +2047,7 @@ public class MainActivity extends Activity {
         // 一并灰态——下载中导入=点了半成品包（比 ETXTBSY 更隐蔽）；恢复时机=下载失败
         // 报真话（本函数 catch）/导入链尾与报丧（案E 链已管理 localPackBtn，本补刀
         // 给 refreshBtn 同款）。
-        if (localPackBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
-            localPackBtn.setEnabled(false);
-        } });
-        if (basePackRefreshBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
-            basePackRefreshBtn.setEnabled(false);
-        } });
-        if (basePackDlBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
-            basePackDlBtn.setEnabled(false);
-            basePackDlBtn.setText("① 下载中…（断点续传，完成后自动导入）");
-        } });
+        setState("downloading", null); // 案P伴生：三钮状态机单入口（原三段散点收编）
         new Thread(new Runnable() { @Override public void run() {
             try {
                 // 案K②（vc93）：下载自动重试最多 2 次（网络类失败；sha 不符=数据判废不重试）
@@ -2071,15 +2075,8 @@ public class MainActivity extends Activity {
                 // 案H③：双源不可达/断网=给手动放置指引；sha 不符=如实报（数据已判废删件）
                 BootLogFeed.fail("[base] 下载失败：" + msg
                         + "（可改手动放置：把 rootfs-base-*.tar.xz 三件套放到 /sdcard/aiyayi/base/ 后点「刷新」）");
-                runOnUiThread(new Runnable() { @Override public void run() {
-                    if (basePackDlBtn != null) {
-                        basePackDlBtn.setEnabled(true);
-                        basePackDlBtn.setText("① 下载 base 环境包（gitee Release）——重试点此");
-                    }
-                    if (localPackBtn != null) localPackBtn.setEnabled(true);
-                    if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(true); // 案O①
-                    toast("下载失败：" + msg);
-                } });
+                setState("error", null); // 案P伴生：状态机收编（error 态下载钮带重试文案）
+                toast("下载失败：" + msg);
             }
         } }, "basepack-download").start();
     }
@@ -2156,6 +2153,34 @@ public class MainActivity extends Activity {
 
     // ==================== vc85 追加件：导入页「刷新」+授权后自动重扫 ====================
 
+    // ==================== 案P伴生（vc96）三钮状态机：单一事实源 ====================
+    // busyState（idle/downloading/importing/error）驱动三钮（localPackBtn/
+    // basePackRefreshBtn/basePackDlBtn）可用态与文案——所有决策/链路统一走 setState()
+    // 单入口（内含 runOnUiThread），授权重扫回调等散点不得越过状态机直接 setEnabled
+    // （李浩 15:14 实测"自动下载中导入钮仍亮"=灰态散点漏盖一族根，集中收编防再漏）。
+    private static final Object BUSY_LOCK = new Object();
+    private volatile String busyState = "idle";
+
+    /** 状态机唯一入口：busy=downloading/importing → 三钮全灰；idle/error → 恢复
+     *  （error 态下载钮带"重试"文案）。localPackText 可选覆盖导入钮文案（null=不动）。
+     *  内含 runOnUiThread（后台线程安全）。 */
+    private void setState(String st, String localPackText) {
+        final String prev;
+        synchronized (BUSY_LOCK) { prev = busyState; busyState = st; }
+        final boolean busy = "downloading".equals(st) || "importing".equals(st);
+        final String dls = "downloading".equals(st)
+                ? "① 下载中…（断点续传，完成后自动导入）"
+                : ("① 下载 base 环境包（gitee Release）" + ("error".equals(st) ? "——重试点此" : ""));
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (localPackBtn != null) {
+                localPackBtn.setEnabled(!busy);
+                if (localPackText != null) localPackBtn.setText(localPackText);
+            }
+            if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(!busy);
+            if (basePackDlBtn != null) { basePackDlBtn.setEnabled(!busy); basePackDlBtn.setText(dls); }
+        }});
+    }
+
     /** 导入包扫描进行中（防抖+按钮态闸；volatile：权限回调/线程内都要读写）。 */
     private volatile boolean packScanRunning = false;
     /** 待处理的重扫请求（扫描中被按刷新/权限授予时置位，跑完补一轮，不丢请求）。 */
@@ -2186,12 +2211,13 @@ public class MainActivity extends Activity {
                     final LocalPackSource src = scanLocalPack();
                     runOnUiThread(new Runnable() { @Override public void run() {
                         if (localPackBtn == null) return; // 已切面板态：没有这个钮了
+                        boolean busyNow = "downloading".equals(busyState) || "importing".equals(busyState);
                         if (src == null) {
                             // 无新文件：文案恢复「未找到」原样，列表原地不动（不清空不闪屏）
-                            localPackBtn.setEnabled(true);
+                            localPackBtn.setEnabled(!busyNow); // 案P伴生：状态机守卫（下载/导入中不得点亮）
                             localPackBtn.setText("从本地环境包导入…（未找到包）");
                         } else {
-                            localPackBtn.setEnabled(true);
+                            localPackBtn.setEnabled(!busyNow); // 案P伴生：状态机守卫
                             localPackBtn.setText("从本地环境包导入：" + src.tar.getName()
                                     + "（" + fmtMb(src.tar.length()) + "）");
                             if (basePackGuide != null) basePackGuide.setVisibility(View.GONE);
@@ -2208,8 +2234,24 @@ public class MainActivity extends Activity {
     /** 扫描本地包：优先 minimal+manifest 对；退化找任意 rootfs-*.tar.xz + .sha256/manifest。 */
     private LocalPackSource scanLocalPack() {
         File dir = new File(BASE_PACK_DIR);
-        File[] files = dir.listFiles();
-        if (files == null) return null;
+        File[] files;
+        try {
+            files = dir.listFiles();
+        } catch (Throwable t) {
+            // 案P②（vc96）：扫描异常（SecurityException/IO）≠ 空目录——返回"未知"态
+            //（tar=null+describe=UNKNOWN），自动链对未知不决策只挂起等待。
+            EngineLog.append(this, "[案P] base 目录扫描异常（" + t.getClass().getSimpleName()
+                    + "）——判为未知态，不做导入/下载决策");
+            LocalPackSource u = new LocalPackSource();
+            u.describe = "UNKNOWN";
+            return u;
+        }
+        if (files == null) {
+            // 案P②：listFiles null（目录不可读，同 SecurityException 等价）=未知态
+            LocalPackSource u = new LocalPackSource();
+            u.describe = "UNKNOWN";
+            return u;
+        }
         // ① minimal 正主：tar.xz + 同名 manifest.json
         for (File f : files) {
             String n = f.getName();
@@ -2418,23 +2460,16 @@ public class MainActivity extends Activity {
                 BootLogFeed.ok("[localpack] 导入完成 " + r.version + " · 解包+重拉全链走完"
                         + "（依赖 pnpm 现场装在下次拉起守卫链）");
                 envUpgrading = false; // 心跳/跳转线程的 while 条件解除
-                // bug1 修（vc90）：恢复可用必须 UI 线程（同 13:48:44.139 教训——导入线程
-                // 直调 setEnabled 抛 Animators 异常，主链成功被污染成报丧）
-                runOnUiThread(new Runnable() { @Override public void run() {
-                    if (localPackBtn != null) localPackBtn.setEnabled(true);
-                    if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(true); // 案O①
-                } });
+                // bug1 修（vc90）+案P伴生（vc96）：恢复收编 setState 单入口（runOnUiThread
+                // 内含，Animators 安全由 UI 线程保证）
+                setState("idle", null);
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
                 } });
             } catch (final Exception e) {
                 envUpgrading = false; // 心跳/跳转线程退出
-                // bug1 修（vc90）：报丧路径同样 UI 线程（showBootError 内部已 runOnUiThread，
-                // 但 setEnabled 本身也要包）
-                runOnUiThread(new Runnable() { @Override public void run() {
-                    if (localPackBtn != null) localPackBtn.setEnabled(true);
-                    if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(true); // 案O①
-                } });
+                // 案P伴生：报丧收编状态机（error 态恢复+下载钮重试文案）
+                setState("error", null);
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
