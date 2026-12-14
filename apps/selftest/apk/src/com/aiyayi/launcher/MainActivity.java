@@ -183,20 +183,14 @@ public class MainActivity extends Activity {
                         EngineLog.append(this, "[pull] 触发阈值 dy=" + (int) dy);   // vc23 取证线
                         // vc19：武装时必非 /dsh（DOWN 已判否）——标签页视图走钩子只刷标签，
                         // 引擎页等无钩子页面静默回落整页 reload。
-                        mWebView.evaluateJavascript(
-                                "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
-                                new android.webkit.ValueCallback<String>() {
-                            @Override public void onReceiveValue(String v) {
-                                if ("true".contains(String.valueOf(v))) {
-                                    toast("标签页已刷新");
-                                } else if (mWebView != null) {
-                                    EngineLog.append(MainActivity.this,
-                                            "[pull] 钩子未命中，回落 reload v=" + v);   // vc23 取证线
-                                    toast("刷新中…");
-                                    mWebView.reload();
-                                }
-                            }
-                        });
+                        // vc107③（案Z2③ 收口，对齐生产壳 vc106/vc107 同款）：pull 主手势=
+                        // 整页 reload（页内导航，vc99 路径）——标签页级刷新退役。vc106 只改了
+                        // 生产壳 MainActivity、自测壳漏改（0.4.45 实测"下拉一直标签页刷新"
+                        // 根因）；本批双壳对齐，钩子探针随页面层一并退役（直接 reload）。
+                        EngineLog.append(this, "[pull] 命中阈值→整页 reload");
+                        toast("刷新中…");
+                        if (mWebView != null) mWebView.evaluateJavascript(
+                                "window.location.reload();", null);
                     } else if (dy < -PULL_CANCEL_DP * dens) {
                         mPullArmed = false; // 上滑取消，本轮手势作废（不重武装）
                     }

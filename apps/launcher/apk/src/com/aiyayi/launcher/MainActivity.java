@@ -188,20 +188,14 @@ public class MainActivity extends Activity {
                         EngineLog.append(this, "[pull] 触发阈值 dy=" + (int) dy);   // vc23 取证线
                         // vc19：武装时必非 /dsh（DOWN 已判否）——标签页视图走钩子只刷标签，
                         // 引擎页等无钩子页面静默回落整页 reload。
-                        mWebView.evaluateJavascript(
-                                "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
-                                new android.webkit.ValueCallback<String>() {
-                            @Override public void onReceiveValue(String v) {
-                                // 案Z2③（vc106，李浩 19:31"假刷新"实锤）：pull 主手势=
-                                // 整页 reload（window.location.reload() 页内导航，vc99 路径）
-                                // ——不再 tab 级刷新（标签数据随整页重载自然更新）。
-                                EngineLog.append(MainActivity.this,
-                                        "[pull] 命中→整页 reload（v=" + v + "）");
-                                toast("刷新中…");
-                                if (mWebView != null) mWebView.evaluateJavascript(
-                                        "window.location.reload();", null);
-                            }
-                        });
+                        // vc107③（案Z2③ 收口）：pull 主手势=整页 reload（页内导航，vc99 路径）。
+                        // vc106 的钩子探针退役：__yiyiRefreshTabs 已从页面层删除（vc107③），
+                        // 探针恒 false 无信息量——直接 reload，端到端行为=真实导航重载
+                        // （logcat [pull] 两行取证：触发阈值 + 命中→整页 reload）。
+                        EngineLog.append(this, "[pull] 命中阈值→整页 reload");
+                        toast("刷新中…");
+                        if (mWebView != null) mWebView.evaluateJavascript(
+                                "window.location.reload();", null);
                     } else if (dy < -PULL_CANCEL_DP * dens) {
                         mPullArmed = false; // 上滑取消，本轮手势作废（不重武装）
                     }

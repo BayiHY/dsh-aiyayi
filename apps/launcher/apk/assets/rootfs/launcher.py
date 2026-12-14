@@ -3845,6 +3845,12 @@ window.addEventListener('error', function(ev){
         + ' @' + (ev.lineno ?? '?') + ':' + (ev.colno ?? '?');
   }catch(_e){}
 });
+// vc107①（案Z2 时序缺口）：tab 标签端口 bootstrap 真值——服务端插值（_render_page 把
+// __AY_ENGINE_PORT__ 替换成 SELF_ENGINE_PORT），不再等 refresh() 与 tabsInit() 赛跑
+// （vc106 实锤：__enginePort 在 renderStatus 首赋，tabRender 先用回落 3090 渲染后
+// 无人重跑=自测壳 tab 恒显 (3090)；CDP 实测页面 __enginePort=3092 而 tab 文字 3090）。
+// 运行期端口漂移仍由 refresh 侧就地改写兜底（见 refresh 内 vc107① 注释）。
+window.__enginePort = __AY_ENGINE_PORT__;
 const $ = (id) => document.getElementById(id);
 // 案X③：元素守卫——缺失元素返回哑对象（warn 可见）而非 null，DOM 与 JS 永不互相炸级联
 const __missingEl = (id) => {
@@ -3915,7 +3921,15 @@ async function refresh(){
     const rsBtn = $('btnEngineRestart');
     if (rsBtn) rsBtn.style.display = isSelf ? '' : 'none';
     $('port').textContent = inst.port ?? '—';
+    const prevPort = window.__enginePort;
     window.__enginePort = inst.port || (s.launcher && s.launcher.engine_port) || 3090; // 案Z2①：tab 标签消费
+    // vc107①：端口实值变化才就地改自家标签文字（不重建标签条——防清单重建抖动/丢激活态；
+    // bootstrap 真值已由服务端插值给出，这里只兜运行期漂移，如实例换端口）
+    if (prevPort !== undefined && prevPort !== window.__enginePort) {
+      const locT = TABS.find(t => t.id === 'local');
+      const locB = document.querySelector('.tab[data-id="local"]');
+      if (locT && locB) locB.textContent = locT.name.replace(/\(3090\)/, '(' + window.__enginePort + ')');
+    }
     // 案Q（vc96，15:19 实锤两阶段各错一半）：重启生命周期接管状态显示——rsActive
     // （restart 在途/观察窗）期间 status 恒"重启中"（带计时），探活/缓存一律不参与
     // 渲染（单一状态机=唯一事实源，engine_alive 只在非 restart 态参与）。
@@ -4464,15 +4478,15 @@ function showView(v){
   // 不重渲染 → 磁贴显示"未运行"而页内状态"运行正常"脱节（李浩 12:59）。进 tts 视图
   // 时强制重拉（数据源与朗读页同源 /api/tts/status，口径统一 52123 /health 实探）。
   if (v === 'tts') { try { ttsTileRefresh(); } catch(e){} }
-  // 案Z②（vc104，18:52 两机实锤"进 DSH 返回后进入按钮和磁贴全消失"）：返回路径=
-  // 页面重载/视图插回，渲染链不能依赖 interval 的 autoRefresh 勾选态——console 视图
-  // 插回即强制 refresh（api_status+lifecycle+按钮态一次拉齐）。
-  // 案Z2②（vc106）：视图切换统一渲染 dispatch——每条路（navigate/popstate/back）都
-  // 过 showView → 在此一处触发数据链，SPA 内部路由往返不再依赖 interval 勾选态。
-  if (v === 'console' && typeof refresh === 'function') { try { refresh(); } catch(e){} }
-  if (v === 'bk') { try { bkRefresh(); } catch(e){} }
-  if (v === 'tts') { try { ttsPageRefresh(); } catch(e){} }
-  const vc = $('viewConsole');
+  // 案Z②（vc104）dispatch 语义与案Z2②（vc106）统一渲染口径保留；vc107② 两处落刀：
+  // ①结构判断改走 _$raw——案S 哑元素包装（getElementById 缺失→真值 dummy）把返回路径
+  //   上摘除态的 viewConsole 查成 dummy → `!vc` 恒假 → 重插分支永跳过 → 按钮/磁贴/port
+  //   全留文档流外（李浩 0.4.45 浏览器实测"返回按钮丢、手动刷新才恢复"根因实锤；
+  //   vc104/vc106 两轮修复被哑元素致盲的真凶）。渲染类 $() 哑元素防御保持不变
+  //   （写哑元素=无害丢弃），只修"结构判断拿 dummy 当真值"这一处错位。
+  // ②dispatch 移到重插之后——摘除态下 refresh 不炸但全部写进哑元素（活体 CDP 实测
+  //   dispatch 调用时 vcInDom=false 即空转），插回后再拉数据=返回即刷新。
+  const vc = _$raw('viewConsole');
   if (v === 'dsh') {
     // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
     // 已摘则 vc 为 null 直接跳过），不再依赖"上次插回了没有"的状态记忆；
@@ -4492,9 +4506,14 @@ function showView(v){
       __vcSetHidden(vc);
     }
   }
+  // vc107②：渲染 dispatch（数据链）——移到 viewConsole 插回之后，任何返回路径到此
+  // DOM 必在文档流内（refresh 的 autoRefresh 判空与全部元素写入才有真靶）。
+  if (v === 'console' && typeof refresh === 'function') { try { refresh(); } catch(e){} }
+  if (v === 'bk') { try { bkRefresh(); } catch(e){} }
+  if (v === 'tts') { try { ttsPageRefresh(); } catch(e){} }
   window.scrollTo(0, 0);
 }
-function vc0(){ return document.getElementById('viewConsole'); }
+function vc0(){ return _$raw('viewConsole'); }   // vc107②：结构查找用原始 gEBI（哑元素会假真值）
 function __vcSetHidden(el){   // vc29 ③：console 可见性统一出口（display 由 body 类+hidden 管，内联只管"若在流里也看不见"）
   if (!el) return;
   if (document.body.classList.contains('view-dsh')) {
@@ -4648,14 +4667,12 @@ async function tabActivate(id){
   }
   Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
 }
-// vc18+（2026-12-06）：壳层下拉刷新钩子（selftest APK 观察式手势专用，网页直用无害）。
-// 语义=只重拉标签清单+重渲染（tabsInit 重取 /api/config 幂等），绝不触碰聊天 iframe
-// 池（IFRAMES 只增不改内容）与控制台视图；防并发=执行中重复调用复用同一进行中 Promise。
-if (typeof window.__yiyiRefreshTabs !== 'function') {
-  let __yiyiTabsBusy = null;
-  window.__yiyiRefreshTabs = () => __yiyiTabsBusy
-    || (__yiyiTabsBusy = tabsInit().finally(() => { __yiyiTabsBusy = null; }));
-}
+// vc107③（案Z2③ 收口）：__yiyiRefreshTabs 标签页级刷新钩子退役——pull 主手势语义
+// 收口为整页 reload（页内导航 vc99 路径；双壳 MainActivity 直接 window.location.reload()，
+// 不再探针钩子）。历史账：vc18+ 引入壳层下拉只刷标签；vc106 生产壳 Java 改无条件
+// reload 但探针保留、自测壳 Java 漏改（0.4.45 实测"下拉一直标签页刷新"根因）→本批
+// 双壳 Java 对齐+页面钩子删除。旧壳+新页组合兼容：旧 Java 探针落空（v=false）→
+// 走各自回落 reload 分支，端到端语义仍=整页重载。
 rhLoad();
 // vc29 ③：初始路由也过一遍可见性兜底（body 初始类=view-console，正常走不到 dsh 分支，
 // 但壳层 deep link 直达 /dsh 时 ensure 兜底生效）。
@@ -5111,6 +5128,11 @@ class LauncherHandler(BaseHTTPRequestHandler):
             _dep_stamp = "?"
         page = page.replace("__VERSION__", LAUNCHER_VERSION + " · svc " + _svc_start_stamp() + " · 铺 " + _dep_stamp)
         page = page.replace("__PORT__", str(cfg.get("panel_port", DEFAULT_CONFIG["panel_port"])))
+        # vc107①（案Z2 时序缺口）：tab 标签端口服务端插值——HTML bootstrap 即持真值，
+        # 不再依赖 refresh() 与 tabsInit() 的赛跑（vc106 缺口：tabRender 先跑回落 3090 后
+        # 无人重跑）。SELF_ENGINE_PORT env 自适应（vc103 案Y②）：自测壳注入 3092、生产
+        # 默认 3090；运行期端口漂移由 refresh 侧就地改写兜底。
+        page = page.replace("__AY_ENGINE_PORT__", str(SELF_ENGINE_PORT))
         if SELF_MODE:
             page = page.replace("__FOOTER_EXTRA__",
                 "自家环境面板（管理页）· 引擎 3090 · 停止/拉起引擎请在 APP 侧操作")
