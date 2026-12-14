@@ -45,7 +45,7 @@ TTS_SITE_PACKAGES = [
     "edge_tts", "edge_tts-7.4.2.dist-info",
     "aiohttp", "aiohttp-3.14.5.dist-info",
     "aiosignal", "aiosignal-1.4.0.dist-info",
-    "attrs", "attrs-26.1.0.dist-info",
+    "attr", "attrs", "attrs-26.1.0.dist-info",
     "certifi", "certifi-2026.11.20.dist-info",
     "frozenlist", "frozenlist-1.8.0.dist-info",
     "loguru", "loguru-0.8.0.dist-info",
@@ -280,6 +280,28 @@ def main():
     tsize = os.path.getsize(out_tar)
     tsha = hashlib.file_digest(open(out_tar, "rb"), "sha256").hexdigest()
     print("[out] %s  %dB  sha256=%s" % (out_tar, tsize, tsha[:16]))
+
+    # ---- 八批追加（r2）：产物流式复扫验收——TTS 闭包关键导入目录必须在 tar 条目里。
+    #      根因判词（vc84 漏件）：TTS_SITE_PACKAGES 只列 PyPI 包名 "attrs"，漏列真实
+    #      导入目录 "attr/"（rebase 工具 L44-48 按名拷贝，attrs/ 命名空间小目录进了、
+    #      attr/ 主件没进）→ aiohttp `import attr` 必炸（K20 全部 TTS 问题总根源）。
+    #      复扫锚点缺失 = FATAL 停机不出包，防 r3 再漏同类。 ----
+    want_anchors = {
+        "opt/python/lib/python3.12/site-packages/attr/__init__.py",
+        "opt/python/lib/python3.12/site-packages/attrs/__init__.py",
+        "opt/python/lib/python3.12/site-packages/aiohttp/__init__.py",
+        "opt/python/lib/python3.12/site-packages/edge_tts/__init__.py",
+        "opt/python/lib/python3.12/site-packages/pip/__init__.py",
+    }
+    got_anchors = set()
+    with tarfile.open(out_tar, "r:xz") as vf:
+        for m in vf:
+            if m.name in want_anchors:
+                got_anchors.add(m.name)
+    miss = sorted(want_anchors - got_anchors)
+    if miss:
+        sys.exit("FATAL: [r2复扫验收] TTS 闭包锚点缺失（tar 内零命中）: %s" % miss)
+    print("[verify-r2] TTS 闭包锚点复扫全在: %d/%d ✓" % (len(got_anchors), len(want_anchors)))
 
     # ---- manifest（APP scanLocalPack 制式：runtimeVersion/rootfsSha256/rootfsBytes/entries）----
     manifest = {

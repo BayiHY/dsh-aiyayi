@@ -4055,7 +4055,10 @@ $('btnTtsFix').onclick = async () => {
     // 代码）——专用 fetch，ok:false 走真实失败分支，有 err 显 err 摘要（pip 报告在 err 头部）。
     const r = await fetch('/api/tts/start', {method:'POST'});
     const j = await r.json().catch(() => ({}));
-    if(j.ok){ st.textContent = '🟢 ' + (j.message || '桥已就绪（52123 /health 200）'); }
+    if(j.ok){ st.textContent = '🟢 ' + (j.message || '桥已就绪（52123 /health 200）');
+      // 追加案B（vc88）：修复成功后磁贴副行即时重渲染（共享同源 /api/tts/status，
+      // 磁贴/页内状态不再脱节）。
+      try { ttsTileRefresh(); } catch(e){} }
     else {
       st.textContent = '🔴 ' + (j.message || '启动失败（实探未通）');
       if(j.err) st.textContent += '\n错误尾（真话）：' + j.err.split('\n').slice(-4).join('\n');
@@ -4141,6 +4144,10 @@ function showView(v){
   $('viewDsh').hidden = v !== 'dsh';
   const vb = $('viewBk'); if (vb) vb.hidden = v !== 'bk';
   const vt = $('viewTts'); if (vt) vt.hidden = v !== 'tts';
+  // 追加案B（vc88）：磁贴状态只在页面加载时取一次（ttsTileRefresh 首调），修复成功后
+  // 不重渲染 → 磁贴显示"未运行"而页内状态"运行正常"脱节（李浩 12:59）。进 tts 视图
+  // 时强制重拉（数据源与朗读页同源 /api/tts/status，口径统一 52123 /health 实探）。
+  if (v === 'tts') { try { ttsTileRefresh(); } catch(e){} }
   const vc = $('viewConsole');
   if (v === 'dsh') {
     // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
