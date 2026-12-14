@@ -592,13 +592,21 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignore) { /* 个别 ROM 异常不挡主流程（主战场是 MANAGE） */ }
         // MANAGE_EXTERNAL_STORAGE 引导（Android 11+ 才有这个概念）
+        // 案C补刀（k20-auth-double 实锤 13:43:47+13:43:53 双发）：storageAuthRequested
+        // 只锁 requestPermissions(42)，锁不住设置页 intent 发射点——checkStoragePermGuide
+        // 在生命周期窗口内重入会叠两个 cancelable(false) 对话框，各点一次"去授权"=
+        // APP 连发两次跳设置 intent。修=manageDialog 单实例（在显不重建）+
+        // manageAuthIntentFired 会话级锁（去授权 intent 只发一次）。
         if (android.os.Build.VERSION.SDK_INT >= 30 && !permNaggedThisSession) {
-            new android.app.AlertDialog.Builder(this)
+            if (manageDialog != null && manageDialog.isShowing()) return; // 已在显：不叠框
+            manageDialog = new android.app.AlertDialog.Builder(this)
                     .setTitle("需要「所有文件访问」权限")
                     .setMessage("娅伊自测需要「所有文件访问」权限：工作区迁移、读原生 /proc、"
                             + "访问 /sdcard 记忆目录都依赖它。点下方按钮去系统设置授权。")
                     .setPositiveButton("去授权", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
+                            if (manageAuthIntentFired) return; // 案C补刀：intent 只发一次
+                            manageAuthIntentFired = true;
                             try {
                                 startActivity(new android.content.Intent(
                                         android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -2869,6 +2877,8 @@ public class MainActivity extends Activity {
      *  修=storageAuthRequested 统一互斥（在途/已发过即不再发），granted 回调保留
      *  （重扫幂等无害）；拒绝后不再自动重弹 legacy 框（MANAGE 引导仍在）。 */
     private volatile boolean storageAuthRequested = false;
+    private android.app.AlertDialog manageDialog = null;          // 案C补刀：MANAGE 引导框单实例
+    private volatile boolean manageAuthIntentFired = false;       // 案C补刀：跳设置 intent 会话级只发一次
 
     private void requestLegacyStorage() {
         try {

@@ -593,13 +593,19 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignore) { /* 个别 ROM 异常不挡主流程（主战场是 MANAGE） */ }
         // MANAGE_EXTERNAL_STORAGE 引导（Android 11+ 才有这个概念）
+        // 案C补刀（k20-auth-double 实锤）：manageDialog 单实例（在显不重建）+
+        // manageAuthIntentFired 会话级锁（去授权 intent 只发一次）——生命周期重入
+        // 叠框双弹的根。
         if (android.os.Build.VERSION.SDK_INT >= 30 && !permNaggedThisSession) {
-            new android.app.AlertDialog.Builder(this)
+            if (manageDialog != null && manageDialog.isShowing()) return; // 已在显：不叠框
+            manageDialog = new android.app.AlertDialog.Builder(this)
                     .setTitle("需要「所有文件访问」权限")
                     .setMessage("娅伊自测需要「所有文件访问」权限：工作区迁移、读原生 /proc、"
                             + "访问 /sdcard 记忆目录都依赖它。点下方按钮去系统设置授权。")
                     .setPositiveButton("去授权", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
+                            if (manageAuthIntentFired) return; // 案C补刀：intent 只发一次
+                            manageAuthIntentFired = true;
                             try {
                                 startActivity(new android.content.Intent(
                                         android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -2104,6 +2110,8 @@ public class MainActivity extends Activity {
      *  追加案C（vc88-r1，李浩 13:14 实测首启弹两次授权框）：42（onCreate 首启）
      *  与 8001（onResume 自检）此前各发各的——统一互斥标记，同一次首启只发一次。 */
     private volatile boolean storageAuthRequested = false;
+    private android.app.AlertDialog manageDialog = null;          // 案C补刀：MANAGE 引导框单实例
+    private volatile boolean manageAuthIntentFired = false;       // 案C补刀：跳设置 intent 会话级只发一次
 
     private void requestLegacyStorage() {
         try {
