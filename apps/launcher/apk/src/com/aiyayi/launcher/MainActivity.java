@@ -198,7 +198,11 @@ public class MainActivity extends Activity {
                                     EngineLog.append(MainActivity.this,
                                             "[pull] 钩子未命中，回落 reload v=" + v);   // vc23 取证线
                                     toast("刷新中…");
-                                    mWebView.reload();
+                                    // 案V③（vc99）：reload() 在 PWA/SPA 下可能被 sw.js 缓存吞
+                                    //（16:18 实锤"回落 reload v=false 页面没刷"）——改页面内执行
+                                    // window.location.reload()（当前上下文直接导航，必然生效）。
+                                    mWebView.evaluateJavascript(
+                                            "window.location.reload();", null);
                                 }
                             }
                         });

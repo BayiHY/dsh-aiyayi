@@ -3741,7 +3741,14 @@ function toast(msg){
   toast._tm = setTimeout(() => t.classList.remove('show'), 5000);  // vc53 ③：引导文案加长到 5s（原文 2.2s 读不完流程说明）
 }
 async function jfetch(url, opts){
-  const r = await fetch(url, opts);
+  // 案V①（vc99，16:18 磁贴永停"加载中"实锤）：fetch 无超时=后端单线程被长请求占用/
+  // 网络异常时永久挂起，磁贴/状态行停在初始文案。AbortController 15s 兜底，catch 显真话。
+  const ctl = new AbortController();
+  const tmr = setTimeout(() => ctl.abort(), 15_000);
+  let r;
+  try {
+    r = await fetch(url, Object.assign({}, opts || {}, { signal: ctl.signal }));
+  } finally { clearTimeout(tmr); }
   let j; try { j = await r.json(); } catch(e){ throw new Error('HTTP '+r.status); }
   if (!j.ok) throw new Error(j.error || ('HTTP '+r.status));
   return j;
@@ -3858,11 +3865,14 @@ async function refresh(){
     panelFailStreak++;
     if (panelFailSince === null) panelFailSince = Date.now();
     const secs = Math.floor((Date.now() - panelFailSince) / 1000);
+    const isAbort = String(e && e.name) === 'AbortError';
     if (secs < 60) {
-      $('status').textContent = '◌ 面板连接断开——启动中/重启中，等待恢复（' + secs + 's）…';
+      $('status').textContent = (isAbort ? '◌ 状态获取超时（后端忙）——' : '◌ 面板连接断开——')
+          + '启动中/重启中，等待恢复（' + secs + 's）…';
       $('status').className = 'status off';
     } else {
-      $('status').textContent = '● 面板异常（' + secs + 's 未恢复）——回 APP 重启面板或检查引擎';
+      $('status').textContent = '● 面板异常（' + secs + 's 未恢复' + (isAbort ? '，多为后端忙' : '')
+          + '）——回 APP 重启面板或检查引擎';
       $('status').className = 'status err';
     }
   }
