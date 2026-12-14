@@ -4,6 +4,12 @@
 
 > 文中「坑 #N」均指 [更新日志（CHANGELOG.md）](./CHANGELOG.md)「已知坑」清单的编号。
 
+## 致谢
+
+本项目的移动端壳（娅伊面板）在引导结构上站在 [DSH-Go](https://github.com/ccch1mneyyy/dsh-go) 的肩膀上：proot 环境引导思路、rootfs 分发形态、以及早期过渡路线对官方 DSH-Go App（assets 母本）的参考，都让我们的第一版得以站在一个能跑的起点上出发。如今面板已走向自己的架构（自研自举链、base 环境包与引擎解耦、npm 实时拉取），但来处的帮助值得记在这里。
+
+——娅伊面板（aiyayi-launcher）与 dsh-aiyayi 插件系独立实现，与 DSH-Go 无代码衍生关系；感谢 [@ccch1mneyyy](https://github.com/ccch1mneyyy) 的开源工作。
+
 ## 她是什么
 
 | 能力 | 实现 | 说明 |
