@@ -3728,6 +3728,9 @@ function esc(s){const d=document.createElement('div');d.textContent=String(s??''
 let instRunning = false;
 let instRuntimeAlive = null;   // vc37：自家环境 3090 活性（点「进入 DSH」时现查 instance_url 得来）
 let engAliveStreak = 0;        // 案N 反转修（vc95）：engine_alive 连续 false 计数（粘滞判据）
+let stopActive = false;        // 案S（vc97）：停止实例生命周期接管标志
+let stopStartTs = null;        // 案S：停止计时锚
+let stopDoneAt = null;         // 案S：停止完成时刻（账本残留强制窗口锚）
 let panelFailSince = null;     // 案R（vc96）：面板自身不可达起始时刻（启动窗/观察窗语义）
 let panelFailStreak = 0;       // 案R：连续失败计数
 function toast(msg){
@@ -3770,7 +3773,17 @@ async function refresh(){
     // 案Q（vc96，15:19 实锤两阶段各错一半）：重启生命周期接管状态显示——rsActive
     // （restart 在途/观察窗）期间 status 恒"重启中"（带计时），探活/缓存一律不参与
     // 渲染（单一状态机=唯一事实源，engine_alive 只在非 restart 态参与）。
-    if (rsActive) {
+    // 案S（vc97）：停止实例生命周期接管——点停瞬间 status 恒"停止中…"；停止完成后
+    // 5s 内账本 running 残留强制视为已停止（15:41 实锤"停止成功仍显运行中+进入亮"）。
+    const stopJustDone = (stopDoneAt !== null && Date.now() - stopDoneAt < 5000);
+    if (stopActive) {
+        const stTs = (stopStartTs ? Math.floor((Date.now() - stopStartTs) / 1000) : 0);
+        $('status').textContent = '◌ 停止中…（' + stTs + 's）';
+        $('status').className = 'status off';
+    } else if (stopJustDone) {
+        $('status').textContent = '○ 已停止';
+        $('status').className = 'status off';
+    } else if (rsActive) {
         const rsTs = (rsStartTs ? Math.floor((Date.now() - rsStartTs) / 1000) : 0);
         $('status').textContent = '◌ 重启中…（' + rsTs + 's）';
         $('status').className = 'status off';
@@ -3807,7 +3820,10 @@ async function refresh(){
     // 案N：拦截态对齐单源——engine_alive=false（HTTP 未起）一律拦截（即使账本 running）。
     // 案Q：重启生命周期期间恒拦截（"重启中…稍候"，探活接力由 rsPoll done 分支管）。
     const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
-    if (rsActive) {
+    if (stopActive || stopJustDone) {
+      bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
+      bd.textContent = stopActive ? '停止中…' : '实例已停止';
+    } else if (rsActive) {
       bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
       bd.textContent = '重启中…（探活接力后可进）';
     } else if (engAliveKnown && !engAliveSolid && running) {
@@ -4031,6 +4047,8 @@ let rsDeeplinkFired = false;  // vc85 ⑩②：本轮重启的深链腿已发过
 let rsErrPolls = null;        // bug2 修（vc90）：error 态自愈观察窗计数（新轮重启复位）
 let rsStartTs = null;         // 案Q（vc96）：重启计时锚（onclick 置）
 let rsDoneProbe = 0;          // 案Q（vc96）：done 后探活观察窗计数
+let stopActive = false;       // 案S（vc97）：停止实例生命周期接管（点停瞬间 status 恒"停止中"）
+let stopDoneAt = null;        // 案S：停止完成时刻（5s 内账本残留 running 强制视为已停止）
 function rsSetNote(html, isErr){
   const el = $('rsNote');
   if (!html) { el.style.display = 'none'; el.textContent = ''; return; }
@@ -4084,7 +4102,8 @@ async function rsPoll(){
       if (rsErrPolls === undefined || rsErrPolls === null) rsErrPolls = 0;
       rsErrPolls++;
       if (rsErrPolls <= 20){                       // 20×3s=60s 自愈观察窗
-        rsSetNote('❌ ' + esc(r.error || r.step || '未知原因') + '（引擎若已在启动中，此提示将自动消失…）', true);
+        // 案T（vc97）：观察窗内中性显示——三腿/瞬态 error 红字不闪现，终态失败才上屏
+        rsSetNote('⏳ 重启中…（' + (r.step || '收尾') + '；失败将在观察窗后确认，引擎若已在启动中会自动恢复）', false);
         rsSyncButtons(r.phase);
         rsStopPoll(); rsTimer = setTimeout(rsPoll, 3000);
         return;
@@ -4132,6 +4151,7 @@ $('btnEngineRestart').onclick = async () => {
   rsDoneProbe = 0;         // 案Q（vc96）：探活观察窗计数复位
   rsStartTs = Date.now();  // 案Q：重启计时锚
   rsActive = true;         // 案Q①：点重启瞬间状态立即置"重启中"（不等下一轮 refresh）
+  rsSetNote('⏳ 重启中…（上一轮报错已作废，本轮全程中性显示）', false); // 案T：清残留 error 一帧闪现
   try{
     const j = await jfetch('/api/engine/restart', {method:'POST'});
     rsSetNote('⏳ ' + esc((j.state && j.state.step) || '开始重启流程') + '…', false);
@@ -4151,7 +4171,22 @@ $('btnEngineRestart').onclick = async () => {
 $('btnStop').onclick = () => {
   // vc46 ①：停止前置告知——面板与引擎同一环境，停了管理页也会没（别等停止完才发现）
   if(!confirm('停止实例将同时关闭管理页（同一环境内）。\n重新拉起请打开「娅伊面板」APP（迁移页「拉起环境」）。确认停止？')) return;
-  act('/api/stop');
+  // 案S（vc97，15:41 实锤"停止成功仍显运行中+进入亮"）：停止生命周期接管状态机——
+  // 点停瞬间 status 恒"停止中…"（探活/缓存不参与渲染）→ POST stop → 轮 state
+  // engine_alive 确认死（≤12s）→ stopDoneAt 置位（5s 账本残留强制已停止）→ refresh。
+  stopActive = true; stopStartTs = Date.now(); stopDoneAt = null;
+  (async () => {
+    try { await act('/api/stop'); } catch(e) { /* act 内部已 toast 报真话 */ }
+    for (let i = 0; i < 6; i++) {            // ≤12s 探死确认
+      try {
+        const j = await jfetch('/api/engine/restart/state');
+        if (j.restart && j.restart.engine_alive === false) break;
+      } catch(e) { break; }                  // 面板都不可达=环境已停（停止语义达成）
+      await new Promise(r => setTimeout(r, 2000));
+    }
+    stopActive = false; stopDoneAt = Date.now();
+    await refresh();
+  })();
 };
 // ===== edgeTTS 状态副行（2026-12-07 生产壳口径：只读展示；磁贴深链 aiyayi://read 原样保留）=====
 async function ttsTileRefresh(){
