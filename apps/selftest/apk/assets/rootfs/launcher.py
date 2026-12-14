@@ -3969,6 +3969,7 @@ $('btnStart').onclick = async () => {
 let rsTimer = null;           // state 轮询定时器
 let rsActive = false;         // 重启在途标志（供 refresh() 同步置灰）
 let rsDeeplinkFired = false;  // vc85 ⑩②：本轮重启的深链腿已发过（会话级防重复）
+let rsErrPolls = null;        // bug2 修（vc90）：error 态自愈观察窗计数（新轮重启复位）
 function rsSetNote(html, isErr){
   const el = $('rsNote');
   if (!html) { el.style.display = 'none'; el.textContent = ''; return; }
@@ -4000,6 +4001,19 @@ async function rsPoll(){
       await refresh(); return;
     }
     if (r.phase === 'error'){
+      // bug2 修（vc90，13:50 实锤）：error 即 rsStopPoll 停轮 → 服务端 state 读端自愈
+      // （error+探活复活→done）永远读不到——报错弹窗挂死 23s+（引擎 pid 22847 已在线）。
+      // 修=error 后不立即停轮：继续轮 60s（间隔 3s），窗内服务端自愈改判 done → 正常
+      // 撤红字显"引擎已重启"；窗内未自愈（引擎真没起来）才停轮定格红字。手动刷新页面
+      // 或下次进控制页时 rsRestore 仍可再触发。
+      if (rsErrPolls === undefined || rsErrPolls === null) rsErrPolls = 0;
+      rsErrPolls++;
+      if (rsErrPolls <= 20){                       // 20×3s=60s 自愈观察窗
+        rsSetNote('❌ ' + esc(r.error || r.step || '未知原因') + '（引擎若已在启动中，此提示将自动消失…）', true);
+        rsSyncButtons(r.phase);
+        rsStopPoll(); rsTimer = setTimeout(rsPoll, 3000);
+        return;
+      }
       rsStopPoll();
       rsSetNote('❌ 启动失败：' + esc(r.error || r.step || '未知原因'), true);
       await refresh(); return;
@@ -4039,6 +4053,7 @@ async function rsRestore(){
 $('btnEngineRestart').onclick = async () => {
   $('btnEngineRestart').disabled = true;
   rsDeeplinkFired = false; // vc85 ⑩：新一轮重启，深链腿允许再发
+  rsErrPolls = null;       // bug2 修（vc90）：新一轮重启，自愈观察窗计数复位
   try{
     const j = await jfetch('/api/engine/restart', {method:'POST'});
     rsSetNote('⏳ ' + esc((j.state && j.state.step) || '开始重启流程') + '…', false);

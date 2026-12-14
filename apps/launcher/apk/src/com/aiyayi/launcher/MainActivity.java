@@ -2213,7 +2213,12 @@ public class MainActivity extends Activity {
         // 八批案E（vc88-r1）：导入/第二段引擎安装全程导入钮灰态——逻辑互斥（envUpgrading
         // 锁）已在，但按钮本身全程可点（点了只 toast）=防并发缺 UI 面提示。禁用+恢复点：
         // 成功切面板态前 / 失败报丧后。刷新钮不动（重扫目录无害且 packScanRunning 已防抖）。
-        if (localPackBtn != null) localPackBtn.setEnabled(false);
+        // bug1 修（vc90，13:48:44.139 实锤）：setEnabled 必须在 UI 线程——后台线程直调
+        // 触发 Button StateListAnimator="Animators may only be run on Looper threads"，
+        // 异常穿进导入 catch 把主链成功污染成报丧。
+        if (localPackBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
+            localPackBtn.setEnabled(false);
+        } });
         // vc85 追加件（导入进度显示链）：新导入链起跑前清自举页残留文案/进度条，
         // 防上一次（bootstrap 探测/尸体验收）遗留被误读成本次进度。
         postBoot("", 0);
@@ -2320,6 +2325,10 @@ public class MainActivity extends Activity {
                         long t0 = System.currentTimeMillis();
                         while (envUpgrading) {
                             if (panelProbe()) {
+                                // bug1 修（vc90）：enterPanel 触 View 树增删（ViewFlipper/
+                                // setContentView 动画）必须 UI 线程——watcher 是后台线程，
+                                // 直调抛 "Animators may only be run on Looper threads"
+                                //（13:48:44.139 实锤位次之一），主链成功被污染成报丧。
                                 runOnUiThread(new Runnable() { @Override public void run() {
                                     enterPanel("http://127.0.0.1:3091/", true);
                                 } });
@@ -2337,13 +2346,21 @@ public class MainActivity extends Activity {
                 BootLogFeed.ok("[localpack] 导入完成 " + r.version + " · 解包+重拉全链走完"
                         + "（依赖 pnpm 现场装在下次拉起守卫链）");
                 envUpgrading = false; // 心跳/跳转线程的 while 条件解除
-                if (localPackBtn != null) localPackBtn.setEnabled(true); // 案E：链尾恢复可用
+                // bug1 修（vc90）：恢复可用必须 UI 线程（同 13:48:44.139 教训——导入线程
+                // 直调 setEnabled 抛 Animators 异常，主链成功被污染成报丧）
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (localPackBtn != null) localPackBtn.setEnabled(true);
+                } });
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
                 } });
             } catch (final Exception e) {
                 envUpgrading = false; // 心跳/跳转线程退出
-                if (localPackBtn != null) localPackBtn.setEnabled(true); // 案E：报丧后恢复
+                // bug1 修（vc90）：报丧路径同样 UI 线程（showBootError 内部已 runOnUiThread，
+                // 但 setEnabled 本身也要包）
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (localPackBtn != null) localPackBtn.setEnabled(true);
+                } });
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[localpack] 导入失败: " + msg);
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
