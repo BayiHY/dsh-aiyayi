@@ -2020,6 +2020,12 @@ public class MainActivity extends Activity {
         envUpgradingSince = System.currentTimeMillis();
         BootLogFeed.resetSession();
         BootLogFeed.stage("[base] 下载 base 环境包 → " + BASE_PACK_DIR);
+        // 案H③防呆（vc91）：下载+自动导入全程导入/下载钮灰态（案E 同款互斥）；下载中
+        // 刷新钮可留（重扫无害）。gitee 不可达时 catch 报真话+恢复按钮，UI 文案含
+        // 「手动放置到 /sdcard/aiyayi/base/」指引（fail 行自动带上）。
+        if (localPackBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
+            localPackBtn.setEnabled(false);
+        } });
         if (basePackDlBtn != null) basePackDlBtn.setEnabled(false);
         new Thread(new Runnable() { @Override public void run() {
             try {
@@ -2051,18 +2057,26 @@ public class MainActivity extends Activity {
                 fo.write(m.toString(2).getBytes("UTF-8"));
                 fo.close();
                 BootLogFeed.ok("[base] manifest 已写 " + man.getName());
-                envUpgrading = false;
-                runOnUiThread(new Runnable() { @Override public void run() {
-                    probeLocalPackAsync();
-                    toast("base 文件已就位，点「从本地环境包导入」继续");
-                } });
+                // 案H②（vc91）：下载+校验过 → 直接进现有 localpack 导入链（sha 锚=
+                // manifest rootfsSha256 已对上，runLocalPackImport 内部再复验一遍——
+                // 先验后解红线零改动）；进度复用 uiBoot/tick/心跳/ready 跳转全链。
+                // 失败（sha 不符删件等）走 catch 报真话。
+                BootLogFeed.stage("[案H] 下载完成，自动进入导入链（sha 已校验，解包复验在后）");
+                LocalPackSource src = scanLocalPack();
+                if (src == null) throw new Exception("下载落位后扫描未识别（unexpected）——请手动点导入排查");
+                envUpgrading = false; // runLocalPackImport 自己置 true（复用同锁链）
+                runLocalPackImport(src);
+                return; // 导入链接管插页 UI（含心跳/跳转/报丧），下载线程使命完成
             } catch (final Exception e) {
                 envUpgrading = false;
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[base] 下载失败: " + msg);
-                BootLogFeed.fail("[base] 下载失败：" + msg);
+                // 案H③：gitee 不可达/断网=给手动放置指引；sha 不符=如实报（数据已判废删件）
+                BootLogFeed.fail("[base] 下载失败：" + msg
+                        + "（可改手动放置：把 rootfs-base-*.tar.xz 三件套放到 /sdcard/aiyayi/base/ 后点「刷新」）");
                 runOnUiThread(new Runnable() { @Override public void run() {
                     if (basePackDlBtn != null) basePackDlBtn.setEnabled(true);
+                    if (localPackBtn != null) localPackBtn.setEnabled(true);
                     toast("下载失败：" + msg);
                 } });
             }

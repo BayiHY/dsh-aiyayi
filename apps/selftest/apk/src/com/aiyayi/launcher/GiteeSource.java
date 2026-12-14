@@ -26,7 +26,8 @@ public final class GiteeSource {
     public static final String OWNER = "BayiHY";
     public static final String REPO = "dsh-aiyayi";
     static final java.util.regex.Pattern ASSET_RE =
-            java.util.regex.Pattern.compile("^aiyayi-rootfs-(.+)\\.tar\\.xz$",
+            java.util.regex.Pattern.compile("^(?:aiyayi-rootfs-([0-9][A-Za-z0-9._-]*))\\.(?:tar\\.xz)$"
+                            + "|^(rootfs-base-[0-9]{8}(?:-r[0-9]+)?)\\.(?:tar\\.xz)$",
                     java.util.regex.Pattern.CASE_INSENSITIVE);
 
     private GiteeSource() {}
@@ -65,7 +66,10 @@ public final class GiteeSource {
                     java.util.regex.Matcher m = ASSET_RE.matcher(name);
                     if (!m.find()) continue;
                     Asset as = new Asset();
-                    as.version = m.group(1);
+                    // 案H（vc91）：双命名兼容——组1=aiyayi-rootfs-<ver>（旧名），组2=
+                    // rootfs-base-<yyyymmdd>[-rN]（新命名，与 /sdcard/aiyayi/base 现役
+                    // 包同名）；两捕获组恰有一个非空。version 写 rootfs.version 供换代判定。
+                    as.version = m.group(1) != null ? m.group(1) : m.group(2);
                     as.name = name;
                     as.url = a.optString("browser_download_url", "");
                     as.size = a.optLong("size", 0);
