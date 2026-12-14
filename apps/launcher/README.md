@@ -53,3 +53,9 @@ DownloadManager 或 OkHttp 断点续传；下载落 App 私有目录（scoped st
 
 ### 关联 APK 实况（2026-11-28）
 APK 已独立成仓外工程 `/root/workspace/aiyayi-launcher-apk/`（build.sh 一键重编），版本 v0.1→v0.3.1 已交付装机（WebView 壳 + ADB 保活 + 本地桥 + 账号/设备/OAuth），规格与事故记录见其 README.md。
+
+## 致谢
+
+本项目的移动端壳（娅伊面板）在引导结构上站在 [DSH-Go](https://github.com/ccch1mneyyy/dsh-go) 的肩膀上：proot 环境引导思路、rootfs 分发形态、以及早期过渡路线对官方 DSH-Go App（assets 母本）的参考，都让我们的第一版得以站在一个能跑的起点上出发。如今面板已走向自己的架构（自研自举链、base 环境包与引擎解耦、npm 实时拉取），但来处的帮助值得记在这里。
+
+——娅伊面板（aiyayi-launcher）与 dsh-aiyayi 插件系独立实现，与 DSH-Go 无代码衍生关系；感谢 [@ccch1mneyyy](https://github.com/ccch1mneyyy) 的开源工作。
