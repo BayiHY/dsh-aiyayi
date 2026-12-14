@@ -5002,7 +5002,9 @@ def _tts_heal_bridge():
     if not os.path.isfile(TTS_BRIDGE_SCRIPT):
         return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
                 "message": "桥脚本缺失: " + TTS_BRIDGE_SCRIPT}
-    _tts_pip_fallback()
+    # vc86 主修：pip 报告接住——缺包/补装失败/复验不过全进 err（K20 教训：兜底打印
+    # 被钩子 out= 尾 200 窗切掉=观测黑洞，关键证据必须跟回执走）。
+    pip_rep = _tts_pip_fallback() or {}
     with open(TTS_BRIDGE_SENTINEL, "a"):
         os.utime(TTS_BRIDGE_SENTINEL, None)
     outf = open(TTS_BRIDGE_OUT, "a", encoding="utf-8", errors="replace")
@@ -5048,6 +5050,22 @@ def _tts_heal_bridge():
     except Exception:
         pass
     err = crash_tail or tail
+    # vc86 主修：err 必带 pip 补装报告——"缺 attr 报错"与"pip install attrs 执行/复验
+    # 结果"在同一回执可见（验收判据）；traceback 尾在前（桥死真话），pip 段在前部。
+    _pe = []
+    if pip_rep:
+        if pip_rep.get("missing"):
+            _pe.append("pip探测缺: " + ",".join(pip_rep["missing"]))
+        if pip_rep.get("pip_rc") is not None:
+            _pe.append("pip_rc=%s" % pip_rep["pip_rc"])
+        if pip_rep.get("recheck_fail"):
+            _pe.append("补装后仍缺: " + ",".join(pip_rep["recheck_fail"]))
+        if pip_rep.get("pip_tail"):
+            _pe.append("pip尾: " + pip_rep["pip_tail"][-160:])
+        if pip_rep.get("note"):
+            _pe.append(pip_rep["note"])
+    if _pe:
+        err = ("[pip补装] " + " | ".join(_pe) + " || " + err).strip(" |")
     msg = ("桥秒死（import 崩溃，见 err 尾）" if crash_tail
            else "拉起动作已执行（stale 清理 %d 个）但 3s 实探未通（52123 无 /health 200）" % killed)
     return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
@@ -5086,21 +5104,43 @@ def _tts_pip_fallback():
         except Exception:
             missing = list(_pkgs)  # 探测都跑不了（python 坏）→ 全量补
             break
+    rep = {"missing": missing, "installed": [], "recheck_fail": [], "pip_rc": None,
+           "pip_tail": "", "note": ""}
     if not missing:
-        return  # 三件全在：零动作
+        rep["note"] = "三件全在（import 探测通过），零动作"
+        return rep  # 三件全在：零动作
     try:
         r = subprocess.run([py, "-m", "pip", "install", "--quiet"] + missing
                            + (["edge-tts==7.4.2"] if "edge-tts" in missing else []),
                            capture_output=True, timeout=180)
+        rep["pip_rc"] = r.returncode
+        rep["pip_tail"] = ((r.stderr or b"") + (r.stdout or b"")).decode(
+            "utf-8", "replace").strip()[-200:]
         if r.returncode == 0:
-            print("[aiyayi-launcher] TTS 兜底：缺依赖已 pip 补装（%s）" % " ".join(missing),
-                  flush=True)
+            # vc86 主修：rc=0≠import 通——补装后逐包 re-import 复验（K20 教训：
+            # pip 跑了但补装链路没拉齐依赖，光看 rc 会装死）。
+            for _pkg, _mod in _imports.items():
+                try:
+                    chk = subprocess.run([py, "-c", "import " + _mod],
+                                         capture_output=True, timeout=20)
+                    if chk.returncode != 0:
+                        rep["recheck_fail"].append(_pkg)
+                except Exception:
+                    rep["recheck_fail"].append(_pkg)
+            rep["installed"] = list(missing)
+            if rep["recheck_fail"]:
+                print("[aiyayi-launcher] TTS 兜底：pip rc=0 但补装后仍缺（%s）pip尾: %s"
+                      % (",".join(rep["recheck_fail"]), rep["pip_tail"][-120:]), flush=True)
+            else:
+                print("[aiyayi-launcher] TTS 兜底：缺依赖已 pip 补装且复验 import 全通（%s）"
+                      % " ".join(missing), flush=True)
         else:
             print("[aiyayi-launcher] TTS 兜底：pip 补装失败 rc=%s（离线？）：%s"
-                  % (r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()[-160:]),
-                  flush=True)
+                  % (r.returncode, rep["pip_tail"][-160:]), flush=True)
     except Exception as pip_exc:
+        rep["note"] = "pip 异常: %s" % pip_exc
         print("[aiyayi-launcher] TTS 兜底异常（不挡启动）: %s" % pip_exc, flush=True)
+    return rep
 
 
 def _tts_bridge_bootstrap():
@@ -5285,6 +5325,11 @@ if __name__ == "__main__":
         print("[aiyayi-launcher] TTS heal: ok=%s %s" % (_r.get("ok"), _r.get("message")), flush=True)
         if _r.get("out_tail"):
             print("[aiyayi-launcher] TTS heal out_tail: " + _r["out_tail"][-200:], flush=True)
+        # vc86 主修：err（含 pip 补装报告）单独成行放 stdout 最后——钩子 out= 尾 200
+        # 窗口必含此行（K20 三轮教训：pip 行打在 traceback 之前被尾 200 窗切掉，
+        # 现场只剩"缺 attr"，补装跑没跑/成没成全不可见）。
+        if _r.get("err"):
+            print("[aiyayi-launcher] TTS heal err: " + _r["err"][-260:], flush=True)
         sys.exit(0)
     # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
     # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。

@@ -1339,8 +1339,11 @@ public final class EngineManager {
             new Thread(new Runnable() { @Override public void run() {
                 try {
                     ProotResult r = runInProot(ctxF, cmd, 60_000L);
+                    // vc86 主修：尾 200→800——K20 三轮实测 traceback 尾恰好占满 200 窗，
+                    // "TTS 兜底" pip 报告行（在 traceback 之前打印）被切出窗外，
+                    // 补装跑没跑/成没成现场不可见=观测黑洞。800 覆盖 heal 链全部打印。
                     String tail = (r.output == null ? "" : r.output.replace("\n", " | "));
-                    if (tail.length() > 200) tail = tail.substring(tail.length() - 200);
+                    if (tail.length() > 800) tail = tail.substring(tail.length() - 800);
                     EngineLog.append(ctxF, "[vc85⑦] TTS 拉起钩子 proot rc=" + r.exitCode
                             + (r.timedOut ? " (timeout)" : "") + " out=" + tail);
                 } catch (Throwable t) {
