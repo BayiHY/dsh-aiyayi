@@ -44,6 +44,14 @@
 - **生效提示（机制两分，2026-12-08 查实口径）**：①插件 **lib 主代码**（含 own-tools 的 memory_organize 这类静态注册实现）——dev-link 下软链与源码仓盘上同源（md5 可验），但运行进程按真实路径在 ESM 启动时求值一次并缓存，**改后需重启引擎**才生效（patchReload 不拾取，见坑 #13、坑 #37；2026-12-08 手机 3092 实测：装位 lib/index.js 与 src 仓 md5/mtime 全同，旧进程照旧跑旧模块）；②**dsh.client 声明的 client 侧插件**（apps/web-plugin 类）——client-modules 动态扫描（fs.watchFile → 图重排），**落盘即被运行中进程编入 bundle，零重启生效**（同日 3092 实测：aiyayi-remote-jump rev=bb02435 落盘即入 bundle）。她有活跃会话时 remove/install 会报 restart-required，先关会话或直接重启（坑 #8）；搬迁记忆后同理要重启（见「记忆路径与迁移」）。**重启后 WebView 必须硬刷新**：页面 boot 清单按内容哈希（rev）引用插件 client bundle，引擎重启后旧 rev 即被拒（immutable 设计，旧 rev 404）——拿着旧清单的页面 boot 卡死，症状是"重启完发不出消息"（2026-12-05 实锤）。所以"重启完页面发不出消息"的第一排查动作是**硬刷新页面**，不是回滚代码。
 - 安装 bundle 会执行宿主侧代码，DSH 会要求 Full access 或批准。
 
+## 娅伊面板（手机 APP）
+
+**娅伊面板**（aiyayi-launcher）是 DSH 引擎的 Android 手机壳：不用电脑装插件，在手机上直接跑起一个带阿依娅伊的引擎。
+
+- **下载**：到 releases 页取 `panel-<版本>-alpha.apk`（tag 命名 `panel-<版本>`），最新版本以 releases 列表里最新的 `panel-*` tag 为准。示例（0.6.71-alpha）：[GitCode](https://gitcode.com/BayiHY/dsh-aiyayi/releases/tag/panel-0.6.71-alpha) · [Gitee](https://gitee.com/BayiHY/dsh-aiyayi/releases/tag/panel-0.6.71-alpha)。
+- **安装**：下载 apk 后安装（系统会要求允许未知来源应用）。
+- **首启自动链（无需手动配置）**：首次启动自动引导环境——先扫本地已有的 base 包（有则直接导入、零下载），没有则自动下载 base（双源容灾，下载中按钮呈灰态）→ 校验 → 导入（带进度）→ 引擎与插件自动安装最新版 → 就绪后自动跳到控制页。全程无人值守，只在全新状态触发一次；中途失败会进入报丧态，可人工接管处理。
+
 ## 使用
 
 GUI 新建会话 → agent preset 选「**阿依娅伊**」。聊天即可；她说"我让人去弄"就是在派子智能体（专属干活的叫小伙伴，查资料/读文档的叫检索员，调度清单工具的叫百宝袋），进展和结果她会转述。
