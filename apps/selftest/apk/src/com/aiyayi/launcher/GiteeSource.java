@@ -41,19 +41,38 @@ public final class GiteeSource {
         public long size;
     }
 
-    /** 查询结果：ok=true 且 asset=null → 源未开通（无资产，真话）；ok=false → 查询失败。 */
+    /** 查询结果：ok=true 且 asset=null → 双源均未开通（无资产，真话）；ok=false → 双源查询失败。 */
     public static final class QueryResult {
         public boolean ok;
         public String error = "";
         public Asset asset;
+        public String source = "gitee"; // 案M（vc93）：本结果来自哪一源（gitee/gitcode）
     }
 
-    /** 查询最新含 rootfs 资产的 release（扫最近 5 个，匿名）。 */
+    public static final String HOST_PRIMARY = "https://gitee.com";     // 案M：源 1 gitee（首选）
+    public static final String HOST_FAILOVER = "https://gitcode.com";  // 案M：源 2 gitcode（OBS 两段式实锤 20261214：API 同构 v5，asset browser_download_url 直连可用）
+
+    /** 查询最新含 rootfs 资产的 release（扫最近 5 个，匿名）——案M 双源容灾：
+     *  源 1 gitee 查询失败/无资产 → 源 2 gitcode（API 同构）。结果带 source 字段
+     *  供上层上屏"当前源"（真话原则）。 */
     public static QueryResult query() {
+        QueryResult q = queryFrom(HOST_PRIMARY, "gitee");
+        if (!q.ok || q.asset == null) {
+            QueryResult q2 = queryFrom(HOST_FAILOVER, "gitcode");
+            if (q2.ok && q2.asset != null) return q2; // 源 2 接管
+            if (q.ok) return q; // 双源都无资产：保留源 1 的"未开通"真话
+            q.error = q.error + " | 源2(gitcode): " + q2.error;
+        }
+        return q;
+    }
+
+    /** 单源查询（query 的双源容灾分身；host=gitee.com/gitcode.com 同 API 形态）。 */
+    private static QueryResult queryFrom(String host, String sourceName) {
         QueryResult q = new QueryResult();
+        q.source = sourceName;
         try {
             String body = httpGetText(
-                    "https://gitee.com/api/v5/repos/" + OWNER + "/" + REPO
+                    host + "/api/v5/repos/" + OWNER + "/" + REPO
                             + "/releases?per_page=5", 15_000);
             org.json.JSONArray arr = new org.json.JSONArray(body);
             for (int i = 0; i < arr.length(); i++) {

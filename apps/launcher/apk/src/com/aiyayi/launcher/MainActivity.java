@@ -1822,6 +1822,17 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(10), 0, dp(16));
         page.addView(sub);
 
+        // 案J①（vc93，李浩 14:35）：下载钮挪到自举页最顶部（第一路主位）——三路顺序
+        // 下载/导入/引擎安装，本地导入与刷新钮依次往下（原位留指针，段末仍各自 addView）。
+        basePackDlBtn = new Button(this);
+        basePackDlBtn.setText("① 下载 base 环境包（gitee Release）");
+        basePackDlBtn.setEnabled(false);
+        basePackDlBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startBasePackDownload(); }
+        });
+        page.addView(basePackDlBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         bootStatus = new TextView(this);
         bootStatus.setTextColor(Color.parseColor("#DDDDDD"));
         bootStatus.setTextSize(12);
@@ -1833,26 +1844,14 @@ public class MainActivity extends Activity {
         page.addView(bootBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        bootBtn = new Button(this);
-        bootBtn.setText("拉起环境");
-        bootBtn.setEnabled(false);
-        bootBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                // vc85 追加案2：失败重试按失败前的链路走——导入失败的重试钮重回 localpack
-                // 导入链（先探测目录，包在=确认框重导；不在=原 DSH-Go 自举链兜底），
-                // 防 token 超时/ETXTBSY 失败后点「重试」被带去 DSH-Go 链。
-                if (lastImportSource != null && lastImportSource.tar != null
-                        && lastImportSource.tar.isFile()) {
-                    startLocalPackImport(); // 内部重新 scanLocalPack 的确认框链
-                } else {
-                    // 案I（vc92）：DSH-Go 直取链退役——lastImportSource 缺席时不走
-                    // startBootstrap（旧 DSH-Go 链 @Deprecated），改走下载引导（提示后回落）。
-                    toast("未找到本地包——请点「下载 base 环境包」或手动放置后刷新");
-                }
-            }
-        });
-        page.addView(bootBtn, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        // 案L（vc93，李浩 14:37）：bootBtn（拉起环境）退役删除——DSH-Go 路径案I 已
+        // @Deprecated，剩余语义由案K 自动链（无人值守）+报丧态重试（案E 链尾恢复）接管；
+        // bootBtn 变量保留（showBootError/showPanelFail 重试文案引用判空零动作）。
+        // bootBtn = new Button(this);
+        // bootBtn.setText("拉起环境");
+        // bootBtn.setEnabled(false);
+        // 案L：bootBtn 不再上屏（onClick 回调体一并退役——重试语义=案E 链尾自动恢复
+        // +报丧文案指引；死代码=本注释块）。
 
         // vc77：base 环境包读取路径改 /sdcard/aiyayi/base/（李浩 2026-12-12 21:39 定）——
         // 从 /sdcard/Download/DSH-Go/ 退役改道自家产物根命名空间。目录首启幂等创建。
@@ -1885,15 +1884,17 @@ public class MainActivity extends Activity {
         // vc77：下载入口——复用 vc56 ② 的 GiteeSource 线上整包通道（query→断点续传→
         // sha256 校验→原子落位），下载目标就是 base 目录，并就地写同名 manifest.json
         // （rootfsSha256=release .sha256 锚点）供 scanLocalPack 识别，校验链零改动。
-        basePackDlBtn = new Button(this);
-        basePackDlBtn.setText("下载 base 文件到该目录");
-        basePackDlBtn.setEnabled(false);
-        basePackDlBtn.setVisibility(View.GONE);
-        basePackDlBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { startBasePackDownload(); }
-        });
-        page.addView(basePackDlBtn, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        // 案J①：下载钮已置顶（自举页 sub 之后主位）；此处仅保留引用赋值零重复 addView。
+        if (basePackDlBtn == null) {
+            basePackDlBtn = new Button(this);
+            basePackDlBtn.setText("① 下载 base 环境包（gitee Release）");
+            basePackDlBtn.setEnabled(false);
+            basePackDlBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { startBasePackDownload(); }
+            });
+            page.addView(basePackDlBtn, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
 
         // vc85 追加件（治标）：导入页「刷新」钮——重跑 /sdcard/aiyayi/base 扫描、更新按钮文案。
         // 防抖+扫描中提示在 refreshLocalPack 内；无新文件时列表原地不动（不清空不闪屏）。
@@ -1949,16 +1950,31 @@ public class MainActivity extends Activity {
             final boolean onlineFinal = online;
             runOnUiThread(new Runnable() { @Override public void run() {
                 if (localPackBtn == null) return;
+                // 案K（vc93，李浩 14:36"首启全自动获取 base"）：fresh 态（无已导环境）编排
+                // ——有包自动导入（跳确认框）、无包自动下载（案M 双源+重试 2 次）→自动导入
+                // →ready 跳控制页，全程无人值守。已有环境的机器不碰（防升级用户被自动重导）；
+                // 手动导入路径（startLocalPackImport 确认框）保留不变。
+                final boolean freshAuto = !RuntimeExtractor.isInstalled(getFilesDir());
                 if (src == null) {
-                    localPackBtn.setEnabled(true); // 保持可点：点了给「没找到」提示，用户知道去哪放包
-                    localPackBtn.setText("从本地环境包导入…（未找到包）");
+                    localPackBtn.setEnabled(true);
+                    localPackBtn.setText("② 从本地环境包导入…（未找到包）");
                     showBasePackGuide(onlineFinal);
+                    if (freshAuto && onlineFinal) {
+                        setBootStatus("fresh 环境——自动下载 base 环境包（gitee→gitcode 双源容灾）…", false);
+                        runBasePackDownload(new File(BASE_PACK_DIR));
+                    } else if (freshAuto) {
+                        setBootStatus("fresh 环境——双源不可达，等待手动放置或网络恢复（点「刷新」重试）…", true);
+                    }
                 } else {
                     localPackBtn.setEnabled(true);
-                    localPackBtn.setText("从本地环境包导入：" + src.tar.getName()
+                    localPackBtn.setText("② 从本地环境包导入：" + src.tar.getName()
                             + "（" + fmtMb(src.tar.length()) + "）");
                     if (basePackGuide != null) basePackGuide.setVisibility(View.GONE);
-                    if (basePackDlBtn != null) basePackDlBtn.setVisibility(View.GONE);
+                    if (freshAuto) {
+                        setBootStatus("检测到本地环境包——自动导入（sha 先验后解）…", false);
+                        runLocalPackImport(src);
+                        return;
+                    }
                 }
             }});
         }}, "localpack-probe").start();
@@ -2012,67 +2028,109 @@ public class MainActivity extends Activity {
         envUpgradingSince = System.currentTimeMillis();
         BootLogFeed.resetSession();
         BootLogFeed.stage("[base] 下载 base 环境包 → " + BASE_PACK_DIR);
-        // 案H③防呆（vc91）：下载+自动导入全程导入/下载钮灰态（案E 同款互斥）；下载中
-        // 刷新钮可留（重扫无害）。gitee 不可达时 catch 报真话+恢复按钮，UI 文案含
-        // 「手动放置到 /sdcard/aiyayi/base/」指引（fail 行自动带上）。
+        // 案H③防呆（vc91）+案J③（vc93）：下载+自动导入全程导入/下载钮灰态；下载中
+        // 下载钮文案变"下载中…"（禁点）；失败报真话+恢复+手动放置指引。
         if (localPackBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
             localPackBtn.setEnabled(false);
         } });
-        if (basePackDlBtn != null) basePackDlBtn.setEnabled(false);
+        if (basePackDlBtn != null) runOnUiThread(new Runnable() { @Override public void run() {
+            basePackDlBtn.setEnabled(false);
+            basePackDlBtn.setText("① 下载中…（断点续传，完成后自动导入）");
+        } });
         new Thread(new Runnable() { @Override public void run() {
             try {
-                GiteeSource.QueryResult q = GiteeSource.query();
-                if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
-                if (q.asset == null) throw new Exception("线上源未开通（gitee Release 无 aiyayi-rootfs-*.tar.xz 资产）");
-                if (q.asset.sha256Url == null || q.asset.sha256Url.isEmpty())
-                    throw new Exception("资产缺同名 .sha256 校验件——按红线拒绝下载");
-                String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
-                BootLogFeed.log("INFO", "[base] 资产 " + q.asset.name + " sha256="
-                        + wantSha.substring(0, 16) + "…");
-                final File tar = new File(dir, q.asset.name);
-                GiteeSource.download(q.asset, wantSha, tar, new RuntimeExtractor.Progress() {
-                    @Override public void on(String phase, String detail, long done, long total, int pct) {
-                        BootLogFeed.log("INFO", "[base] " + phase + " " + pct + "% " + detail);
+                // 案K②（vc93）：下载自动重试最多 2 次（网络类失败；sha 不符=数据判废不重试）
+                Exception lastNet = null;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    try {
+                        doBaseDownload(dir);
+                        return; // 成功（导入链接管插页 UI，含心跳/跳转/报丧）
+                    } catch (Exception e) {
+                        String m = String.valueOf(e.getMessage());
+                        if (m.startsWith("sha256 不匹配") || m.contains("校验锚点缺失")) throw e;
+                        lastNet = e;
+                        if (attempt < 2) {
+                            BootLogFeed.stage("[base] 下载失败（" + m + "）——10s 后自动重试（"
+                                    + (attempt + 1) + "/2）");
+                            Thread.sleep(10_000);
+                        }
                     }
-                });
-                BootLogFeed.ok("[base] 下载+校验完成 " + tar.getName() + "（" + fmtMb(tar.length()) + "）");
-                // 写同名 manifest.json：scanLocalPack 靠它取 rootfsSha256 锚点（校验口径与手工放包一致）
-                String base = q.asset.name.substring(0, q.asset.name.length() - 7);
-                File man = new File(dir, base + ".manifest.json");
-                org.json.JSONObject m = new org.json.JSONObject();
-                m.put("rootfsSha256", wantSha);
-                m.put("runtimeVersion", q.asset.version);
-                m.put("source", "gitee:" + q.asset.name);
-                m.put("downloadedAt", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
-                        java.util.Locale.US).format(new java.util.Date()));
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(man);
-                fo.write(m.toString(2).getBytes("UTF-8"));
-                fo.close();
-                BootLogFeed.ok("[base] manifest 已写 " + man.getName());
-                // 案H②（vc91）：下载+校验过 → 直接进现有 localpack 导入链（sha 锚=
-                // manifest rootfsSha256 已对上，runLocalPackImport 内部再复验一遍——
-                // 先验后解红线零改动）；进度复用 uiBoot/tick/心跳/ready 跳转全链。
-                // 失败（sha 不符删件等）走 catch 报真话。
-                BootLogFeed.stage("[案H] 下载完成，自动进入导入链（sha 已校验，解包复验在后）");
-                LocalPackSource src = scanLocalPack();
-                if (src == null) throw new Exception("下载落位后扫描未识别（unexpected）——请手动点导入排查");
-                envUpgrading = false; // runLocalPackImport 自己置 true（复用同锁链）
-                runLocalPackImport(src);
-                return; // 导入链接管插页 UI（含心跳/跳转/报丧），下载线程使命完成
+                }
+                throw lastNet != null ? lastNet : new Exception("下载三试均败");
             } catch (final Exception e) {
                 envUpgrading = false;
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[base] 下载失败: " + msg);
-                // 案H③：gitee 不可达/断网=给手动放置指引；sha 不符=如实报（数据已判废删件）
+                // 案H③：双源不可达/断网=给手动放置指引；sha 不符=如实报（数据已判废删件）
                 BootLogFeed.fail("[base] 下载失败：" + msg
                         + "（可改手动放置：把 rootfs-base-*.tar.xz 三件套放到 /sdcard/aiyayi/base/ 后点「刷新」）");
                 runOnUiThread(new Runnable() { @Override public void run() {
-                    if (basePackDlBtn != null) basePackDlBtn.setEnabled(true);
+                    if (basePackDlBtn != null) {
+                        basePackDlBtn.setEnabled(true);
+                        basePackDlBtn.setText("① 下载 base 环境包（gitee Release）——重试点此");
+                    }
                     if (localPackBtn != null) localPackBtn.setEnabled(true);
                     toast("下载失败：" + msg);
                 } });
             }
         } }, "basepack-download").start();
+    }
+
+    /** 案M（vc93）单次下载尝试：双源 query（GiteeSource 内建 gitee→gitcode 容灾）→
+     *  案J② 进度条+实时速度上插页（runOnUiThread 线程安全）→ sha 校验（不符删件报真话）
+     *  → manifest 落位 → 案H② 自动进导入链。网络类失败抛出由重试循环接。 */
+    private void doBaseDownload(final File dir) throws Exception {
+        GiteeSource.QueryResult q = GiteeSource.query();
+        if (!q.ok) throw new Exception("双源查询失败：" + q.error
+                + "（源 1 gitee → 源 2 gitcode 均不可达）");
+        if (q.asset == null) throw new Exception("双源无 rootfs-base-*/aiyayi-rootfs-* 资产（Release 未上架）");
+        if (q.asset.sha256Url == null || q.asset.sha256Url.isEmpty())
+            throw new Exception("资产缺同名 .sha256 校验件——按红线拒绝下载");
+        String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
+        BootLogFeed.log("INFO", "[base] 资产 " + q.asset.name + "（源=" + q.source
+                + "）sha256=" + wantSha.substring(0, 16) + "…");
+        final File tar = new File(dir, q.asset.name);
+        final long[] lastDone = {0};
+        final long[] lastT = {System.currentTimeMillis()};
+        GiteeSource.download(q.asset, wantSha, tar, new RuntimeExtractor.Progress() {
+            @Override public void on(String phase, String detail, long done, long total, int pct) {
+                // 案J②（vc93）：百分比+实时速度+已下/总量上插页（UI 线程 post 线程安全）
+                final String line;
+                if ("download".equals(phase)) {
+                    long now = System.currentTimeMillis();
+                    long dt = now - lastT[0];
+                    double mbps = dt > 0 ? (done - lastDone[0]) / 1024.0 / 1024.0 / (dt / 1000.0) : 0;
+                    lastDone[0] = done; lastT[0] = now;
+                    line = String.format("下载中 %d%% · %.1fMB/s · 已下 %.1f/%.1fMB",
+                            pct, mbps, done / 1048576.0, total / 1048576.0);
+                } else {
+                    line = phase + " " + detail; // verify 段（校验中→接力导入）
+                }
+                BootLogFeed.log("INFO", "[base] " + line);
+                uiBoot(line, pct); // 案J②：bootBar 进度+bootStatus 文案（校验中→导入中接力由导入链接管）
+            }
+        });
+        BootLogFeed.ok("[base] 下载+校验完成 " + tar.getName() + "（" + fmtMb(tar.length()) + "）");
+        // 写同名 manifest.json：scanLocalPack 靠它取 rootfsSha256 锚点（校验口径与手工放包一致）
+        String base = q.asset.name.substring(0, q.asset.name.length() - 7);
+        File man = new File(dir, base + ".manifest.json");
+        org.json.JSONObject m = new org.json.JSONObject();
+        m.put("rootfsSha256", wantSha);
+        m.put("runtimeVersion", q.asset.version);
+        m.put("source", q.source + ":" + q.asset.name);
+        m.put("downloadedAt", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                java.util.Locale.US).format(new java.util.Date()));
+        java.io.FileOutputStream fo = new java.io.FileOutputStream(man);
+        fo.write(m.toString(2).getBytes("UTF-8"));
+        fo.close();
+        BootLogFeed.ok("[base] manifest 已写 " + man.getName());
+        // 案H②（vc91）：下载+校验过 → 直接进现有 localpack 导入链（先验后解红线零改动；
+        // 进度复用 uiBoot/tick/心跳/ready 跳转全链）。
+        BootLogFeed.stage("[案H] 下载完成，自动进入导入链（sha 已校验，解包复验在后）");
+        LocalPackSource src = scanLocalPack();
+        if (src == null) throw new Exception("下载落位后扫描未识别（unexpected）——请手动点导入排查");
+        envUpgrading = false; // runLocalPackImport 自己置 true（复用同锁链）
+        runLocalPackImport(src);
     }
 
     /**
@@ -2500,7 +2558,7 @@ public class MainActivity extends Activity {
                         }
                         setBootStatus("✓ 本地环境包路径已就绪（/sdcard/aiyayi/base/）"
                                 + (EngineManager.isRunning() ? "\n  引擎：已在运行" : ""), false);
-                        bootBtn.setEnabled(true);
+                        if (bootBtn != null) bootBtn.setEnabled(true); // 案L：钮已下屏，判空零动作
                         setBootHint("点「下载 base 文件」或「从本地环境包导入」开始；环境就绪后引擎自动安装。");
                     }
                 });
@@ -2516,7 +2574,7 @@ public class MainActivity extends Activity {
      *  后另批。 */
     @Deprecated
     private void startBootstrap() {
-        bootBtn.setEnabled(false);
+        if (bootBtn != null) bootBtn.setEnabled(false); // 案L：钮已下屏判空
         setBootHint("");
         setBootStatus("准备中…", false);
         final DshGoLocator.Info dsh = DshGoLocator.probe(this);
@@ -2792,10 +2850,10 @@ public class MainActivity extends Activity {
     void showBootError(String err) { // 案5：EngineEnsure 同包调（原 private）
         bootBar.setProgress(0);
         setBootStatus("✗ 自举失败：" + err, true);
-        setBootHint("日志：Download/DSH-Go/engine-boot.log。修正后点「拉起环境」重试；"
-                + "失败会话不扣进度，重新跑会从校验重新来。");
-        bootBtn.setEnabled(true);
-        bootBtn.setText("重试");
+        setBootHint("日志：Download/DSH-Go/engine-boot.log。自动链已停——修好后点「刷新」"
+                + "（本地包）或「下载 base 环境包」重跑；失败会话不扣进度。");
+        // 案L（vc93）：bootBtn 下屏，重试语义=刷新/下载钮（报丧文案已指向）；判空零动作保留
+        if (bootBtn != null) { bootBtn.setEnabled(true); bootBtn.setText("重试"); }
     }
 
     private void setBootStatus(String s, boolean isErr) {
@@ -2848,7 +2906,7 @@ public class MainActivity extends Activity {
     // v0.5.0 自举引导页控件引用
     private TextView bootStatus, bootHint;
     private android.widget.ProgressBar bootBar;
-    private Button bootBtn;
+    private Button bootBtn; // 案L（vc93）：已下屏退役；变量保留供 @Deprecated startBootstrap/判空引用
     private Button localPackBtn;   // vc74：本地环境包导入（minimal 包路径，新手机无 DSH-Go 的自举兜底）
     private TextView basePackGuide;      // vc77：base 目录无包时的引导文案行
     private Button basePackDlBtn;        // vc77：下载 base 文件入口（复用 GiteeSource 线上通道）

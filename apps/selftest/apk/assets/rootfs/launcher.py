@@ -1357,8 +1357,13 @@ def api_status():
     reap_active()
     cfg = load_config()
     _up = _engine_upgrade_active()  # vc81 ①②：锁态现查一次（True=升级中/None=账本读不到）
+    # 案N（vc93，李浩 14:43"引擎状态至少要和进入按钮的拦截状态一致"）：单源探活字段
+    # ——磁贴/状态行/进入按钮拦截全部以 _engine_http_alive 为准（与案F restart state
+    # 同一函数），杜绝"账本运行中但 HTTP 未起"的两套判据分叉。
+    _eng_alive = _engine_http_alive(timeout=1.5) if SELF_MODE else None
     return {
         "ok": True,
+        "engine_alive": _eng_alive,
         "launcher": {
             "version": LAUNCHER_VERSION,
             "panel_port": cfg.get("panel_port", DEFAULT_CONFIG["panel_port"]),
@@ -3735,13 +3740,19 @@ async function refresh(){
     hdCheck(s);   // 件C：半死横幅（有则显示人工修复按钮）
     const inst = s.instance || {};
     const running = inst.running === true;
+    // 案N（vc93）：单源判据=engine_alive（后端 _engine_http_alive，与进入按钮语义对齐）
+    // ——账本 running 但 HTTP 未起（重启中）时状态行显"拉起中"，进入按钮拦截。
+    const engAlive = (s.engine_alive === true);
+    const engAliveKnown = (s.engine_alive === true || s.engine_alive === false);
     // vc33：重启按钮显示逻辑（self 模式才显示；launcher 回执字段 launcher.self_mode 判）
     const isSelf = s.launcher && (s.launcher.panel_port === 3091);
     const rsBtn = $('btnEngineRestart');
     if (rsBtn) rsBtn.style.display = isSelf ? '' : 'none';
     $('port').textContent = inst.port ?? '—';
-    $('status').textContent = running ? '● 运行中' : '○ 已停止';
-    $('status').className = 'status ' + (running ? 'ok' : 'off');
+    $('status').textContent = engAliveKnown
+        ? (engAlive ? '● 运行中' : (running ? '◌ 拉起中/重启中…' : '○ 已停止'))
+        : (running ? '● 运行中' : '○ 已停止');
+    $('status').className = 'status ' + (engAliveKnown ? (engAlive ? 'ok' : (running ? 'off' : 'off')) : (running ? 'ok' : 'off'));
     // vc81 ②：升级窗拉起闸（UI 层）——锁在=禁「启动实例」并提示（引擎侧 upgradeActive
     // 拒绝是保险层，这里是引导层）；锁态未知（账本读不到）不误拦。
     const upLock = !!(s.upgrade_lock && s.upgrade_lock.active);
@@ -3766,10 +3777,11 @@ async function refresh(){
     impProgressTick(bl0);     // vc82：导入进度面板（数据源=导入账本+bootlog [localpack] 行）
     const bd = $('btnDsh');
     // vc37：runtime_alive=false（自家环境 3090 未拉起）时按钮文案引导先拉起环境
+    // 案N：拦截态对齐单源——engine_alive=false（HTTP 未起）一律拦截（即使账本 running）。
     const rtAlive = (typeof instRuntimeAlive === 'boolean') ? instRuntimeAlive : null;
-    if (rtAlive === false && running) {
+    if (engAliveKnown && !engAlive && running) {
       bd.classList.add('disabled'); bd.setAttribute('aria-disabled','true');
-      bd.textContent = '自家环境未拉起 · 先在 APP 点「拉起环境」';
+      bd.textContent = '引擎拉起中/重启中…（HTTP 未就绪）稍候再进';
     } else if (running) {
       bd.classList.remove('disabled');
       bd.removeAttribute('aria-disabled');
