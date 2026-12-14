@@ -974,16 +974,17 @@ public class MainActivity extends Activity {
                 final String upVersion, upApkVer;
                 if (giteeSrc) {
                     GiteeSource.QueryResult q = GiteeSource.query();
-                    if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
+                    if (!q.ok) throw new Exception("release 查询失败：" + q.error);
                     if (q.asset == null) throw new Exception(
-                            "整包升级源未开通（gitee Release 无 aiyayi-rootfs-*.tar.xz 资产）——当前支持引擎轻量升级");
+                            "整包升级源未开通（Release 无 aiyayi-rootfs-*.tar.xz 资产）——当前支持引擎轻量升级");
                     if (q.asset.sha256Url == null) throw new Exception(
                             "资产缺 .sha256 校验件——拒绝下载（校验锚点必须）");
                     dsh = null;
                     upVersion = q.asset.version;
-                    upApkVer = "gitee:" + q.asset.name;
-                    BootLogFeed.log("INFO", "[env-upgrade] gitee 资产 v" + q.asset.version
-                            + "（" + (q.asset.size >> 20) + " MB，sha256 校验件在）");
+                    upApkVer = q.source + ":" + q.asset.name;
+                    BootLogFeed.log("INFO", "[env-upgrade] release 资产 v" + q.asset.version
+                            + "（源=" + q.source + (q.asset.size > 0 ? "，" + (q.asset.size >> 20) + " MB" : "")
+                            + "，sha256 校验件在）");
                 } else {
                     dsh = DshGoLocator.probe(MainActivity.this);
                     if (!dsh.installed || dsh.rootfsSha256 == null) {
@@ -1024,7 +1025,8 @@ public class MainActivity extends Activity {
                     // ③a vc56 ② gitee 通道：下载（断点续传）→ sha256 → bootstrapFromFile
                     GiteeSource.QueryResult q = GiteeSource.query(); // 下载前重查（拿最新 url/size）
                     if (!q.ok || q.asset == null || q.asset.sha256Url == null) {
-                        throw new Exception("gitee 资产重查失败/缺校验件：" + (q.ok ? "资产消失" : q.error));
+                        throw new Exception("资产重查失败/缺校验件（源=" + q.source + "）："
+                                + (q.ok ? "资产消失" : q.error));
                     }
                     BootLogFeed.log("INFO", "[env-upgrade] 下载 " + q.asset.name
                             + "（" + (q.asset.size >> 20) + " MB，断点续传）");
