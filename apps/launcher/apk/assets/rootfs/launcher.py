@@ -2589,7 +2589,10 @@ ENGINE_STATE = {"phase": "idle", "step": "", "error": None,
 NPM_REGISTRY = "https://registry.npmjs.org"
 GITEE_OWNER = "BayiHY"
 GITEE_REPO = "dsh-aiyayi"
-GITEE_ASSET_RE = re.compile(r'^aiyayi-rootfs-(.+)\.tar\.xz$', re.I)
+# 案I（vc92）：整包换代资产双命名（旧 aiyayi-rootfs-<ver> 退役中；新 rootfs-base-<yyyymmdd>[-rN]
+# 与 /sdcard/aiyayi/base 现役包同名——APP 侧 GiteeSource.java:29 同款正则，两处同步改）。
+GITEE_ASSET_RE = re.compile(r'^(?:aiyayi-rootfs-([0-9][A-Za-z0-9._-]*))\.(?:tar\.xz)$'
+                            r'|^(rootfs-base-[0-9]{8}(?:-r[0-9]+)?)\.(?:tar\.xz)$', re.I)
 
 
 def _semver_tuple(v):
@@ -2814,7 +2817,9 @@ def _gitee_release_probe():
                     if x.get("name") == name + ".sha256":
                         sha = x.get("browser_download_url")
                         break
-                return {"ok": True, "available": True, "version": m.group(1),
+                # 案I：双命名版本提取（组1=旧名，组2=新名，恰一个非空——GiteeSource.java 同款）
+                ver = m.group(1) or m.group(2)
+                return {"ok": True, "available": True, "version": ver,
                         "asset": name, "size": a.get("size") or 0,
                         "url": a.get("browser_download_url"),
                         "sha256_url": sha, "tag": rel.get("tag_name"),

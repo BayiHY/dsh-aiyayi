@@ -951,20 +951,15 @@ public class MainActivity extends Activity {
     /** aiyayi://env-upgrade 处理（先弹确认框——换代是大动作，用户可反悔）。
      *  vc56 ②：u 可空（既有调用兼容）——带 ?source=gitee 时走线上整包通道。 */
     private void handleEnvUpgradeLink(android.net.Uri u) {
-        final boolean giteeSrc = u != null && "gitee".equals(u.getQueryParameter("source"));
+        // 案I（vc92）：确认框文案统一 gitee 主线（DSH-Go fallback 退役）。
         if (envUpgrading) { toast("换代重解包进行中（boot_log 围观）"); return; }
         try {
             new android.app.AlertDialog.Builder(this)
-                    .setTitle(giteeSrc ? "整包升级（gitee 线上源）" : "环境换代")
-                    .setMessage(giteeSrc
-                            ? "从 gitee Release 下载新 rootfs 资产并部署：\n"
+                    .setTitle("整包升级（gitee 线上源）")
+                    .setMessage("从 gitee Release 下载新 rootfs 资产并部署：\n"
                               + "① 下载（断点续传，约 100+ MB）→ sha256 校验\n"
                               + "② 重解包（旧环境保留在 rootfs.old 可回滚）\n"
-                              + "③ 迁移重放 → 完成自动拉起，boot_log 实时围观"
-                            : "交给 APP 执行：\n"
-                              + "① 重解包新 rootfs（约 3-6 分钟，旧环境保留在 rootfs.old 可回滚）\n"
-                              + "② 迁移重放（有 mig_pack 包时配置自动搬回；无包时旧配置留 rootfs.old）\n"
-                              + "③ 完成自动拉起，boot_log 实时围观")
+                              + "③ 迁移重放 → 完成自动拉起，boot_log 实时围观")
                     .setPositiveButton("开始换代", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
                             runEnvUpgradeFlow(u);
@@ -978,41 +973,32 @@ public class MainActivity extends Activity {
     }
 
     /** 换代执行链（确认框 positive 回调进；进度全走 BootLogFeed→boot_log 围观）。
-     *  vc56 ②：source=gitee 时走 gitee 线上源整包通道（查询→下载断点续传→sha256→
-     *  bootstrapFromFile 解包），否则沿 vc54 口径（DSH-Go APK 内资产重解包）。
-     *  两通道共用迁移重放/账本/重拉尾链。 */
+     *  案I（vc92，李浩 14:20"完全不需要dshgo"）：DSH-Go APK 内资产 fallback 退役——
+     *  gitee 线上源恒为主线（giteeSrc 恒 true，深链 query 参数兼容保留）。DshGoLocator/
+     *  RuntimeExtractor.bootstrap(DSH-Go) 链另批归档删除（牵连 EngineManager.engineAssetInfo
+     *  探测件，本批不动刀保编译面最小）。 */
     private void runEnvUpgradeFlow(android.net.Uri u) {
-        final boolean giteeSrc = u != null && "gitee".equals(u.getQueryParameter("source"));
+        final boolean giteeSrc = true; // 案I：DSH-Go fallback 退役，gitee 恒为主线
         toast("已交给 APP：重解包进行中");
         envUpgrading = true;
         envUpgradingSince = System.currentTimeMillis(); // vc58 ③：自愈判据锚点
         BootLogFeed.resetSession();
-        BootLogFeed.stage("环境换代开始（aiyayi://env-upgrade 深链"
-                + (giteeSrc ? " · gitee 整包源）" : "）"));
+        BootLogFeed.stage("环境换代开始（aiyayi://env-upgrade 深链 · gitee 整包源）");
         new Thread(new Runnable() { @Override public void run() {
             try {
-                // ① 上游资产探测（vc56 ②双源：gitee 线上 / DSH-Go APK 内）
-                final DshGoLocator.Info dsh;
+                // ① 上游资产探测（案I：gitee 单源恒主线，DSH-Go APK fallback 退役）
                 final String upVersion, upApkVer;
-                if (giteeSrc) {
+                {
                     GiteeSource.QueryResult q = GiteeSource.query();
                     if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
                     if (q.asset == null) throw new Exception(
-                            "整包升级源未开通（gitee Release 无 aiyayi-rootfs-*.tar.xz 资产）——当前支持引擎轻量升级");
+                            "整包升级源未开通（gitee Release 无 rootfs-base-*/aiyayi-rootfs-*.tar.xz 资产）——请手动放置或稍后重试");
                     if (q.asset.sha256Url == null) throw new Exception(
                             "资产缺 .sha256 校验件——拒绝下载（校验锚点必须）");
-                    dsh = null;
                     upVersion = q.asset.version;
                     upApkVer = "gitee:" + q.asset.name;
                     BootLogFeed.log("INFO", "[env-upgrade] gitee 资产 v" + q.asset.version
                             + "（" + (q.asset.size >> 20) + " MB，sha256 校验件在）");
-                } else {
-                    dsh = DshGoLocator.probe(MainActivity.this);
-                    if (!dsh.installed || dsh.rootfsSha256 == null) {
-                        throw new Exception(dsh.error == null ? "DSH-Go 未就绪（上游资产不可得）" : dsh.error);
-                    }
-                    upVersion = dsh.runtimeVersion;
-                    upApkVer = dsh.versionName;
                 }
                 String local = RuntimeExtractor.installedVersion(getFilesDir());
                 int cmp = compareAssetVersions(local, upVersion); // 自测口径：对比核同源
@@ -1042,24 +1028,19 @@ public class MainActivity extends Activity {
                     }
                 };
                 RuntimeExtractor.Result r;
-                if (giteeSrc) {
-                    // ③a vc56 ② gitee 通道：下载（断点续传）→ sha256 → bootstrapFromFile
-                    GiteeSource.QueryResult q = GiteeSource.query(); // 下载前重查（拿最新 url/size）
-                    if (!q.ok || q.asset == null || q.asset.sha256Url == null) {
-                        throw new Exception("gitee 资产重查失败/缺校验件：" + (q.ok ? "资产消失" : q.error));
-                    }
-                    BootLogFeed.log("INFO", "[env-upgrade] 下载 " + q.asset.name
-                            + "（" + (q.asset.size >> 20) + " MB，断点续传）");
-                    String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
-                    File dlDir = new File(getFilesDir(), "upgrade-dl");
-                    File tar = new File(dlDir, q.asset.name);
-                    GiteeSource.download(q.asset, wantSha, tar, cb);
-                    r = RuntimeExtractor.bootstrapFromFile(tar, wantSha, q.asset.version,
-                            getFilesDir(), cb);
-                } else {
-                    // ③b vc54 口径：DSH-Go APK 内资产重解包
-                    r = RuntimeExtractor.bootstrap(getFilesDir(), dsh, cb);
+                // ③a gitee 通道（案I：恒主线）：下载（断点续传）→ sha256 → bootstrapFromFile
+                GiteeSource.QueryResult q2 = GiteeSource.query(); // 下载前重查（拿最新 url/size）
+                if (!q2.ok || q2.asset == null || q2.asset.sha256Url == null) {
+                    throw new Exception("gitee 资产重查失败/缺校验件：" + (q2.ok ? "资产消失" : q2.error));
                 }
+                BootLogFeed.log("INFO", "[env-upgrade] 下载 " + q2.asset.name
+                        + "（" + (q2.asset.size >> 20) + " MB，断点续传）");
+                String wantSha = GiteeSource.fetchSha256(q2.asset.sha256Url);
+                File dlDir = new File(getFilesDir(), "upgrade-dl");
+                File tar = new File(dlDir, q2.asset.name);
+                GiteeSource.download(q2.asset, wantSha, tar, cb);
+                r = RuntimeExtractor.bootstrapFromFile(tar, wantSha, q2.asset.version,
+                        getFilesDir(), cb);
                 if (!r.ok) throw new Exception("重解包失败：" + r.error);
                 BootLogFeed.ok("④/④ 重解包完成 entries=" + r.entries + " version=" + r.version);
                 // ④ 迁移重放（MigImporter 幂等：APPLIED_FLAG 在=按再迁保护模式重放；无包=跳过）
@@ -1822,14 +1803,20 @@ public class MainActivity extends Activity {
         page.setPadding(p, dp(48), p, dp(20));
 
         TextView cap = new TextView(this);
-        cap.setText("环境自举（过渡路线 A）");
+        // 案I（vc92，李浩 14:17"可以把dshgo的内容去掉了"）：过渡路线 A 文案退役——
+        // 案5 架构落地后主线=「下载 base 环境包（gitee）/ 从本地环境包导入 / 引擎自动
+        // 安装」三条路。DSH-Go 直取代码链（DshGoLocator/runProbe/startBootstrap/env-upgrade
+        // fallback）牵连大（被主拉起链依赖），本批文案层清理+@Deprecated 标注，代码删除另批。
+        cap.setText("环境自举");
         cap.setTextColor(Color.WHITE);
         cap.setTextSize(20);
         cap.setTypeface(Typeface.DEFAULT_BOLD);
         page.addView(cap);
 
         TextView sub = new TextView(this);
-        sub.setText("首次使用：从本机已装的 DSH-Go 直取运行时，拉起娅伊自己的全套环境。\n流量 0（全程本机读取），预计首次耗时 2-5 分钟。");
+        sub.setText("三条路：① 下载 base 环境包（gitee Release，推荐）；\n"
+                + "② 从本地环境包导入（/sdcard/aiyayi/base/ 三件套）；\n"
+                + "③ 引擎自动安装（环境就绪后 npm 拉 latest，无需手动）。");
         sub.setTextColor(Color.parseColor("#AAAAAA"));
         sub.setTextSize(13);
         sub.setPadding(0, dp(10), 0, dp(16));
@@ -1858,7 +1845,9 @@ public class MainActivity extends Activity {
                         && lastImportSource.tar.isFile()) {
                     startLocalPackImport(); // 内部重新 scanLocalPack 的确认框链
                 } else {
-                    startBootstrap();
+                    // 案I（vc92）：DSH-Go 直取链退役——lastImportSource 缺席时不走
+                    // startBootstrap（旧 DSH-Go 链 @Deprecated），改走下载引导（提示后回落）。
+                    toast("未找到本地包——请点「下载 base 环境包」或手动放置后刷新");
                 }
             }
         });
@@ -1978,18 +1967,21 @@ public class MainActivity extends Activity {
     /**
      * vc77：base 目录无包时的引导（李浩 2026-12-12 21:39 需求 3）。
      * 文案里写死绝对路径，用户知道往哪放；线上源可用时同时亮「下载」钮，不可用则只给手动引导。
+     * 案I（vc92，李浩 14:20"完全不需要dshgo"）：文案对齐新命名（rootfs-base-*，minimal
+     * 旧名退役）；下载钮显隐保持 online 判据（asset 在=可下，API 不可达=手动指引），但
+     * 文案不再恐吓"不可用"——R3 已上 K20 存档位、gitee Release 资产随 base 上架。
      */
     private void showBasePackGuide(boolean online) {
         if (basePackGuide == null) return;
         basePackGuide.setText("未在 " + BASE_PACK_DIR + " 找到 base 环境包。\n"
-                + "请把 base 文件（rootfs-arm64-v8a-minimal.tar.xz 及其同名 .manifest.json）"
-                + "复制到该目录后点上方按钮导入"
-                + (online ? "；\n也可直接点下方按钮由 APP 下载到该目录。" : "。\n"
-                + "（线上源当前不可用，需手动放包；目录已自动建好，用文件管理器拷入即可。）"));
+                + "① 点下方「下载 base 环境包」（gitee Release：rootfs-base-*.tar.xz + .sha256 + .manifest.json 三件）；\n"
+                + "② 或手动把三件放进该目录后点「刷新」导入"
+                + (online ? "。" : "。\n（当前线上源不可达——可稍后点「刷新」重试，或先手动放置。）"));
         basePackGuide.setVisibility(View.VISIBLE);
         if (basePackDlBtn != null) {
-            basePackDlBtn.setVisibility(online ? View.VISIBLE : View.GONE);
-            basePackDlBtn.setEnabled(online);
+            basePackDlBtn.setText("下载 base 环境包（gitee Release）");
+            basePackDlBtn.setVisibility(View.VISIBLE);
+            basePackDlBtn.setEnabled(online); // API 不可达时钮可见但禁点（点了会报真话+指引）
         }
     }
 
@@ -2483,32 +2475,33 @@ public class MainActivity extends Activity {
     private void runProbe() {
         if (bootStatus == null) return; // 已进入面板态，不需要
         probeLocalPackAsync();          // vc74：本地环境包探测（与 DSH-Go 探测并行，互不阻塞）
-        setBootStatus("正在检测 DSH-Go…", false);
+        setBootStatus("正在检查环境包（本地 /sdcard/aiyayi/base/）…", false);
         new Thread(new Runnable() {
             @Override public void run() {
                 final DshGoLocator.Info info = DshGoLocator.probe(MainActivity.this);
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (bootStatus == null) return;
+                        // 案I（vc92）：DSH-Go 探测降为旁路信息——主线三路（下载/本地导入/
+                        // 引擎自动安装）由 probeLocalPackAsync 驱动，这里只在本地包缺席时
+                        // 给新主线指引，不再把 DSH-Go 状态当主判据。
                         if (!info.installed) {
-                            setBootStatus("✗ " + (info.error == null ? "未检测到 DSH-Go" : info.error), true);
-                            setBootHint("兜底：先用 ADB 卡连上后，用 adb 把 DSH-Go 的 base.apk 拷到可读位置再试；"
-                                    + "或等 v0.5.x 的下载路线（引擎现场下载）。");
+                            setBootStatus("等待本地环境包（/sdcard/aiyayi/base/）…", false);
+                            setBootHint("三条路任选：① 点「下载 base 文件」从 gitee Release 拉取；"
+                                    + "② 手动放置 rootfs-base-*.tar.xz 三件套后点「刷新」；"
+                                    + "③ 环境就绪后引擎自动安装（npm latest）。");
                             return;
                         }
                         if (info.rootfsSha256 == null) {
                             setBootStatus("△ 已找到 DSH-Go " + (info.versionName == null ? "" : info.versionName)
-                                    + "，但 manifest 读不出（" + info.error + "）", true);
-                            setBootHint("对方版本可能过旧，升级 DSH-Go 后再试。");
+                                    + "，但 manifest 读不出（" + info.error + "）——请走本地包/下载路线", true);
+                            setBootHint("主线=本地包或下载（见上）；DSH-Go 直取链已 @Deprecated（案I）。");
                             return;
                         }
-                        setBootStatus("✓ DSH-Go " + (info.versionName == null ? "" : info.versionName)
-                                + "\n  rootfs " + fmtMb(info.rootfsBytes) + "（解压约 780MB）\n  校验锚点已就绪"
-                                + (EngineManager.isRunning() ? "\n  引擎：已在运行" : "")
-                                + "\n  桥接：B 批接入（当前状态行仅提示，不作阻塞判据）", false);
+                        setBootStatus("✓ 本地环境包路径已就绪（/sdcard/aiyayi/base/）"
+                                + (EngineManager.isRunning() ? "\n  引擎：已在运行" : ""), false);
                         bootBtn.setEnabled(true);
-                        setBootHint("点「拉起环境」开始：先校验 sha256（约 10-20 秒），再解包落位（约 3-6 分钟），"
-                                + "然后自动拉起引擎。全程不要锁屏。");
+                        setBootHint("点「下载 base 文件」或「从本地环境包导入」开始；环境就绪后引擎自动安装。");
                     }
                 });
             }
@@ -2516,6 +2509,12 @@ public class MainActivity extends Activity {
     }
 
     /** 「拉起环境」点击链：抽取校验 → 落位 → 拉起 → 进面板。全程后台线程，UI 只收进度。 */
+    /** 案I（vc92，李浩 14:20"完全不需要dshgo"）：DSH-Go 直取链 @Deprecated 退役——
+     *  主线三路（下载/本地导入/引擎自动装）不经过本方法；bootBtn 重试路径已改走下载引导。
+     *  方法体保留（RuntimeExtractor.bootstrap(DSH-Go) 同批 @Deprecated，归档候选），
+     *  代码删除待 DshGoLocator 消费面清点（EngineManager.engineAssetInfo 探测件仍引用）
+     *  后另批。 */
+    @Deprecated
     private void startBootstrap() {
         bootBtn.setEnabled(false);
         setBootHint("");
