@@ -192,18 +192,14 @@ public class MainActivity extends Activity {
                                 "!!(window.__yiyiRefreshTabs&&window.__yiyiRefreshTabs())",
                                 new android.webkit.ValueCallback<String>() {
                             @Override public void onReceiveValue(String v) {
-                                if ("true".contains(String.valueOf(v))) {
-                                    toast("标签页已刷新");
-                                } else if (mWebView != null) {
-                                    EngineLog.append(MainActivity.this,
-                                            "[pull] 钩子未命中，回落 reload v=" + v);   // vc23 取证线
-                                    toast("刷新中…");
-                                    // 案V③（vc99）：reload() 在 PWA/SPA 下可能被 sw.js 缓存吞
-                                    //（16:18 实锤"回落 reload v=false 页面没刷"）——改页面内执行
-                                    // window.location.reload()（当前上下文直接导航，必然生效）。
-                                    mWebView.evaluateJavascript(
-                                            "window.location.reload();", null);
-                                }
+                                // 案Z2③（vc106，李浩 19:31"假刷新"实锤）：pull 主手势=
+                                // 整页 reload（window.location.reload() 页内导航，vc99 路径）
+                                // ——不再 tab 级刷新（标签数据随整页重载自然更新）。
+                                EngineLog.append(MainActivity.this,
+                                        "[pull] 命中→整页 reload（v=" + v + "）");
+                                toast("刷新中…");
+                                if (mWebView != null) mWebView.evaluateJavascript(
+                                        "window.location.reload();", null);
                             }
                         });
                     } else if (dy < -PULL_CANCEL_DP * dens) {

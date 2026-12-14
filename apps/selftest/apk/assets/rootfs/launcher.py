@@ -3915,6 +3915,7 @@ async function refresh(){
     const rsBtn = $('btnEngineRestart');
     if (rsBtn) rsBtn.style.display = isSelf ? '' : 'none';
     $('port').textContent = inst.port ?? '—';
+    window.__enginePort = inst.port || (s.launcher && s.launcher.engine_port) || 3090; // 案Z2①：tab 标签消费
     // 案Q（vc96，15:19 实锤两阶段各错一半）：重启生命周期接管状态显示——rsActive
     // （restart 在途/观察窗）期间 status 恒"重启中"（带计时），探活/缓存一律不参与
     // 渲染（单一状态机=唯一事实源，engine_alive 只在非 restart 态参与）。
@@ -4466,7 +4467,11 @@ function showView(v){
   // 案Z②（vc104，18:52 两机实锤"进 DSH 返回后进入按钮和磁贴全消失"）：返回路径=
   // 页面重载/视图插回，渲染链不能依赖 interval 的 autoRefresh 勾选态——console 视图
   // 插回即强制 refresh（api_status+lifecycle+按钮态一次拉齐）。
+  // 案Z2②（vc106）：视图切换统一渲染 dispatch——每条路（navigate/popstate/back）都
+  // 过 showView → 在此一处触发数据链，SPA 内部路由往返不再依赖 interval 勾选态。
   if (v === 'console' && typeof refresh === 'function') { try { refresh(); } catch(e){} }
+  if (v === 'bk') { try { bkRefresh(); } catch(e){} }
+  if (v === 'tts') { try { ttsPageRefresh(); } catch(e){} }
   const vc = $('viewConsole');
   if (v === 'dsh') {
     // vc29 ③（李浩实况：vc19 摘除在实机一直没生效）：**每次进 dsh 强制摘除**（幂等——
@@ -4556,7 +4561,8 @@ function tabRender(){
   TABS.forEach(t => {
     const b = document.createElement('button');
     b.className = 'tab'; b.dataset.id = t.id;
-    b.textContent = t.name + (t.type === 'remote' && !t.same ? ' ↗' : '');
+    b.textContent = t.name.replace(/\(3090\)/, '(' + (window.__enginePort || 3090) + ')')
+        + (t.type === 'remote' && !t.same ? ' ↗' : ''); // 案Z2①（vc106）：tab 标签端口动态化（SELF_MODE 投影）
     b.onclick = () => tabActivate(t.id);
     // vc20：长按标签→菜单（在外部浏览器打开/取消）。外开 URL=该 tab 的 t.url（面板页
     // 自身即管理页无 token 需求；local tab 未激活时可能为 null，现取 /api/instance_url）。
