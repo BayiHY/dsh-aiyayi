@@ -4055,7 +4055,8 @@ $('btnTtsFix').onclick = async () => {
     if(j.ok){ st.textContent = '🟢 ' + (j.message || '桥已就绪（52123 /health 200）'); }
     else {
       st.textContent = '🔴 ' + (j.message || '启动失败（实探未通）');
-      if(j.out_tail) st.textContent += '\n桥输出尾：' + j.out_tail;
+      if(j.err) st.textContent += '\n错误尾（真话）：' + j.err.split('\n').slice(-4).join('\n');
+      else if(j.out_tail) st.textContent += '\n桥输出尾：' + j.out_tail;
       if(j.stale_killed) st.textContent += '\n（已清 stale 桥进程 ' + j.stale_killed + ' 个）';
     }
   }catch(e){ st.textContent = '🔴 请求失败：' + e.message; }
@@ -5005,7 +5006,7 @@ def _tts_heal_bridge():
     with open(TTS_BRIDGE_SENTINEL, "a"):
         os.utime(TTS_BRIDGE_SENTINEL, None)
     outf = open(TTS_BRIDGE_OUT, "a", encoding="utf-8", errors="replace")
-    subprocess.Popen(
+    proc = subprocess.Popen(
         ["/usr/local/bin/python3", TTS_BRIDGE_SCRIPT],
         cwd=os.path.dirname(TTS_BRIDGE_SCRIPT),
         stdin=subprocess.DEVNULL,
@@ -5014,8 +5015,28 @@ def _tts_heal_bridge():
         start_new_session=True,
     )
     outf.close()
+    # 案6b 真根因收口②：秒死抓现场——拉起后立刻 WNOHANG 收尸（import 崩溃在 ~100ms
+    # 内退出，3s 实探窗口前就能确认死亡并把 traceback 尾带回，6c 修复钮直接显示
+    # "缺 attr"这种真话，不再装死 3s）。
+    crash_tail = ""
+    try:
+        pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        if pid == proc.pid:  # 已退出（僵尸被收）
+            time.sleep(0.4)  # 让 stdout 落盘
+            try:
+                with open(TTS_BRIDGE_OUT, "r", encoding="utf-8", errors="replace") as f:
+                    tail = f.read()[-500:]
+                crash_tail = tail
+                print("[aiyayi-launcher] TTS 桥秒死（exit=%s）尾: %s"
+                      % (status, tail[-160:].replace("\n", " | ")), flush=True)
+            except Exception:
+                pass
+    except (ChildProcessError, OSError):
+        pass  # 已被回收/子进程异常——交给实探判
     # ④ 实探（3s×3 窗口；不通=如实报 fail+诊断尾，绝不报成功）
     for i in range(3):
+        if crash_tail:
+            break  # 秒死实锤：不再等 3s，直接带 traceback 报真话
         time.sleep(1.0)
         if _tts_bridge_alive():
             return {"ok": True, "state": "ok", "already": False, "stale_killed": killed,
@@ -5026,9 +5047,11 @@ def _tts_heal_bridge():
             tail = f.read()[-300:]
     except Exception:
         pass
+    err = crash_tail or tail
+    msg = ("桥秒死（import 崩溃，见 err 尾）" if crash_tail
+           else "拉起动作已执行（stale 清理 %d 个）但 3s 实探未通（52123 无 /health 200）" % killed)
     return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
-            "message": "拉起动作已执行（stale 清理 %d 个）但 3s 实探未通（52123 无 /health 200）" % killed,
-            "out_tail": tail}
+            "message": msg, "err": err, "out_tail": tail}
 
 
 def api_tts_start():
@@ -5048,19 +5071,30 @@ def _tts_pip_fallback():
     py = "/usr/local/bin/python3"
     if not os.path.isfile(py):
         return
-    # import 探测：包在（哪怕版本不同）就不动——绝不覆盖已有环境
+    # 案6b 真根因收口（k20-tts-dig 判词 0937）：桥秒死不是缺 edge_tts 本体，
+    # 是 aiohttp 的 import attr（ModuleNotFoundError: No module named 'attr'）——
+    # 08:41 只补本体不补依赖链，52123 永远起不来。探测链改逐包（本体+依赖组），
+    # 缺哪个补哪个；一次拉齐 ['edge-tts','attrs','aiohttp'] 三件。
+    _pkgs = ["edge-tts", "attrs", "aiohttp"]
+    _imports = {"edge-tts": "edge_tts", "attrs": "attr", "aiohttp": "aiohttp"}
+    missing = []
+    for _pkg, _mod in _imports.items():
+        try:
+            chk = subprocess.run([py, "-c", "import " + _mod], capture_output=True, timeout=20)
+            if chk.returncode != 0:
+                missing.append(_pkg)
+        except Exception:
+            missing = list(_pkgs)  # 探测都跑不了（python 坏）→ 全量补
+            break
+    if not missing:
+        return  # 三件全在：零动作
     try:
-        chk = subprocess.run([py, "-c", "import edge_tts"], capture_output=True, timeout=20)
-        if chk.returncode == 0:
-            return
-    except Exception:
-        return  # 探测都跑不了（python 坏）→ 别再折腾 pip
-    # 缺包实锤 → pip 兜底（npmmirror 时代 pypi 也常可达；失败不挡启动）
-    try:
-        r = subprocess.run([py, "-m", "pip", "install", "--quiet", "edge-tts==7.4.2"],
+        r = subprocess.run([py, "-m", "pip", "install", "--quiet"] + missing
+                           + (["edge-tts==7.4.2"] if "edge-tts" in missing else []),
                            capture_output=True, timeout=180)
         if r.returncode == 0:
-            print("[aiyayi-launcher] TTS 兜底：edge_tts 缺包已 pip 补装（edge-tts==7.4.2）", flush=True)
+            print("[aiyayi-launcher] TTS 兜底：缺依赖已 pip 补装（%s）" % " ".join(missing),
+                  flush=True)
         else:
             print("[aiyayi-launcher] TTS 兜底：pip 补装失败 rc=%s（离线？）：%s"
                   % (r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()[-160:]),

@@ -52,7 +52,8 @@ public final class PanelWatchdog {
     /** 重启冷却：刚重启过 60s 内不再判死（拉起+3s 存活确认+首探给足窗口）。 */
     static final long RESTART_COOLDOWN_MS = 60_000L;
     /** 自家面板端口（=GuestSetup.PANEL_PORT，静态常量直引避免运行时耦合）。 */
-    static final int PANEL_PORT = 3093;   // selftest 变体
+    static final int PANEL_PORT = 3091;   // selftest 变体
+
     // ---- vc85 ⑦：TTS 桥副盯（52123）——桥中途死能拉回。 ----
     /** TTS 桥端口（edge-tts 晓晓桥，proot 共享网络栈，APP 侧可达）。 */
     static final int TTS_PORT = 52123;
@@ -62,7 +63,11 @@ public final class PanelWatchdog {
     static final long TTS_HEAL_COOLDOWN_MS = 60_000L;
     /** TTS 桥启动预算：拉起后给 python import + 端口 bind 的窗口（期间失败不累计）。 */
     static final long TTS_STARTUP_WINDOW_MS = 20_000L;
+    /** 案6b③：同因连续拉起无效的告警轮数阈值（08:38 起空转 50 分钟教训——不再静默循环）。 */
+    static final int TTS_HEAL_ALARM_ROUNDS = 4;
     private static volatile int ttsFails = 0;
+    /** 案6b③：同因连续 heal 无效计数（桥恢复成功清零；达阈值转显性告警停自动重拉）。 */
+    private static volatile int ttsHealRounds = 0;
     private static volatile long lastTtsHealAt = 0;
 
     private static volatile Thread wd;
@@ -138,7 +143,7 @@ public final class PanelWatchdog {
                 switch (a) {
                     case RESET:
                         if (fails >= FAIL_THRESHOLD) {
-                            EngineLog.append(ctx, "[panel-wd] 3093 恢复应答（此前连续失败 "
+                            EngineLog.append(ctx, "[panel-wd] 3091 恢复应答（此前连续失败 "
                                     + fails + " 次，未达重启）");
                         }
                         fails = 0;
@@ -146,7 +151,7 @@ public final class PanelWatchdog {
                     case COUNT:
                         fails++;
                         if (fails == 1) {
-                            EngineLog.append(ctx, "[panel-wd] 3093 HTTP 探活失败 #1"
+                            EngineLog.append(ctx, "[panel-wd] 3091 HTTP 探活失败 #1"
                                     + "（进程存活=" + procAlive + "；TCP backlog 代答不计活，"
                                     + "复用 vc49 ② HTTP 口径）");
                         }
@@ -158,7 +163,7 @@ public final class PanelWatchdog {
                                 + "），跳过重启，计数保留");
                         break;
                     case RESTART:
-                        EngineLog.append(ctx, "[panel-wd] 判定面板挂起（3093 HTTP 连续 "
+                        EngineLog.append(ctx, "[panel-wd] 判定面板挂起（3091 HTTP 连续 "
                                 + (fails + 1) + " 次失败 × " + (INTERVAL_MS / 1000) + "s"
                                 + "，进程仍存活=lost-wakeup 形态）→ 重启面板 proot"
                                 + "（reapOrphanPanelProcs+startPanel）");
@@ -174,7 +179,7 @@ public final class PanelWatchdog {
         wd.setDaemon(true);
         wd.start();
         EngineLog.append(ctx, "[panel-wd] 看门狗启动（每 " + (INTERVAL_MS / 1000)
-                + "s 探 3093 HTTP，连续 " + FAIL_THRESHOLD + " 次失败且进程存活→重启面板 proot"
+                + "s 探 3091 HTTP，连续 " + FAIL_THRESHOLD + " 次失败且进程存活→重启面板 proot"
                 + "；vc85 ⑦ 副盯 TTS 桥 " + TTS_PORT + "，连续 " + TTS_FAIL_THRESHOLD
                 + " 次失败→触发 rootfs 拉起钩子）");
     }
@@ -196,7 +201,13 @@ public final class PanelWatchdog {
                 EngineLog.append(ctx, "[panel-wd] TTS 桥 " + TTS_PORT + " 恢复应答（此前连续失败 "
                         + ttsFails + " 次）");
             }
+            if (ttsHealRounds > 0) {
+                // 案6b③：显性告警解除（此前 N 轮拉起无效，桥活了自动重拉恢复常态）
+                EngineLog.append(ctx, "[panel-wd][告警解除] TTS 桥已恢复（此前 " + ttsHealRounds
+                        + " 轮拉起无效）——自动重拉恢复常态");
+            }
             ttsFails = 0;
+            ttsHealRounds = 0;
             return;
         }
         long now = System.currentTimeMillis();
@@ -211,12 +222,22 @@ public final class PanelWatchdog {
         if (ttsFails < TTS_FAIL_THRESHOLD) return;
         EngineLog.append(ctx, "[panel-wd] 判定 TTS 桥死（" + TTS_PORT + " 连续 " + ttsFails
                 + " 次失败 × " + (INTERVAL_MS / 1000) + "s）→ 触发 rootfs 拉起钩子"
-                + "（launcher.py _tts_bridge_bootstrap 语义：幂等，桥自身单实例守卫）");
+                + "（launcher.py _tts_heal_bridge 语义：诊断→清 stale→拉→实探）");
         boolean launched = triggerTtsHeal(ctx);
         lastTtsHealAt = System.currentTimeMillis();
         ttsFails = 0;
+        ttsHealRounds++;
         EngineLog.append(ctx, "[panel-wd] TTS 桥拉起钩子触发" + (launched ? "完成（20s 启动窗内"
                 + "失败不累计，下轮复探" : "失败（python/proot 不可用？下轮冷却后再试）"));
+        // 案6b③（08:38 起空转 50 分钟教训）：同因连续 heal 无效 → 显性告警态，不再
+        // 静默循环。告警=boot_log FAIL 级一行（面板/取证可见），真因看钩子日志尾
+        // （--tts-heal 现在实探回报+秒死 traceback 进 EngineLog）。桥恢复自动解除。
+        if (ttsHealRounds >= TTS_HEAL_ALARM_ROUNDS) {
+            BootLogFeed.fail("[panel-wd][告警] TTS 桥连续 " + ttsHealRounds
+                    + " 轮拉起无效（52123 仍不通）——停自动重拉转人工。真因看 EngineLog "
+                    + "[vc85⑦] 行 out= 尾，常见=缺依赖（pip 补 attrs/aiohttp）或脚本异常；"
+                    + "修复后桥恢复本告警自动解除");
+        }
     }
 
     /** TTS 桥 /health 真实 HTTP 探活（200=活；超时/拒连=死；复用 vc49 ②口径）。 */
@@ -362,8 +383,8 @@ public final class PanelWatchdog {
             killPanelProcs();
             File rootfs = EngineManager.rootfsDir(ctx); // vc53：复用权威 rootfs 路径（RuntimeExtractor 常量）
             boolean ok = EngineManager.startPanelForWatchdog(ctx, rootfs);
-            EngineLog.append(ctx, "[panel-wd] 面板重启 " + (ok ? "完成（3093 3s 探测 OK）"
-                    : "未确认（3093 不通；下一轮探活继续盯）"));
+            EngineLog.append(ctx, "[panel-wd] 面板重启 " + (ok ? "完成（3091 3s 探测 OK）"
+                    : "未确认（3091 不通；下一轮探活继续盯）"));
         } catch (Throwable t) {
             EngineLog.append(ctx, "[panel-wd] 面板重启异常: " + t.getClass().getSimpleName()
                     + (t.getMessage() == null ? "" : (": " + t.getMessage())));

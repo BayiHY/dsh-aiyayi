@@ -63,7 +63,11 @@ public final class PanelWatchdog {
     static final long TTS_HEAL_COOLDOWN_MS = 60_000L;
     /** TTS 桥启动预算：拉起后给 python import + 端口 bind 的窗口（期间失败不累计）。 */
     static final long TTS_STARTUP_WINDOW_MS = 20_000L;
+    /** 案6b③：同因连续拉起无效的告警轮数阈值（08:38 起空转 50 分钟教训——不再静默循环）。 */
+    static final int TTS_HEAL_ALARM_ROUNDS = 4;
     private static volatile int ttsFails = 0;
+    /** 案6b③：同因连续 heal 无效计数（桥恢复成功清零；达阈值转显性告警停自动重拉）。 */
+    private static volatile int ttsHealRounds = 0;
     private static volatile long lastTtsHealAt = 0;
 
     private static volatile Thread wd;
@@ -197,7 +201,13 @@ public final class PanelWatchdog {
                 EngineLog.append(ctx, "[panel-wd] TTS 桥 " + TTS_PORT + " 恢复应答（此前连续失败 "
                         + ttsFails + " 次）");
             }
+            if (ttsHealRounds > 0) {
+                // 案6b③：显性告警解除（此前 N 轮拉起无效，桥活了自动重拉恢复常态）
+                EngineLog.append(ctx, "[panel-wd][告警解除] TTS 桥已恢复（此前 " + ttsHealRounds
+                        + " 轮拉起无效）——自动重拉恢复常态");
+            }
             ttsFails = 0;
+            ttsHealRounds = 0;
             return;
         }
         long now = System.currentTimeMillis();
@@ -212,12 +222,22 @@ public final class PanelWatchdog {
         if (ttsFails < TTS_FAIL_THRESHOLD) return;
         EngineLog.append(ctx, "[panel-wd] 判定 TTS 桥死（" + TTS_PORT + " 连续 " + ttsFails
                 + " 次失败 × " + (INTERVAL_MS / 1000) + "s）→ 触发 rootfs 拉起钩子"
-                + "（launcher.py _tts_bridge_bootstrap 语义：幂等，桥自身单实例守卫）");
+                + "（launcher.py _tts_heal_bridge 语义：诊断→清 stale→拉→实探）");
         boolean launched = triggerTtsHeal(ctx);
         lastTtsHealAt = System.currentTimeMillis();
         ttsFails = 0;
+        ttsHealRounds++;
         EngineLog.append(ctx, "[panel-wd] TTS 桥拉起钩子触发" + (launched ? "完成（20s 启动窗内"
                 + "失败不累计，下轮复探" : "失败（python/proot 不可用？下轮冷却后再试）"));
+        // 案6b③（08:38 起空转 50 分钟教训）：同因连续 heal 无效 → 显性告警态，不再
+        // 静默循环。告警=boot_log FAIL 级一行（面板/取证可见），真因看钩子日志尾
+        // （--tts-heal 现在实探回报+秒死 traceback 进 EngineLog）。桥恢复自动解除。
+        if (ttsHealRounds >= TTS_HEAL_ALARM_ROUNDS) {
+            BootLogFeed.fail("[panel-wd][告警] TTS 桥连续 " + ttsHealRounds
+                    + " 轮拉起无效（52123 仍不通）——停自动重拉转人工。真因看 EngineLog "
+                    + "[vc85⑦] 行 out= 尾，常见=缺依赖（pip 补 attrs/aiohttp）或脚本异常；"
+                    + "修复后桥恢复本告警自动解除");
+        }
     }
 
     /** TTS 桥 /health 真实 HTTP 探活（200=活；超时/拒连=死；复用 vc49 ②口径）。 */
