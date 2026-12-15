@@ -419,7 +419,7 @@ element of manifest`。MainActivity.onCreate 第一行就 startForegroundService
 | zipalign 10.0.0 | `apt install zipalign` | |
 | dx（dalvik-exchange 10.0.0+r36-4） | `apt install dalvik-exchange` | /usr/lib/android-sdk/build-tools/debian/dx |
 | android.jar (api-33) | Sable/android-platforms，经 **ghfast.top** 镜像断点续传 | ghproxy.net 限速 ~23KB/s 超时；aliyun maven 无此包 |
-| 签名密钥 | keytool 自签：`tools/aiyayi-debug.keystore`，storepass/keypass=`aiyayi2026`，alias=`aiyayi` | 仅本工程用，与 DSH-Go 密钥无关 |
+| 签名密钥 | `/sdcard/1/dsh/secrets/aiyayi-selftest.keystore`（1FDCBADF 系正位；v0.4.47 起口令外部化=SELFTEST_KS_PASS 环境变量或 local.properties `ks.password`，构建机侧，绝不进源码/APK） | alias=`yiyiselftest`；vc61 教训=绝不自动生成 key |
 
 lib 依赖（全部 classes.jar 解包进编译 classpath，v0.2）：
 

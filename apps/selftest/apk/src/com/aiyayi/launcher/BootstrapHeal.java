@@ -71,6 +71,39 @@ final class BootstrapHeal {
         }
     }
 
+    /**
+     * 0.4.51 vc84（刀3c 配套）：查官方 npm registry 的 dsh-aiyayi latest 版本
+     * （插件线专用——latest 标签解析必须查官方源：npmmirror 元数据滞后会把
+     * latest 解析到旧版，12-15 1.31.1 旧版突进实弹案）。GET registry 元数据 JSON。
+     * 联网不通/响应异常返回 null——调用方按"不可达"处理（回落声明版参数）。
+     */
+    static String npmLatestVersionOfficial() {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection)
+                    new java.net.URL("https://registry.npmjs.org/dsh-aiyayi/latest")
+                            .openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(6000);
+            c.setRequestProperty("User-Agent", "aiyayi-selftest");
+            int code = c.getResponseCode();
+            if (code != 200) return null;
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(c.getInputStream(), "UTF-8"));
+            StringBuilder b = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) b.append(line);
+            r.close();
+            org.json.JSONObject j = new org.json.JSONObject(b.toString());
+            String v = j.optString("version", null);
+            return (v == null || v.isEmpty()) ? null : v;
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (c != null) try { c.disconnect(); } catch (Throwable ignore) {}
+        }
+    }
+
     /** profile 层 web 工程 package.json（守卫 pnpm install 的依赖正本）。 */
     static final String PROFILE_PKG = "root/.dsh-launch/profiles/web/package.json";
 
@@ -78,8 +111,10 @@ final class BootstrapHeal {
      * vc84 ②b：profile 依赖补写——web-t 实载实验实锤：cordis.patch.yml 的 insert 段
      * （dsh-aiyayi-client）只是声明，预设要真正出现，profile 依赖里必须有 dsh-aiyayi 包
      * （守卫 pnpm install 现场装；K20 案发现场=stripped 变体缺段+空 deps 双断链）。
-     * 盘上 package.json dependencies 缺 dsh-aiyayi 时补上（幂等；npm 语义=有值就装，
-     * 版本取 1.30.13=发布线现役定版）。
+     * 盘上 package.json dependencies 缺 dsh-aiyayi 时补上（幂等；npm 语义=有值就装）。
+     * 0.4.51 vc84 刀3b（案G 声明去钉版）：声明写 latest 活水——钉版会把守卫链锁死在
+     * 写死版本（npm 上发新版它不知道，12-15 1.31.1 旧版突进实弹案）；r1 包内声明
+     * 同为 latest，口径一致。
      *
      * @return 补写说明；null=无需补写
      */
@@ -95,7 +130,7 @@ final class BootstrapHeal {
                 deps = new org.json.JSONObject();
                 j.put("dependencies", deps);
             }
-            deps.put("dsh-aiyayi", "1.30.13");
+            deps.put("dsh-aiyayi", "latest");
             // bundles 同步登记（dsh.profile.bundles 数组；已含则跳过）
             org.json.JSONObject dshObj = j.optJSONObject("dsh");
             if (dshObj != null) {
@@ -112,7 +147,7 @@ final class BootstrapHeal {
             }
             java.nio.file.Files.write(pkg.toPath(),
                     j.toString(2).getBytes("UTF-8"));
-            return "dependencies.dsh-aiyayi=1.30.13 已补写（守卫链现场装）";
+            return "dependencies.dsh-aiyayi=latest 已补写（守卫链现场装）";
         } catch (Throwable t) {
             return "依赖补写异常 " + t.getClass().getSimpleName() + ": " + t.getMessage();
         }

@@ -373,7 +373,16 @@ public final class RuntimeExtractor {
         if (target.exists()) {
             // 旧 rootfs 保留为 rootfs.old（home.carry 语义：下次成功启动后由用户清理）
             if (oldDir.exists()) rmrf(oldDir);
-            target.renameTo(oldDir);
+            // vc82 刀③：让位 rename 必查返回值——失败（典型=残留 proot/引擎握着 rootfs
+            // 文件句柄，errno 语义 EBUSY；或目录非空 ENOTEMPTY）若静默放过，target 仍在位，
+            // 下行 staging→target 的 rename 因"目标非空目录不可替换"假抛 staging 失败，
+            // 真死因（旧环境让位失败）被吞。此处显式抛带 errno 语义的异常把真话递上去；
+            // staging 与 marker 保留，续传锚仍在，重试时逐条对尺跳过不重解。
+            if (!target.renameTo(oldDir)) {
+                throw new Exception("旧环境让位失败（" + target + " -> " + oldDir
+                        + "）：rename 返回 false——可能有进程占用 rootfs（errno 语义 EBUSY/ENOTEMPTY），"
+                        + "杀残留 proot/引擎后重试；旧环境未动，rootfs.old 可回滚");
+            }
         }
         if (!staging.renameTo(target)) {
             throw new Exception("staging rename 失败：" + staging + " -> " + target);
@@ -428,6 +437,18 @@ public final class RuntimeExtractor {
                 : new org.json.JSONObject(dsh.manifestJson).optJSONObject("jniLibs");
         String ownLib = null;
         try { ownLib = AppCtx.get().getApplicationInfo().nativeLibraryDir; } catch (Exception ignore) {}
+        // vc82 刀④（韧性兜底）：AppCtx 未注入/异常时反射 ActivityThread.currentApplication()
+        // 取进程级 Application——四件套已打进自家 APK（vc82 起），兜底 Context 与主源同指
+        // 装包解出的 nativeLibraryDir，主源异常时导入不至于因取不到库而失败。两路皆空=真
+        // 取不到（进程早衰），落到既有"四件套取不到"报错，真话上屏。
+        if (ownLib == null || ownLib.isEmpty()) {
+            try {
+                Object c = Class.forName("android.app.ActivityThread")
+                        .getDeclaredMethod("currentApplication").invoke(null);
+                if (c instanceof android.content.Context)
+                    ownLib = ((android.content.Context) c).getApplicationInfo().nativeLibraryDir;
+            } catch (Throwable ignore2) {}
+        }
         for (int i = 0; i < sos.length; i++) {
             String so = sos[i];
             String want = (jni != null && jni.optJSONObject(so) != null)

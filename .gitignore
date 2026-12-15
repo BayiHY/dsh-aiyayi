@@ -10,3 +10,6 @@ dev-ledger/
 *.tgz
 DEPLOY.md.bak-*
 build-mat/
+
+local.properties
+*.bak-*
