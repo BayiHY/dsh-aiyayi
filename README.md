@@ -1,5 +1,7 @@
 # 阿依娅伊（aiyayi）
 
+[![npm version](https://img.shields.io/npm/v/dsh-aiyayi.svg)](https://www.npmjs.com/package/dsh-aiyayi)
+
 一个装在 DSH 里的**对话伙伴 preset**：有独立人格、有自己长期的记忆、说话像人；她本人只负责聊天和拿主意，动手的活全部派给子智能体（自建"小伙伴"全量预设，还能往下派"检索员"），纯查资料的活直接派轻量的检索员（能解析 Office/PDF 文档，小伙伴侧自动收到检索员的失败断因）。三个委派通道底层是同一个子智能体工具，工具名只是派发通道；角色名以预设为准：subagent 工具 → worker（小伙伴）、retriever → 检索员、bag → 百宝袋。"小伙伴"的标准名是 worker。**1.16.0 起本体会话不挂 `aiyayi-toolkit`、不注册任何工具箱工具**（工具执行尤其异步回执会以〔工具结果〕冒充用户消息、挤占陪伴/记忆/协调职责）：本体只通过派活调度工具——造工具派小伙伴、调工具用百宝袋；小伙伴（worker）持有 `aiyayi-toolkit` 直接调清单工具（用/验/造/注册），百宝袋（bag）持有并调度整箱清单工具、照单执行、依赖自然成链、逐任务流式回执、不做判断不发挥。记忆管理（remember/memory_organize/recall/precompact）走独立插件、本体亲手做，不受工具禁用影响。
 
 > 文中「坑 #N」均指 [更新日志（CHANGELOG.md）](./CHANGELOG.md)「已知坑」清单的编号。
