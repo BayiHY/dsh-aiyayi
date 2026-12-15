@@ -1,6 +1,6 @@
 {
   "name": "dsh-aiyayi",
-  "version": "1.32.0",
+  "version": "1.32.1",
   "license": "MIT",
   "author": "巴依浩爷 (bayihy)",
   "keywords": [
@@ -58,7 +58,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=18",
+    "dsh": ">=0.2.0"
   },
   "dsh": {
     "bundle": {
@@ -75,7 +76,12 @@
     "type": "git",
     "url": "git+https://github.com/bayihy/dsh-aiyayi.git"
   },
-  "dependencies": {
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5"
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5 || >=0.3.0-alpha.1 <0.4.0",
+    "@deepseek-ai/dsh-settings": "^0.1.0-rc.7 || ^0.1.1-rc.2 || ^0.1.2-alpha.2 || ^0.2.0-rc.1 || ^0.2.1-alpha.3 || ^0.2.1-rc.1 || ^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-alpha.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": { "optional": true },
+    "@deepseek-ai/dsh-settings": { "optional": true }
   }
 }
