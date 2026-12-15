@@ -36,4 +36,28 @@
 - 旁证：`package-lock.json` 内 version 仍为 `1.30.2`（bump 前就与 package.json 1.30.11 不一致，属既有漂移，本轮不在简报范围、未动，留报 lead）。
 - bump 后复跑 `node --test test/memory-*.test.mjs`：仍 **66 / 65 pass / 1 fail**，唯一失败同为 memory-baks-refgate（既有），零新增回归。
 
-## 步骤 4+ · 待执行
+## 步骤 4 · 暂存与提交（10:59-11:00）
+精确暂存（`git add` 逐文件，**未 git add .**）：lib/index.js、test/memory-batch-tools.test.mjs、test/memory-checkdocs-judged.test.mjs、test/memory-read-tail.test.mjs、package.json、CHANGELOG.md；`git add -f dev-ledger/memtool-opt/`（该目录被 .gitignore:9 忽略，按简报要求作为举证强制加入）。四个既有 `.bak` 未加。
+- staged: 15 files changed, 25142 insertions(+), 18 deletions(-)
+- commit message：`1.30.12：memory_organize 三项优化（triage 强弱档 / check-docs 单条裁决 / read tail）`（中文，含 5 行正文说明）
+- commit exit=0；新 HEAD = `62c9ebf1a8a13d55012e14e118e9f422f485cee1`；`git log -1 --oneline` = `62c9ebf 1.30.12：memory_organize 三项优化（triage 强弱档 / check-docs 单条裁决 / read tail）`
+
+## 步骤 5 · 推送（11:00）
+推送前 `git rev-list --left-right --count <remote>/main...HEAD` 四端全为 `0 1`（纯快进，无冲突）。设 `GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`、`GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new'`。
+- `git push origin main`：exit=0，`b4abe50..62c9ebf main -> main`（gitcode 钩子 PASSED）
+- `git push gitcode main`：exit=0，`Everything up-to-date`（与 origin 同 URL，origin 已推）
+- `git push gitee main`：exit=0，`b4abe50..62c9ebf main -> main`
+- `git push github main`：exit=0，`b4abe50..62c9ebf main -> main`（SSH）
+
+## 步骤 6 · ls-remote 核验（11:00）
+四远端 `git ls-remote <remote> refs/heads/main` 全部 exit=0，tip 全为 `62c9ebf1a8a13d55012e14e118e9f422f485cee1`，与本地 HEAD 一致：origin / gitcode / gitee / github 全齐平。
+
+## 遗留事项（不改，报 lead）
+1. `package-lock.json` 内 version 仍是 `1.30.2`（bump 前就与 package.json 1.30.11 不一致，既有漂移；本轮按简报只改 package.json + CHANGELOG，未动 lock）。
+2. 测试既有失败 `memory-baks-refgate.test.mjs`（Windows 路径分隔符 `memories\\日记.md` vs `memories/日记.md`），与本轮三条无关，未改。
+3. 本仓为 shallow clone（`.git/shallow` = f428513…），不影响本轮提交/推送。
+4. 未重启引擎（遵守重启纪律，由 lead 另行择机）；lib 改动需重启后生效。
+5. 主仓 index 原缺失，本轮用 `git read-tree HEAD` 从 HEAD 重建（只写 .git/index，不碰工作树），不是 reset/checkout；未碰 objects/refs 下任何文件。
+
+## 收尾
+执行完毕，全程未 reset/checkout/clean/force push，未碰 objects/refs，未重启引擎。
