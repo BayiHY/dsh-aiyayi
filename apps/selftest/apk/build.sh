@@ -40,15 +40,24 @@ else
   echo "[WARN] 无 $R8JAR，回退 dx（libadb lambda 不 desugar，调 libadb 会 NoSuchMethodError）"
 fi
 
-KS="$PROJ/tools/selftest-debug.keystore"
-[ -f "$KS" ] || {
-  echo "[i] 生成自测版专用 keystore（与面板 aiyayi 密钥无关）"
-  mkdir -p "$PROJ/tools"
-  keytool -genkeypair -keystore "$KS" -alias yiyiselftest \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass yiyiselftest2026 -keypass yiyiselftest2026 \
-    -dname "CN=yiyi-selftest-panel, OU=aiyayi, O=aiyayi, C=CN"
-}
+# selftest-v0.4.47：签名凭证正位=/sdcard/1/dsh/secrets/aiyayi-selftest.keystore
+# （1FDCBADF 系，12-07 报告三方对尺=tools 副本同字节；口令链=SELFTEST_KS_PASS
+# 环境变量 → local.properties（构建机侧，绝不进 APK assets/源码/git），缺省停报——
+# vc61 教训（launcher 线）=自动生成 key 装机必炸"签名不同"。）
+KS="${SELFTEST_KS:-/sdcard/1/dsh/secrets/aiyayi-selftest.keystore}"
+KS_ALIAS="${SELFTEST_KS_ALIAS:-yiyiselftest}"
+KS_PASS="${SELFTEST_KS_PASS:-}"
+if [ -z "$KS_PASS" ] && [ -f "$PROJ/local.properties" ]; then
+  KS_PASS=$(grep -oP '^ks\.password=\K.*' "$PROJ/local.properties" | head -1)
+fi
+if [ -z "$KS_PASS" ]; then
+  echo "[FATAL] 签名口令不可得：设 SELFTEST_KS_PASS 环境变量，或写 $PROJ/local.properties（ks.password=…，构建机侧文件，勿入 git）" >&2
+  exit 1
+fi
+if [ ! -f "$KS" ]; then
+  echo "[FATAL] 签名钥不存在：$KS（v0.4.47 起默认指 /sdcard/1/dsh/secrets/ 正位；缺钥停报，绝不自动生成——自动生成的 key 装机必炸'签名不同'，vc61 教训）" >&2
+  exit 1
+fi
 
 # ---- 变体校验（manifest 已参数化为 selftest 值；panel 出口=发布时手工改回，此处只校验）----
 PKG=$(grep -o 'android:package="[^"]*"\|package="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
@@ -217,8 +226,8 @@ echo "[ok] zipalign"
 # ---- 7. 签名 ----
 VERSION=$(grep -o 'android:versionName="[^"]*"' "$PROJ/AndroidManifest.xml" | head -1 | sed 's/.*="\([^"]*\)"/\1/')
 OUT="$BUILD/${VARIANT}-$VERSION.apk"
-apksigner sign --ks "$KS" --ks-key-alias yiyiselftest \
-  --ks-pass pass:yiyiselftest2026 --key-pass pass:yiyiselftest2026 \
+apksigner sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out "$OUT" "$BUILD/aligned.apk" 2>&1
 echo "[ok] sign -> $OUT"
 

@@ -20,6 +20,15 @@ import java.net.URL;
  *     不嵌任何 token（对外发布物零凭据红线）；私有化后需另走 token 方案（未定案项）。
  *   - .sha256 校验件缺失=拒绝下载（校验锚点必须有，绝不跳过校验落盘）。
  *   - sha 不匹配=删 .part 重来，绝不把未验证数据换入正式位。
+ * vc108（2026-12-15）：API 全灭 HTML 兜底层。深夜实测（K20 fresh 首启）：gitee API 403
+ * （IP 级限流，连无关 repo 的 API 也 403）+ gitcode API 429（共享账号小时配额）→ API 全灭，
+ * 但 gitee releases HTML 页与 CDN 资产直链全 200（限流只打 API 层）。query() 升四层链：
+ *   ① gitee API（原逻辑）→ ② gitcode API（案M，原逻辑）→
+ *   ③ releases HTML 轻解析（正则提取 download 链里的 tag+资产名，防御性：解析不了=明确报错降级）
+ *   → ④ 已知 tag 直链探测（KNOWN_TAGS 候选组，最后兜底；资产名/tag 发新版时维护）。
+ * 降级链真话：各层失败原因顺序拼进 error（成功走兜底层时 error 也带降级链，供上屏）；
+ * source 标记命中层（gitee/gitcode/gitee-html/gitee-tag）。下载与校验口径零改动
+ * （sha256 全文件校验、Range 断点续传、200 从头下兜底全照旧）。
  */
 public final class GiteeSource {
 
@@ -41,7 +50,8 @@ public final class GiteeSource {
         public long size;
     }
 
-    /** 查询结果：ok=true 且 asset=null → 双源均未开通（无资产，真话）；ok=false → 双源查询失败。 */
+    /** 查询结果：ok=true 且 asset=null → 全部各层均无资产（真话）；ok=false → 全层失败，
+     *  error 含逐层死因降级链（四层：gitee API→gitcode API→HTML→已知 tag）。 */
     public static final class QueryResult {
         public boolean ok;
         public String error = "";
@@ -52,18 +62,175 @@ public final class GiteeSource {
     public static final String HOST_PRIMARY = "https://gitee.com";     // 案M：源 1 gitee（首选）
     public static final String HOST_FAILOVER = "https://gitcode.com";  // 案M：源 2 gitcode（OBS 两段式实锤 20261214：API 同构 v5，asset browser_download_url 直连可用）
 
-    /** 查询最新含 rootfs 资产的 release（扫最近 5 个，匿名）——案M 双源容灾：
-     *  源 1 gitee 查询失败/无资产 → 源 2 gitcode（API 同构）。结果带 source 字段
-     *  供上层上屏"当前源"（真话原则）。 */
+    /** vc108 HTML 兜底层：releases 列表页（API 限流时不限，实测 200；2026-12-15 深夜）。 */
+    public static final String RELEASES_PAGE_URL =
+            HOST_PRIMARY + "/" + OWNER + "/" + REPO + "/releases";
+    /** vc108 直链模板：gitee 网页资产下载链（HTML 页实勘形态，实测 200 不受 API 限流影响）。 */
+    public static final String DOWNLOAD_URL_FMT =
+            HOST_PRIMARY + "/" + OWNER + "/" + REPO + "/releases/download/%s/%s";
+    /** vc108 第④层：已知 tag|资产名 维护表（发新版 rootfs 时追加一行；全部试败=真报错）。
+     *  资产名带日期无法从 tag 推断，必须随发版维护；HEAD 探测 200 才采用，绝不装假资产。 */
+    static final String[] KNOWN_TAGS = { "base-r3|rootfs-base-20261214-r3.tar.xz" };
+    /** vc108 .sha256 伴随件名构造（HTML/直链两路同法：资产名+".sha256"）。 */
+    static String shaName(String assetName) { return assetName + ".sha256"; }
+
+    /** 查询最新含 rootfs 资产的 release（匿名）——案M 双源容灾 + vc108 四层兜底链：
+     *  层① gitee API → 层② gitcode API（API 同构）→ 层③ gitee releases HTML 轻解析 →
+     *  层④ 已知 tag 直链探测。上层（MainActivity）拿到的仍是 QueryResult/Asset，
+     *  调用点零改动；结果带 source 字段供上层上屏"当前源"（真话原则）；走兜底层时
+     *  error 保留前面各层失败原因串（不静默，供上屏降级链）。 */
     public static QueryResult query() {
+        // 层① + 层②：现有 API 双源（原逻辑不动）
         QueryResult q = queryFrom(HOST_PRIMARY, "gitee");
         if (!q.ok || q.asset == null) {
             QueryResult q2 = queryFrom(HOST_FAILOVER, "gitcode");
             if (q2.ok && q2.asset != null) return q2; // 源 2 接管
-            if (q.ok) return q; // 双源都无资产：保留源 1 的"未开通"真话
-            q.error = q.error + " | 源2(gitcode): " + q2.error;
+            String apiErr = q.ok
+                    ? ("API 双源无资产（源1 gitee 无 rootfs 资产 | 源2 gitcode: "
+                       + (q2.ok ? "无 rootfs 资产" : q2.error) + "）")
+                    : ("API 双源不可达（源1 gitee: " + q.error
+                       + " | 源2 gitcode: " + (q2.ok ? "无资产" : q2.error) + "）");
+            // 层③：releases HTML 轻解析（API 限流时页面仍 200——2026-12-15 深夜实测兜底场）
+            QueryResult qh = queryFromReleasesHtml();
+            if (qh.ok && qh.asset != null) {
+                qh.error = apiErr + " → HTML 兜底层接管"; // 降级链真话：前两层为何降级
+                return qh;
+            }
+            String htmlErr = qh.ok ? "HTML 页无 rootfs 资产" : qh.error;
+            // 层④：已知 tag 直链探测（HTML 也败的最后兜底）
+            QueryResult qt = queryFromKnownTags();
+            if (qt.ok && qt.asset != null) {
+                qt.error = apiErr + " → HTML 兜底失败（" + htmlErr + "）→ 已知 tag 直链接管";
+                return qt;
+            }
+            // 全灭：给结论带全链真话（各层死因顺序），不静默
+            QueryResult fail = new QueryResult();
+            fail.ok = false;
+            fail.error = apiErr + " | HTML 兜底: " + htmlErr
+                    + " | 已知 tag 直链: " + (qt.ok ? "候选 tag 无资产" : qt.error)
+                    + "——请检查网络或手动放置 base 包";
+            return fail;
         }
         return q;
+    }
+
+    /** vc108 HTML 资产下载链提取正则：/releases/download/&lt;tag&gt;/&lt;资产名&gt;
+     *  （2026-12-15 gitee releases 页实勘形态；tag 名 [^"/]+，资产名 [^"/?#]+）。
+     *  第一组=tag、第二组=文件名。 */
+    private static final java.util.regex.Pattern DL_HREF_RE =
+            java.util.regex.Pattern.compile(
+                    "/" + OWNER + "/" + REPO + "/releases/download/([^\"/]+)/([^\"/?#]+)",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /** vc108 层③：releases HTML 轻解析——正则提取页面上资产 download 链拿 tag+资产名，
+     *  构造确定性直链（.sha256 同法）。防御性：页面结构变了/没有匹配资产=明确报错，
+     *  绝不崩、绝不静默。选组口径=优先带 .sha256 伴随件链接的 tag（佐证资产三件套齐全）；
+     *  伴随件未出现在页面也选（sha256Url 按同构直链构造，fetchSha256 时真验证，
+     *  404 会被下载链按校验锚点缺失真报错——不装假锚点）。 */
+    private static QueryResult queryFromReleasesHtml() {
+        QueryResult q = new QueryResult();
+        q.source = "gitee-html";
+        try {
+            String html = httpGetText(RELEASES_PAGE_URL, 15_000);
+            if (html == null || html.length() < 200) {
+                q.error = "HTML 页异常（" + (html == null ? "null" : html.length() + "B") + "）";
+                return q;
+            }
+            java.util.LinkedHashMap<String, String> byTag =
+                    new java.util.LinkedHashMap<>();  // tag → 首个匹配资产名（页序=最新序）
+            java.util.HashSet<String> pageNames = new java.util.HashSet<>(); // 页面出现过的文件名
+            java.util.regex.Matcher m = DL_HREF_RE.matcher(html);
+            while (m.find()) {
+                String tag = m.group(1);
+                String name = m.group(2);
+                pageNames.add(name); // 伴随件（.sha256/.manifest.json）也记——三件套齐全判据要用
+                if (!ASSET_RE.matcher(name).find()) continue; // 主资产只认 rootfs 资产
+                if (!byTag.containsKey(tag)) byTag.put(tag, name);
+            }
+            if (byTag.isEmpty()) {
+                q.error = "HTML 解析成功但无 rootfs-base-*/aiyayi-rootfs-* 资产链接"
+                        + "（页面结构或资产变动）";
+                return q;
+            }
+            String pickTag = null, pickName = null;
+            for (java.util.Map.Entry<String, String> e : byTag.entrySet()) {
+                if (pickTag == null) { pickTag = e.getKey(); pickName = e.getValue(); }
+                if (pageNames.contains(shaName(e.getValue()))) { // 优先三件套齐全的组
+                    pickTag = e.getKey(); pickName = e.getValue(); break;
+                }
+            }
+            q.ok = true;
+            q.asset = buildAsset(pickTag, pickName);
+            if (!pageNames.contains(shaName(pickName))) {
+                q.error = "HTML 层：.sha256 伴随件未在页面出现，已按同构直链构造"
+                        + "（fetchSha256 时真验证，404 按红线拒下载）";
+            }
+            return q;
+        } catch (Exception e) {
+            q.error = "HTML 兜底解析失败 " + e.getClass().getSimpleName() + ": "
+                    + (e.getMessage() == null ? "" : e.getMessage());
+            return q;
+        }
+    }
+
+    /** vc108 层④：已知 tag 直链探测——KNOWN_TAGS 逐条（tag|资产名）HEAD 探测 tar 资产，
+     *  200 即命中。纯构造（确定性 URL），无 HTML 依赖；逐条失败原因收集进最终 error（不静默）。 */
+    private static QueryResult queryFromKnownTags() {
+        StringBuilder errs = new StringBuilder();
+        for (String spec : KNOWN_TAGS) {
+            int sep = spec.indexOf('|');
+            String tag = sep > 0 ? spec.substring(0, sep) : spec;
+            String assetName = sep > 0 ? spec.substring(sep + 1) : null;
+            try {
+                Asset as = buildAsset(tag, assetName);
+                // 探测 tar 主件：HEAD 只看响应码+Content-Length（72MB 大件不能 GET 整件）
+                java.net.HttpURLConnection c =
+                        (java.net.HttpURLConnection) new java.net.URL(as.url).openConnection();
+                c.setRequestMethod("HEAD");
+                c.setConnectTimeout(15_000);
+                c.setReadTimeout(15_000);
+                c.setRequestProperty("User-Agent", "aiyayi-launcher-vc108");
+                int code = c.getResponseCode();
+                long len = c.getContentLengthLong();
+                c.disconnect();
+                if (code == 200) {
+                    QueryResult q = new QueryResult();
+                    q.ok = true;
+                    q.source = "gitee-tag";
+                    q.asset = as;
+                    q.asset.size = len > 0 ? len : 0;
+                    return q;
+                }
+                if (errs.length() > 0) errs.append("；");
+                errs.append(tag).append("→HTTP ").append(code);
+            } catch (Exception e) {
+                if (errs.length() > 0) errs.append("；");
+                errs.append(tag).append("→").append(e.getClass().getSimpleName())
+                        .append(": ").append(e.getMessage() == null ? "" : e.getMessage());
+            }
+        }
+        QueryResult fail = new QueryResult();
+        fail.ok = false;
+        fail.source = "gitee-tag";
+        fail.error = errs.length() > 0 ? errs.toString() : "候选 tag 表为空";
+        return fail;
+    }
+
+    /** vc108 直链资产构造：tag+资产名 → DOWNLOAD_URL_FMT（gitee 网页 download 链同构）。
+     *  资产名/版本对齐 ASSET_RE 双命名口径；.sha256 伴随件=资产名+".sha256" 同法构造。 */
+    private static Asset buildAsset(String tag, String assetName) throws Exception {
+        if (assetName == null || assetName.isEmpty()) {
+            // 层④表条目没带资产名：无推断依据（资产名带日期不可从 tag 推）——明确报错不猜
+            throw new Exception("KNOWN_TAGS 条目缺资产名（格式 tag|资产名）：" + tag);
+        }
+        java.util.regex.Matcher m = ASSET_RE.matcher(assetName);
+        if (!m.find()) throw new Exception("构造资产名不过 ASSET_RE：" + assetName);
+        Asset as = new Asset();
+        as.version = m.group(1) != null ? m.group(1) : m.group(2);
+        as.name = assetName;
+        as.url = String.format(DOWNLOAD_URL_FMT, tag, assetName);
+        as.sha256Url = String.format(DOWNLOAD_URL_FMT, tag, shaName(assetName));
+        return as;
     }
 
     /** 单源查询（query 的双源容灾分身；host=gitee.com/gitcode.com 同 API 形态）。 */

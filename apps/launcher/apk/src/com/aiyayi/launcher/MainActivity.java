@@ -1001,15 +1001,16 @@ public class MainActivity extends Activity {
                 final String upVersion, upApkVer;
                 {
                     GiteeSource.QueryResult q = GiteeSource.query();
-                    if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
+                    if (!q.ok) throw new Exception("release 查询失败：" + q.error);
                     if (q.asset == null) throw new Exception(
-                            "整包升级源未开通（gitee Release 无 rootfs-base-*/aiyayi-rootfs-*.tar.xz 资产）——请手动放置或稍后重试");
+                            "整包升级源未开通（线上 Release 无 rootfs-base-*/aiyayi-rootfs-*.tar.xz 资产）——请手动放置或稍后重试");
                     if (q.asset.sha256Url == null) throw new Exception(
                             "资产缺 .sha256 校验件——拒绝下载（校验锚点必须）");
                     upVersion = q.asset.version;
-                    upApkVer = "gitee:" + q.asset.name;
-                    BootLogFeed.log("INFO", "[env-upgrade] gitee 资产 v" + q.asset.version
-                            + "（" + (q.asset.size >> 20) + " MB，sha256 校验件在）");
+                    upApkVer = q.source + ":" + q.asset.name;
+                    BootLogFeed.log("INFO", "[env-upgrade] release 资产 v" + q.asset.version
+                            + "（源=" + q.source + (q.asset.size > 0 ? "，" + (q.asset.size >> 20) + " MB" : "")
+                            + "，sha256 校验件在）");
                 }
                 String local = RuntimeExtractor.installedVersion(getFilesDir());
                 int cmp = compareAssetVersions(local, upVersion); // 自测口径：对比核同源
@@ -1042,7 +1043,8 @@ public class MainActivity extends Activity {
                 // ③a gitee 通道（案I：恒主线）：下载（断点续传）→ sha256 → bootstrapFromFile
                 GiteeSource.QueryResult q2 = GiteeSource.query(); // 下载前重查（拿最新 url/size）
                 if (!q2.ok || q2.asset == null || q2.asset.sha256Url == null) {
-                    throw new Exception("gitee 资产重查失败/缺校验件：" + (q2.ok ? "资产消失" : q2.error));
+                    throw new Exception("资产重查失败/缺校验件（源=" + q2.source + "）："
+                            + (q2.ok ? "资产消失" : q2.error));
                 }
                 BootLogFeed.log("INFO", "[env-upgrade] 下载 " + q2.asset.name
                         + "（" + (q2.asset.size >> 20) + " MB，断点续传）");
@@ -1953,14 +1955,19 @@ public class MainActivity extends Activity {
                              // listFiles null=UNKNOWN 态，:2221 渲染分支裸调 tar.getName() 炸）
         new Thread(new Runnable() { @Override public void run() {
             final LocalPackSource src = scanLocalPack();
-            // vc77：无本地包时探一次线上源可用性（只 query 不下载，给「下载」按钮定显隐）
+            // vc77：无本地包时探一次线上源可用性（只 query 不下载，给「下载」按钮定显隐）。
+            // vc108：q.error 在走兜底层/全灭时都带降级链死因（API 双源→HTML→已知 tag），
+            // final 捕获给上屏（fresh 全灭时死因跟着真话一起出去，不静默）。
             boolean online = false;
+            String onlineNote = "";
             if (src == null) {
                 GiteeSource.QueryResult q = GiteeSource.query();
                 online = q.ok && q.asset != null
                         && q.asset.sha256Url != null && !q.asset.sha256Url.isEmpty();
+                onlineNote = q.error == null ? "" : q.error;
             }
             final boolean onlineFinal = online;
+            final String onlineNoteFinal = onlineNote;
             runOnUiThread(new Runnable() { @Override public void run() {
                 if (localPackBtn == null) return;
                 // 案K（vc93，李浩 14:36"首启全自动获取 base"）：fresh 态（无已导环境）编排
@@ -1986,10 +1993,11 @@ public class MainActivity extends Activity {
                     localPackBtn.setText("② 从本地环境包导入…（未找到包）");
                     showBasePackGuide(onlineFinal);
                     if (freshAuto && onlineFinal) {
-                        setBootStatus("fresh 环境——自动下载 base 环境包（gitee→gitcode 双源容灾）…", false);
+                        setBootStatus("fresh 环境——自动下载 base 环境包（四层容灾：gitee API→gitcode API→HTML→已知 tag）…", false);
                         runBasePackDownload(new File(BASE_PACK_DIR));
                     } else if (freshAuto) {
-                        setBootStatus("fresh 环境——双源不可达，等待手动放置或网络恢复（点「刷新」重试）…", true);
+                        setBootStatus("fresh 环境——四层源全不可达（" + onlineNoteFinal
+                                + "）——等待手动放置或网络恢复（点「刷新」重试）…", true);
                     }
                 } else {
                     if (src.tar == null) return; // 案U①：UNKNOWN 态不进自动链（同 :2221 判空）
@@ -2100,14 +2108,16 @@ public class MainActivity extends Activity {
      *  → manifest 落位 → 案H② 自动进导入链。网络类失败抛出由重试循环接。 */
     private void doBaseDownload(final File dir) throws Exception {
         GiteeSource.QueryResult q = GiteeSource.query();
-        if (!q.ok) throw new Exception("双源查询失败：" + q.error
-                + "（源 1 gitee → 源 2 gitcode 均不可达）");
-        if (q.asset == null) throw new Exception("双源无 rootfs-base-*/aiyayi-rootfs-* 资产（Release 未上架）");
+        if (!q.ok) throw new Exception("四层源全不可达：" + q.error);
+        if (q.asset == null) throw new Exception("四层源均无 rootfs-base-*/aiyayi-rootfs-* 资产"
+                + (q.error == null || q.error.isEmpty() ? "（Release 未上架）" : "：" + q.error));
         if (q.asset.sha256Url == null || q.asset.sha256Url.isEmpty())
             throw new Exception("资产缺同名 .sha256 校验件——按红线拒绝下载");
         String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
         BootLogFeed.log("INFO", "[base] 资产 " + q.asset.name + "（源=" + q.source
-                + "）sha256=" + wantSha.substring(0, 16) + "…");
+                + "）sha256=" + wantSha.substring(0, 16) + "…"
+                + (q.error != null && !q.error.isEmpty()
+                        ? "〔降级链：" + q.error + "〕" : ""));
         final File tar = new File(dir, q.asset.name);
         final long[] lastDone = {0};
         final long[] lastT = {System.currentTimeMillis()};

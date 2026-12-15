@@ -1711,6 +1711,57 @@ public final class EngineManager {
     // 时间窗是全链互斥的粗护栏（升级时本就不该并发拉起，UI 侧另有 envUpgrading 挡）。
     static volatile long UPGRADE_PAUSE_UNTIL = 0L;   // >0=窗口内（epoch ms），0=常态
 
+    /** 案G③（0.4.51 vc84 生产壳 EngineManager.alignDshAiyayi 同款移植）：导入收尾段
+     *  插件对齐——dsh-aiyayi 落后即升（升级链已带最新插件时幂等跳过）；失败不挡导入
+     *  成功路径（返回状态串，调用方落 boot-log）。全程日志真话：npm 退出码（rc）+
+     *  装后 package.json 实读回读，不信 npm 退出码当成功。
+     *  registry 口径（李浩 12-15 定）：插件线一律官方 npm registry，显式 --registry
+     *  覆盖 proot 环境 pnpm_config_registry（npmmirror）。
+     *  target 取值（案G 口径）：官方源探 dsh-aiyayi latest 优先 → 失败回落声明版
+     *  （传入 latest=引擎线 npmmirror latest，同版本线近似）→ 双缺=离线跳过。 */
+    public static String alignDshAiyayi(Context ctx, File rootfs, String latest) {
+        try {
+            String target = BootstrapHeal.npmLatestVersionOfficial();
+            if (target == null || target.isEmpty()) target = latest; // 声明版回落
+            if (target == null || target.isEmpty()) {
+                BootLogFeed.log("INFO", "[案G] 插件对齐跳过（官方源与声明版均不可达=离线）");
+                return "离线跳过";
+            }
+            File pkg = new File(rootfs,
+                    "root/.dsh-launch/profiles/web/node_modules/dsh-aiyayi/package.json");
+            String local = null;
+            try {
+                org.json.JSONObject j = new org.json.JSONObject(new String(
+                        java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+                local = j.optString("version", null);
+            } catch (Exception ignore) {}
+            boolean need = (local == null)
+                    || MainActivity.compareNpmVersions(local, target) == -1;
+            if (!need) return "已是latest(" + local + ")";
+            BootLogFeed.stage("[案G] dsh-aiyayi 落后即升（盘上=" + (local == null ? "缺" : local)
+                    + " / 目标=" + target + "，官方源）");
+            ProotResult r = runInProot(ctx,
+                    "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@" + target
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund 2>&1",
+                    300_000);
+            String got = null;
+            try {
+                org.json.JSONObject j2 = new org.json.JSONObject(new String(
+                        java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
+                got = j2.optString("version", null);
+            } catch (Exception ignore) {}
+            EngineLog.append(ctx, "[案G] 插件对齐 npm_rc=" + (r.timedOut ? "超时(300s中止)"
+                            : String.valueOf(r.exitCode))
+                    + " 装后回读=" + (got == null ? "失败(守卫链兜底)" : got)
+                    + " expect=" + target);
+            BootLogFeed.ok("[案G] dsh-aiyayi 对齐完成 → " + (got == null ? "校验失败(守卫链兜底)" : got));
+            return "升→" + (got == null ? "失败(兜底)" : got);
+        } catch (Throwable t) {
+            BootLogFeed.fail("[案G] dsh-aiyayi 对齐异常（不挡拉起）：" + t.getMessage());
+            return "异常(不挡)";
+        }
+    }
+
     public static void upgradeEngineNpm(Context ctx, File rootfs, String target) throws Exception {
         File engineDir = new File(rootfs, "opt/dsh");
         File nm = new File(engineDir, "node_modules");
@@ -1738,13 +1789,42 @@ public final class EngineManager {
         UPGRADE_PAUSE_UNTIL = System.currentTimeMillis() + 20 * 60_000L;
         EngineLog.append(ctx, "[vc58] 升级暂停窗开启（拉起前孤儿清理豁免，20min 兜底）");
         try {
-            // vc13 ②④：面板隔离+收尸 → 停引擎 → 备份向 rename（errno+退避）
-            upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
+            // vc84 ②骨架态旁路（生产壳 L1909-1930 对齐，0.4.50 vc83）：base 职责重划后
+            // /opt/dsh 可能只有 package.json+lock（无 node_modules）——旧链第一步
+            // rename nm→backup 对缺失源 ENOENT 五连退避（1+3+6+10s）必炸。骨架态
+            // （nm 下无 dsh package.json）跳过备份 rename 直接 npm install 定版；
+            // 失败无备份可回滚——rmrf 半残树+落 .mig-pending 守卫标志（下次拉起重试路）。
+            boolean skeleton = !new File(nm, "@deepseek-ai/dsh/package.json").isFile();
+            if (skeleton) {
+                BootLogFeed.log("INFO", "[vc84] 骨架态（/opt/dsh 无 node_modules）——跳过备份 rename，"
+                        + "npm install 直接定版（失败清残骸+落守卫标志留重试路）");
+                if (isRunning()) {
+                    BootLogFeed.stage("停引擎（骨架态安装前置）");
+                    stop(ctx);
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                reapOrphanProots(ctx);
+            } else {
+                // vc13 ②④：面板隔离+收尸 → 停引擎 → 备份向 rename（errno+退避）
+                upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
+            }
             // ③ 一次性 proot 跑 npm install（定版，npmmirror 源——手机直连国内镜像）
             BootLogFeed.stage("npm install @deepseek-ai/dsh@" + target + "（一次性 proot）");
+            // 案G②（0.4.51 vc84 生产壳同款移植）：同一 npm 会话串行第二段——profiles/web
+            // 装/升 dsh-aiyayi@latest（插件与引擎同 latest 同时机一次带出，新机不再吃
+            // base 钉版旧件）。registry 口径（李浩 12-15 定）：插件线一律官方 npm
+            // registry（npmmirror 元数据滞后会把 latest 解析到旧版——1.31.1 实弹案）；
+            // 引擎段（@deepseek-ai/dsh）源不动（大包走镜像，本刀边界）。第二段失败
+            // 不挡引擎定版（收尾 alignDshAiyayi + 守卫链兜底重试）。
             ProotResult r = runInProot(ctx,
                     "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1",
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
+                            + " ; echo '[caseG] profile deps (official registry):' ; "
+                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund 2>&1"
+                            + " || echo '[caseG] dsh-aiyayi npm install 失败（收尾对齐+守卫链兜底重试）'",
                     600_000);
             if (r.timedOut) throw new Exception("npm install 超时（600s）——网络慢/镜像抖动，已中止");
             // ④ 版本校验（package.json 实读，不信 npm 退出码）
@@ -1767,6 +1847,14 @@ public final class EngineManager {
         } catch (Exception e) {
             // 回滚：备份 rename 回来（原子、秒级）
             BootLogFeed.fail("[vc56] 升级失败，自动回滚: " + e.getMessage());
+            // vc84 骨架态失败路（生产壳 L1971-1975 对齐）：无备份可回滚——清半残树+
+            // 落 .mig-pending 守卫标志（下次拉起重试）。
+            if (!new File(nm, "@deepseek-ai/dsh/package.json").isFile() && !backup.isDirectory()) {
+                BootLogFeed.fail("[vc84] 骨架态安装失败——清半残树+落 .mig-pending（下次拉起守卫重试）");
+                try { rmrfQuiet(nm); } catch (Throwable ignore) {}
+                try { MigImporter.writeFlagAndHook(ctx.getFilesDir()); } catch (Throwable ignore) {}
+                throw e;
+            }
             if (backup.isDirectory()) {
                 try {
                     rollbackSwap(ctx, nm, backup);
@@ -1878,6 +1966,48 @@ public final class EngineManager {
     private static String tail(String s, int n) {
         if (s == null) return "";
         return s.length() <= n ? s : s.substring(s.length() - n);
+    }
+
+    // ==================== selftest-v0.4.47：base 导入进度账本（localpack-active.json） ====================
+    // 对齐生产壳 EngineManager.writeLocalPackLedger（vc82 口径）：面板 #impProg 进度卡的
+    // 数据源（/api/import_state 读 panel-ledger 主位）。三落点：panel-ledger（bind 主位）、
+    // /sdcard/1/dsh/（巡检位）、app-specific external（备份）。只含进度数与时间戳，无敏感值。
+    public static void writeBaseLedger(boolean active, String phase, String note,
+                                       long done, long total, long startedTs) {
+        org.json.JSONObject o = new org.json.JSONObject();
+        try {
+            o.put("active", active);
+            o.put("kind", "localpack");
+            o.put("phase", phase == null ? "" : phase);
+            o.put("note", note == null ? "" : note);
+            o.put("done", done);
+            o.put("total", total);
+            o.put("ts", System.currentTimeMillis());
+            o.put("started_ts", startedTs);
+        } catch (Throwable ignore) {}
+        String data = o.toString() + "\n";
+        try {
+            java.io.File dir = new java.io.File(AppCtx.get().getFilesDir(),
+                    "panel/panel-ledger");
+            if (dir.isDirectory() || dir.mkdirs()) {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(dir, "localpack-active.json"));
+                fo.write(data.getBytes("UTF-8"));
+                fo.close();
+            }
+        } catch (Throwable ignore) {}
+        try {
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File("/sdcard/1/dsh/localpack-active.json"));
+            fo.write(data.getBytes("UTF-8"));
+            fo.close();
+        } catch (Throwable ignore) {}
+        try {
+            java.io.File ext = AppCtx.get().getExternalFilesDir(null);
+            if (ext != null) {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(new java.io.File(ext, "localpack-active.json"));
+                fo.write(data.getBytes("UTF-8"));
+                fo.close();
+            }
+        } catch (Throwable ignore) {}
     }
 
     // ==================== vc56 ①：npm 升级账本（engine-npm-upgrade.json） ====================

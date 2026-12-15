@@ -1633,10 +1633,10 @@ def api_runtime_announce(body):
     写 proot 内本地账本 + 内存缓存。零落日志（token 值不进任何日志）。"""
     if not isinstance(body, dict):
         raise ApiError("请求体必须是 JSON 对象")
-    port = int(body.get("port") or 3090)
+    port = int(body.get("port") or SELF_ENGINE_PORT)
     token = str(body.get("token") or "")
-    if port != 3090:
-        raise ApiError("port 必须是 3090（自家引擎口）")
+    if port != SELF_ENGINE_PORT:
+        raise ApiError("port 必须是 %d（自家引擎口）" % SELF_ENGINE_PORT)
     doc = {"port": port, "token": token, "running": bool(token),
            "url": "http://127.0.0.1:%d/?token=%s" % (port, token) if token
                   else "http://127.0.0.1:%d/" % port,
@@ -1654,7 +1654,7 @@ def api_runtime_announce(body):
 
 def _mig_runtime_url():
     """读自家环境实时地址（vc40 ①）：账本文件→内存缓存→None。
-    alive=TCP connect 3090 实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
+    alive=TCP connect 自家引擎口（SELF_ENGINE_PORT）实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
     d = None
     try:
         with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as f:
@@ -1663,7 +1663,7 @@ def _mig_runtime_url():
         d = _RUNTIME_MEM.get("data")
     if d is None:
         return None
-    port = int(d.get("port") or 3090)
+    port = int(d.get("port") or SELF_ENGINE_PORT)
     d = dict(d)
     d["alive"] = _tcp_alive(port, 1.2)  # vc40：统一走 _tcp_alive（可测/可复用）
     return d
@@ -1672,29 +1672,30 @@ def _mig_runtime_url():
 def api_instance_url(target=None):
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
 
-    vc37 终局口径（李浩拍板）：「我们的实例」=迁移后的自家环境（3090，/root/.dsh-launch）。
-    默认分支（无 target）= 3090 优先：读 APP external dir / runtime-url.json（APP
-    EngineManager 持有 token 后落盘的权威源；3090 token 不落任何 proot 可读日志，
-    前置验证双日志源皆死——instance.log 无 3090 行、boot-log.jsonl 不在盘上且 v0.5.8
-    脱敏闸门挡明文）。3090 活→返回其实时 token URL（source=runtime-preferred）；
+    vc37 终局口径（李浩拍板）：「我们的实例」=迁移后的自家环境（自家引擎口
+    SELF_ENGINE_PORT，/root/.dsh-launch；env 未注入=生产默认口，自测壳注入=自测口）。
+    默认分支（无 target）= 自家引擎口优先：读 APP external dir / runtime-url.json（APP
+    EngineManager 持有 token 后落盘的权威源；引擎 token 不落任何 proot 可读日志，
+    前置验证双日志源皆死——instance.log 无引擎口 token 行、boot-log.jsonl 不在盘上且 v0.5.8
+    脱敏闸门挡明文）。引擎口活→返回其实时 token URL（source=runtime-preferred）；
     未拉起/文件缺→回落现行为（3081 受管实例日志解析），响应带 runtime_alive 布尔，
     前端按它显示「先拉起环境」引导。
-    target=runtime（v0.5.3 案1 保留）：强制查新环境（3090），不可达如实 ok=false。
+    target=runtime（v0.5.3 案1 保留）：强制查新环境（SELF_ENGINE_PORT 口），不可达如实 ok=false。
     target=managed：强制旧口径（3081 受管实例），降级路径保留。
-    无 target 且 3090 活=runtime-preferred；3090 死=managed 口径。
+    无 target 且引擎口活=runtime-preferred；引擎口死=managed 口径。
 
     token 每次实例重启都会变（独立 DSH_HOME 各自生成），静态 dsh_url 裸访问只会撞 401；
     这里实时读 logs/instance.log 尾部 64KB，取最后一条 `dsh web: ...?token=...` 的 token。
     解析不到（实例没跑/日志轮转）时兜底 dsh_url，前端按 fallback 提示。"""
     if target is None:
-        # vc37 默认分支：3090 优先（终局口径=「我们的实例」=迁移后自家环境）。
+        # vc37 默认分支：自家引擎口优先（终局口径=「我们的实例」=迁移后自家环境）。
         # runtime-url.json（APP EngineManager 落盘的权威 token 源）活着→runtime-preferred；
         # 否则回落 managed 口径并带 runtime_alive=false（前端引导「先拉起环境」）。
-        # vc68（李浩 16:03 回访案）：面板重启窗口账本未就绪=真空常态——3090 活时主动等账
+        # vc68（李浩 16:03 回访案）：面板重启窗口账本未就绪=真空常态——引擎口活时主动等账
         # （launcher-patch/APP 重报通常几秒内），最多 12s×2s；期间账本就绪即直通，不等死。
         rt = _mig_runtime_url()
         if not (rt and rt.get("alive") and rt.get("running") and rt.get("token")) \
-                and _tcp_alive(3090, 1.2):
+                and _tcp_alive(SELF_ENGINE_PORT, 1.2):
             for _ in range(6):
                 time.sleep(2.0)
                 rt = _mig_runtime_url()
@@ -1703,17 +1704,18 @@ def api_instance_url(target=None):
         if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
-                    "port": rt.get("port", 3090)}
-        if rt is None and _tcp_alive(3090, 1.2):
+                    "port": rt.get("port", SELF_ENGINE_PORT)}
+        if rt is None and _tcp_alive(SELF_ENGINE_PORT, 1.2):
             # vc40 ①：账本空+引擎端口活=3091 重启后账本丢失（等 APP 重报/用户重拉）
-            return {"ok": False, "runtime_alive": "unknown", "port": 3090,
-                    "error": "自家引擎 3090 在运行但面板没有它的地址账本（3091 可能刚重启）"
-                             "——等 APP 重报，或在 APP 重新拉起一次"}
+            return {"ok": False, "runtime_alive": "unknown", "port": SELF_ENGINE_PORT,
+                    "error": ("自家引擎 %d 在运行但面板没有它的地址账本（3091 可能刚重启）"
+                              "——等 APP 重报，或在 APP 重新拉起一次") % SELF_ENGINE_PORT}
         if SELF_MODE:
             # vc42 ②（李浩拍板：APP 全面切断 308x 兜底）：自家面板 runtime 不可用=如实报，
             # 绝不静默回落 3081 受管实例（旧世界入口不进 APP 可达面）
-            return {"ok": False, "runtime_alive": False, "port": 3090, "self_mode": True,
-                    "error": "自家环境未拉起（3090 无监听）——在 APP 点「拉起环境」后再进 DSH"}
+            return {"ok": False, "runtime_alive": False, "port": SELF_ENGINE_PORT, "self_mode": True,
+                    "error": ("自家环境未拉起（%d 无监听）——在 APP 点「拉起环境」后再进 DSH"
+                              % SELF_ENGINE_PORT)}
         base_res = _api_instance_url_managed()
         if isinstance(base_res, dict):
             base_res["runtime_alive"] = False
@@ -1729,19 +1731,21 @@ def api_instance_url(target=None):
                 return {"ok": True, "target": "runtime",
                         "url": _rt["url"], "token": _rt["token"],
                         "source": "runtime-url", "runtime_alive": True,
-                        "port": _rt.get("port", 3090)}
+                        "port": _rt.get("port", SELF_ENGINE_PORT)}
             return {"ok": False, "target": "runtime", "runtime_alive": False,
-                    "port": _rt.get("port", 3090),
-                    "error": "runtime-url.json 有账本但 3090 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」"}
-        # 账本缺失/无 token→先看 3090 实活（vc67 诚实文案：面板重启窗口账本未就绪是
+                    "port": _rt.get("port", SELF_ENGINE_PORT),
+                    "error": ("runtime-url.json 有账本但 %d 无监听（引擎未拉起或已退出）"
+                              "——在 APP 点「拉起环境」") % SELF_ENGINE_PORT}
+        # 账本缺失/无 token→先看引擎口实活（vc67 诚实文案：面板重启窗口账本未就绪是
         # 常态真空，如实报"在运行但账本未就绪"，不再误导用户去点「拉起环境」）。
-        if _tcp_alive(3090, 1.2):
+        if _tcp_alive(SELF_ENGINE_PORT, 1.2):
             return {"ok": False, "target": "runtime", "runtime_alive": "unknown",
-                    "port": 3090,
-                    "error": "引擎 3090 在运行，但地址账本未就绪（面板刚重启）——稍候几秒再点朗读"}
+                    "port": SELF_ENGINE_PORT,
+                    "error": ("引擎 %d 在运行，但地址账本未就绪（面板刚重启）"
+                              "——稍候几秒再点朗读") % SELF_ENGINE_PORT}
         # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
         # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
-        # token。判据=日志里出现 3090 端口的 dsh web 行（新环境专用端口）。
+        # token。判据=日志里出现自家引擎口端口的 dsh web 行（新环境专用端口）。
         try:
             with open(LOG_FILE, "rb") as f:
                 f.seek(0, os.SEEK_END)
@@ -1753,17 +1757,18 @@ def api_instance_url(target=None):
                     "error": f"新环境未拉起（读不到实例日志：{exc}）"}
         toks = []
         for u in re.findall(r"dsh web:\s*(\S+)", tail):
-            if ":3090/" not in u and ":3090?" not in u:
+            if (":%d/" % SELF_ENGINE_PORT) not in u and (":%d?" % SELF_ENGINE_PORT) not in u:
                 continue
             m = re.search(r"[?&]token=([A-Za-z0-9_.\-]+)", u)
             if m:
                 toks.append(m.group(1))
         if toks:
             return {"ok": True, "target": "runtime",
-                    "url": f"http://127.0.0.1:3090/?token={toks[-1]}", "token": toks[-1],
+                    "url": f"http://127.0.0.1:{SELF_ENGINE_PORT}/?token={toks[-1]}", "token": toks[-1],
                     "source": "runtime-log"}
         return {"ok": False, "target": "runtime",
-                "error": "新环境未拉起或日志无 3090 token 行（先在 APP 里点「拉起环境」）"}
+                "error": ("新环境未拉起或日志无 %d token 行（先在 APP 里点「拉起环境」）"
+                          % SELF_ENGINE_PORT)}
 
     return _api_instance_url_managed()  # target=managed：旧口径强制路径
 

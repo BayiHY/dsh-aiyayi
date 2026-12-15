@@ -364,6 +364,8 @@ public class MainActivity extends Activity {
                             handleEngineStartLink();
                         } else if ("env-upgrade".equals(act)) {
                             handleEnvUpgradeLink(u);
+                        } else if ("base-import".equals(act)) { // selftest-v0.4.47：面板 base 卡本地导入
+                            handleBaseImportLink();
                         } else if ("engine-npm-upgrade".equals(act)) { // vc56 ①：引擎线上源轻量升级
                             handleEngineNpmUpgradeLink(u);
                         } else if ("engine-rollback".equals(act)) { // vc58 ④：快修还原（vc57 挂死现场）
@@ -471,7 +473,10 @@ public class MainActivity extends Activity {
                                 + (ok ? "ok" : "未确认"));
                     } }, "aiyayi-panel-first").start();
                 }
-                if (!engineInstalled) {
+                // 0.4.50 vc83：envUpgrading（导入/换代链在跑）时不另起 ensure 安装链——
+                // 导入链收尾自带引擎就位闸（importFinalizeEngineEnsure），并行 ensure
+                // 会在解包/proot-bin 重铺窗口撞空（12-15 10:44 双链互踩实锤）。
+                if (!engineInstalled && !envUpgrading) {
                     final MainActivity selfCtx = MainActivity.this;
                     runOnUiThread(new Runnable() { @Override public void run() {
                         if (isFinishing()) return;
@@ -644,6 +649,7 @@ public class MainActivity extends Activity {
             String act = deeplinkRoute(u.getScheme(), u.getHost());
             if ("engine-start".equals(act)) handleEngineStartLink();
             else if ("env-upgrade".equals(act)) handleEnvUpgradeLink(u);
+            else if ("base-import".equals(act)) handleBaseImportLink(); // selftest-v0.4.47：面板 base 卡本地导入
             else if ("engine-npm-upgrade".equals(act)) handleEngineNpmUpgradeLink(u); // vc56 ①
             else if ("engine-rollback".equals(act)) handleEngineRollbackLink(); // vc58 ④
             else if ("panel-hotfix".equals(act)) { // vc39：面板热修（迁移页）；vc42 起 run=1 一步触发摘除，开页不自动跑
@@ -672,6 +678,7 @@ public class MainActivity extends Activity {
         if (!"aiyayi".equals(scheme)) return null;
         if ("engine-start".equals(host)) return "engine-start";
         if ("env-upgrade".equals(host)) return "env-upgrade";
+        if ("base-import".equals(host)) return "base-import"; // selftest-v0.4.47：面板 base 卡本地导入
         if ("engine-npm-upgrade".equals(host)) return "engine-npm-upgrade"; // vc56 ①
         if ("engine-rollback".equals(host)) return "engine-rollback"; // vc58 ④：快修还原通道
         if ("open-external".equals(host)) return "open-external"; // vc20：长按标签外开（Chrome 人肉取证）
@@ -948,7 +955,13 @@ public class MainActivity extends Activity {
                             runEnvUpgradeFlow(u);
                         }
                     })
-                    .setNegativeButton("先不了", null)
+                    .setNegativeButton("先不了", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            // 0.4.50：取消不进链——busyState 复位（下载自动链先置的
+                            // downloading 不能卡灰）；链在跑（envUpgrading）不动状态机。
+                            if (!envUpgrading) setState("idle", null);
+                        }
+                    })
                     .show();
         } catch (Throwable t) { // 弹窗失败（非常规窗口态）不挡流程，直接执行
             runEnvUpgradeFlow(u);
@@ -974,16 +987,17 @@ public class MainActivity extends Activity {
                 final String upVersion, upApkVer;
                 if (giteeSrc) {
                     GiteeSource.QueryResult q = GiteeSource.query();
-                    if (!q.ok) throw new Exception("gitee 查询失败：" + q.error);
+                    if (!q.ok) throw new Exception("release 查询失败：" + q.error);
                     if (q.asset == null) throw new Exception(
-                            "整包升级源未开通（gitee Release 无 aiyayi-rootfs-*.tar.xz 资产）——当前支持引擎轻量升级");
+                            "整包升级源未开通（Release 无 aiyayi-rootfs-*.tar.xz 资产）——当前支持引擎轻量升级");
                     if (q.asset.sha256Url == null) throw new Exception(
                             "资产缺 .sha256 校验件——拒绝下载（校验锚点必须）");
                     dsh = null;
                     upVersion = q.asset.version;
-                    upApkVer = "gitee:" + q.asset.name;
-                    BootLogFeed.log("INFO", "[env-upgrade] gitee 资产 v" + q.asset.version
-                            + "（" + (q.asset.size >> 20) + " MB，sha256 校验件在）");
+                    upApkVer = q.source + ":" + q.asset.name;
+                    BootLogFeed.log("INFO", "[env-upgrade] release 资产 v" + q.asset.version
+                            + "（源=" + q.source + (q.asset.size > 0 ? "，" + (q.asset.size >> 20) + " MB" : "")
+                            + "，sha256 校验件在）");
                 } else {
                     dsh = DshGoLocator.probe(MainActivity.this);
                     if (!dsh.installed || dsh.rootfsSha256 == null) {
@@ -1024,14 +1038,67 @@ public class MainActivity extends Activity {
                     // ③a vc56 ② gitee 通道：下载（断点续传）→ sha256 → bootstrapFromFile
                     GiteeSource.QueryResult q = GiteeSource.query(); // 下载前重查（拿最新 url/size）
                     if (!q.ok || q.asset == null || q.asset.sha256Url == null) {
-                        throw new Exception("gitee 资产重查失败/缺校验件：" + (q.ok ? "资产消失" : q.error));
+                        throw new Exception("资产重查失败/缺校验件（源=" + q.source + "）："
+                                + (q.ok ? "资产消失" : q.error));
                     }
                     BootLogFeed.log("INFO", "[env-upgrade] 下载 " + q.asset.name
                             + "（" + (q.asset.size >> 20) + " MB，断点续传）");
                     String wantSha = GiteeSource.fetchSha256(q.asset.sha256Url);
                     File dlDir = new File(getFilesDir(), "upgrade-dl");
                     File tar = new File(dlDir, q.asset.name);
-                    GiteeSource.download(q.asset, wantSha, tar, cb);
+                    // 案J②（vc93，生产壳 doBaseDownload 进度回调同款移植 v0.4.48）：
+                    // 百分比+实时速度+已下/总量上插页（runOnUiThread 线程安全；verify 段
+                    // 复用 cb 原有映射）。
+                    final long[] lastDone = {0};
+                    final long[] lastT = {System.currentTimeMillis()};
+                    GiteeSource.download(q.asset, wantSha, tar, new RuntimeExtractor.Progress() {
+                        @Override public void on(String phase, String detail, long done, long total, int pct) {
+                            final String line;
+                            if ("download".equals(phase)) {
+                                long now = System.currentTimeMillis();
+                                long dt = now - lastT[0];
+                                double mbps = dt > 0 ? (done - lastDone[0]) / 1024.0 / 1024.0 / (dt / 1000.0) : 0;
+                                lastDone[0] = done; lastT[0] = now;
+                                line = String.format("下载中 %d%% · %.1fMB/s · 已下 %.1f/%.1fMB",
+                                        pct, mbps, done / 1048576.0, total / 1048576.0);
+                            } else {
+                                line = phase + " " + detail; // verify 段（校验中→接力导入）
+                            }
+                            BootLogFeed.log("INFO", "[base] " + line);
+                            uiBoot(line, pct); // 案J②：bootBar 进度+bootStatus 文案
+                        }
+                    });
+                    // vc77（生产壳 doBaseDownload manifest 段同款 v0.4.48）：下载落位后
+                    // 写同名 manifest.json——scanBasePack 靠它取 rootfsSha256 锚点
+                    // （校验口径与手工放包一致；同时拷进 BASE_PACK_DIR 供「本地导入」复扫识别）。
+                    try {
+                        String base = q.asset.name.substring(0, q.asset.name.length() - 7);
+                        File man = new File(dlDir, base + ".manifest.json");
+                        org.json.JSONObject m = new org.json.JSONObject();
+                        m.put("rootfsSha256", wantSha);
+                        m.put("runtimeVersion", q.asset.version);
+                        m.put("source", q.source + ":" + q.asset.name);
+                        m.put("downloadedAt", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                                java.util.Locale.US).format(new java.util.Date()));
+                        java.io.FileOutputStream fo = new java.io.FileOutputStream(man);
+                        fo.write(m.toString(2).getBytes("UTF-8"));
+                        fo.close();
+                        BootLogFeed.ok("[base] manifest 已写 " + man.getName());
+                        // 拷贝三件到 base 目录（幂等覆盖；deep-link 下载通道与手工放置对齐）
+                        try {
+                            File bdir = new File(BASE_PACK_DIR);
+                            if (bdir.isDirectory() || bdir.mkdirs()) {
+                                copyFileTo(tar, new File(bdir, q.asset.name));
+                                copyFileTo(man, new File(bdir, base + ".manifest.json"));
+                                BootLogFeed.ok("[base] 三件已同步 " + BASE_PACK_DIR + "（本地导入可复扫识别）");
+                            }
+                        } catch (Throwable ct) {
+                            BootLogFeed.fail("[base] 三件同步 base 目录失败（不挡导入）："
+                                    + ct.getClass().getSimpleName());
+                        }
+                    } catch (Throwable mt) {
+                        BootLogFeed.fail("[base] manifest 写盘失败（不挡导入）：" + mt.getClass().getSimpleName());
+                    }
                     r = RuntimeExtractor.bootstrapFromFile(tar, wantSha, q.asset.version,
                             getFilesDir(), cb);
                 } else {
@@ -1081,11 +1148,13 @@ public class MainActivity extends Activity {
                 BootLogFeed.ok("[env-upgrade] 换代完成 " + r.version
                         + "（" + upApkVer + "）· 重解包+迁移重放+重拉全链走完");
                 envUpgrading = false;
+                setState("idle", null); // 0.4.50：换代链收口恢复三钮（与导入链收口同款）
                 runOnUiThread(new Runnable() { @Override public void run() {
                     switchToPanelAfterBoot(null);
                 } });
             } catch (final Exception e) {
                 envUpgrading = false;
+                setState("error", null); // 0.4.50：换代失败恢复三钮（下载钮带重试文案）
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[env-upgrade] 换代失败: " + msg);
                 BootLogFeed.fail("换代失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
@@ -1164,6 +1233,510 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ==================== selftest-v0.4.47：base 环境包本地导入（面板 base 卡深链执行件） ====================
+    // aiyayi://base-import——面板「从本地环境包导入」钮深链进来。对齐生产壳 vc74/vc85
+    // 本地导入链：扫描 /sdcard/aiyayi/base（tar+同名 manifest 对，manifest 必须带
+    // rootfsSha256 锚点，no manifest = no trust）→ 确认框 → bootstrapFromFile 原链
+    // （sha256 流式校验 → staging → rename 原子 → 守卫 pnpm）→ EnvLedger 落账 → 重拉引擎。
+    // 进度：BootLogFeed（面板 boot_log 围观）+ EngineManager.writeBaseLedger（面板
+    // #impProg 进度卡数据源，1s 节流）。下载通道不在此：下载=env-upgrade?source=gitee
+    // 深链（既有链，断点续传+三件落位），与本链在「导入」处汇合。
+    private static final String BASE_PACK_DIR = "/sdcard/aiyayi/base";
+
+    /** base 包候选（生产壳 LocalPackSource 同形：tar+锚点+版本+条目总数+describe）。 */
+    private static final class BasePackSource {
+        File tar;
+        String expectSha256;
+        String version;
+        String describe;
+        long totalEntries;
+    }
+
+    /** 扫描 base 目录（生产壳 scanLocalPack 同判据，案P② UNKNOWN 态对齐）：
+     *  null=未找到；tar=null+describe=UNKNOWN=扫描异常/目录不可读（不做导入/下载决策）。 */
+    private BasePackSource scanBasePack() {
+        File dir = new File(BASE_PACK_DIR);
+        File[] files;
+        try {
+            files = dir.listFiles();
+        } catch (Throwable t) {
+            // 案P②（生产壳 L2271-2277 同款）：扫描异常≠空目录——返回"未知"态，
+            // 自动链对未知不决策只挂起等待。
+            EngineLog.append(this, "[案P] base 目录扫描异常（" + t.getClass().getSimpleName()
+                    + "）——判为未知态，不做导入/下载决策");
+            BasePackSource u = new BasePackSource();
+            u.describe = "UNKNOWN";
+            return u;
+        }
+        if (files == null) {
+            // 案P②：listFiles null（目录不可读，同 SecurityException 等价）=未知态
+            BasePackSource u = new BasePackSource();
+            u.describe = "UNKNOWN";
+            return u;
+        }
+        for (File f : files) {
+            String n = f.getName();
+            if (!(n.startsWith("rootfs-") && n.endsWith(".tar.xz"))) continue;
+            File man = new File(dir, n.substring(0, n.length() - 7) + ".manifest.json");
+            if (!man.isFile()) continue;
+            try {
+                org.json.JSONObject m = new org.json.JSONObject(GuestSetup.readSmall(man));
+                String sha = m.optString("rootfsSha256", null);
+                if (sha == null || sha.isEmpty()) continue;   // 无锚点不导入
+                BasePackSource s = new BasePackSource();
+                s.tar = f;
+                s.expectSha256 = sha;
+                s.version = m.optString("runtimeVersion", n);
+                s.describe = n + " @ " + BASE_PACK_DIR;
+                try {
+                    org.json.JSONObject e = m.optJSONObject("entries");
+                    if (e != null && e.length() > 0) {
+                        long t = 0;
+                        java.util.Iterator<String> it = e.keys();
+                        while (it.hasNext()) t += e.optLong(it.next(), 0);
+                        s.totalEntries = t;
+                    } else {
+                        s.totalEntries = m.optLong("entries", 0);
+                    }
+                } catch (Exception ignore) { s.totalEntries = 0; }
+                return s;
+            } catch (Exception e) {
+                continue;   // manifest 坏=当没找到（绝不盲解）
+            }
+        }
+        return null;
+    }
+
+    /** aiyayi://base-import 处理：扫描→确认框→导入链。 */
+    private void handleBaseImportLink() {
+        if (envUpgrading) { toast("导入/换代进行中（boot_log 围观）"); return; }
+        ensureBasePackDir();
+        final BasePackSource src = scanBasePack();
+        if (src == null || src.tar == null) {
+            toast("未找到本地环境包：把 rootfs-*.tar.xz + 同名 .manifest.json 放到 "
+                    + BASE_PACK_DIR + " 再试");
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("从本地环境包导入")
+                .setMessage("来源：" + src.tar.getAbsolutePath() + "\n"
+                        + "版本：" + src.version + "\n大小：" + fmtMb(src.tar.length()) + "\n\n"
+                        + "将执行：sha 先验后解 → staging → 原子换入 → 引擎重拉（boot_log 围观）")
+                .setPositiveButton("开始导入", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        runBaseImport(src);
+                    }
+                })
+                .setNegativeButton("先不了", null)
+                .show();
+    }
+
+    /** vc74（生产壳 startLocalPackImport 同款 v0.4.48）：「从本地环境包导入」点击链：
+     *  确认框 → runBaseImport（bootstrapFromFile 与 gitee 整包全链同款）。 */
+    private void startLocalPackImport() {
+        ensureBasePackDir();
+        final BasePackSource src = scanBasePack();
+        if (src == null || src.tar == null) {
+            setBootStatus("未找到本地环境包。请把 rootfs-*.tar.xz 和同名 "
+                    + ".manifest.json 放到 " + BASE_PACK_DIR + " 再试（点「刷新」重扫）。", true);
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("从本地环境包导入")
+                .setMessage("来源：" + src.tar.getAbsolutePath() + "\n"
+                        + "版本：" + src.version + "\n大小：" + fmtMb(src.tar.length()) + "\n\n"
+                        + "将执行：sha 先验后解 → staging → 原子换入 → 引擎重拉（boot_log 围观）")
+                .setPositiveButton("开始导入", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        runBaseImport(src);
+                    }
+                })
+                .setNegativeButton("先不了", null)
+                .show();
+    }
+
+    /** base 目录幂等自建（生产壳 ensureBasePackDir 同款）。 */
+    private void ensureBasePackDir() {
+        File dir = new File(BASE_PACK_DIR);
+        if (dir.isDirectory()) return;
+        try { dir.mkdirs(); } catch (Throwable ignore) {}
+    }
+
+    // ==================== selftest-v0.4.48（A2+A6+A7）：fresh 自动编排族 ====================
+    // 生产壳 probeLocalPackAsync（L1953-2040）/showBasePackGuide（L2030 附近）/refreshLocalPack
+    // （L2205-2250）/startBasePackDownload（L2056 附近）同款移植，SELF 适配点仅两处：
+    // ①下载动作=env-upgrade?source=gitee 深链（本壳 dex 既有全链）替代生产壳进程内下载线程；
+    // ②自动导入走 runBaseImport（上批已移植的同链）。案P 权限门/UNKNOWN 态/案M 源切换真话
+    // 全文照抄。既有链（runProbe/startBootstrap）零改动——本族只由 runProbe 尾部一行调度进入。
+
+    /** vc74/vc77（案K vc93 编排体，生产壳 L1953 同款）：base 目录探测+fresh 自动链。
+     *  fresh=无已导环境：有包自动导入（跳确认框）、无包自动下载（深链交 APP）→自动导入；
+     *  已有环境不碰（防升级用户被自动重导）。案P：权限门——MANAGE_EXTERNAL_STORAGE 未授予
+     *  或扫描 UNKNOWN 时不做导入/下载决策（挂起等待授权回调重扫）。 */
+    private void probeLocalPackAsync() {
+        ensureBasePackDir(); // 案U根治（vc98）：调度扫描前目录必在
+        new Thread(new Runnable() { @Override public void run() {
+            final BasePackSource src = scanBasePack();
+            // vc77：无本地包时探一次线上源可用性（只 query 不下载，给「下载」按钮定显隐）。
+            // vc108：q.error 在走兜底层/全灭时都带降级链死因（API 双源→HTML→已知 tag），
+            // final 捕获给上屏（fresh 全灭时死因跟着真话一起出去，不静默）。
+            boolean online = false;
+            String onlineNote = "";
+            if (src == null || src.tar == null) {
+                GiteeSource.QueryResult q = GiteeSource.query();
+                online = q.ok && q.asset != null
+                        && q.asset.sha256Url != null && !q.asset.sha256Url.isEmpty();
+                onlineNote = q.error == null ? "" : q.error;
+            }
+            final boolean onlineFinal = online;
+            final String onlineNoteFinal = onlineNote;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (localPackBtn == null) return;
+                // 案K（vc93，李浩 14:36"首启全自动获取 base"）：fresh 态编排（生产壳同款）。
+                final boolean freshAuto = !RuntimeExtractor.isInstalled(getFilesDir());
+                // 案P①（vc96，李浩 15:13"首启未授权扫描假空→误判自动下载"）：权限门——
+                // MANAGE_EXTERNAL_STORAGE 未授予时不做导入/下载决策（扫描结果被权限状态
+                // 污染），挂起等待既有 onResume 授权钩子（授权回来触发重扫→重扫后再进判据）。
+                final boolean permOk = android.os.Environment.isExternalStorageManager();
+                final boolean unknown = (src != null && "UNKNOWN".equals(src.describe)); // 案P②未知态
+                if (freshAuto && (!permOk || unknown)) {
+                    setBootStatus(permOk
+                        ? "base 目录扫描异常——挂起自动链，点「刷新」重试"
+                        : "等待「所有文件访问」授权——授权后自动继续（导入/下载决策在授权前不发起）…", false);
+                    if (!permOk) checkStoragePermGuide(); // 引导授权（既有 MANAGE 对话框链）
+                    setState("idle", null); // 案P伴生：挂起态三钮恢复（手动授权/刷新可点）
+                    return; // 权限门：决策不发起（含下载）
+                }
+                if (src == null || src.tar == null) {
+                    localPackBtn.setEnabled(true);
+                    localPackBtn.setText("② 从本地环境包导入…（未找到包）");
+                    showBasePackGuide(onlineFinal);
+                    if (freshAuto && onlineFinal) {
+                        setBootStatus("fresh 环境——自动下载 base 环境包（四层容灾：gitee API→gitcode API→HTML→已知 tag）…", false);
+                        setState("downloading", null);
+                        startBasePackDownloadSilent(); // 深链交 APP（下载+导入自动接力，见下）
+                    } else if (freshAuto) {
+                        setBootStatus("fresh 环境——四层源全不可达（" + onlineNoteFinal
+                                + "）——等待手动放置或网络恢复（点「刷新」重试）…", true);
+                        setState("idle", null); // 0.4.50：源全灭不进链，恢复三钮（此前置灰泄漏）
+                    }
+                } else {
+                    // 0.4.51 vc84 刀1（灰态重绘覆盖修复）：重绘组挪到去重闸之后——此前
+                    // probe 回调先无条件重绘钮（文案+enabled+收引导条），自动导入链
+                    // （probe→setState(importing)→runBaseImport）的灰态会被晚到的第二条
+                    // probe 回调重绘盖掉（三钮复活，案O 防抖漏 UI 面）。现先判 busy：
+                    // importing/downloading 在跑则只落一行日志零 UI 动作；error 不算
+                    // busy（重试语义保留——error 态允许重绘+重新触发导入）。
+                    boolean busyNow;
+                    synchronized (BUSY_LOCK) { busyNow = "importing".equals(busyState)
+                            || "downloading".equals(busyState); }
+                    if (busyNow) {
+                        EngineLog.append(MainActivity.this,
+                                "[base] probe 回调闸：链在跑（busyState），重绘与再触发全跳（灰态不覆盖）");
+                        return;
+                    }
+                    localPackBtn.setEnabled(true);
+                    localPackBtn.setText("② 从本地环境包导入：" + src.tar.getName()
+                            + "（" + fmtMb(src.tar.length()) + "）");
+                    if (basePackGuide != null) basePackGuide.setVisibility(View.GONE);
+                    if (freshAuto) {
+                        setBootStatus("检测到本地环境包——自动导入（sha 先验后解）…", false);
+                        // 案O伴生（0.4.50 vc83 顺刀）：busyState 提前置 importing——此前
+                        // 置态在 runBaseImport 闸段（probe UI 回调之后才进），自动链的
+                        // 解包前段按钮没盖住；提前到自动导入决策分支入口即灰。error 态
+                        // 解锁不变（runBaseImport 失败路 setState("error") 收口）。
+                        // 去重同步前置：onCreate+onResume 双 probe 第二条在此丢弃（同锁
+                        // 原子；runBaseImport(statePreset=true) 见前置态不再自弃）。
+                        synchronized (BUSY_LOCK) {
+                            if ("importing".equals(busyState) || "downloading".equals(busyState)) {
+                                EngineLog.append(MainActivity.this,
+                                        "[base] 去重闸（probe 前置）：已有链在跑（busyState=" + busyState
+                                                + "），自动导入不重复触发");
+                                return;
+                            }
+                            setState("importing", null);
+                        }
+                        runBaseImport(src, true); // statePreset=分支已置 importing，闸不再自弃
+                        return;
+                    }
+                }
+            }});
+        }}, "localpack-probe").start();
+    }
+
+    /** vc77（生产壳 showBasePackGuide 同款）：base 目录无包时的引导（文案写死绝对路径；
+     *  线上源可用时亮「下载」钮，不可用则只给手动引导。案I：文案不再恐吓）。 */
+    private void showBasePackGuide(boolean online) {
+        if (basePackGuide == null) return;
+        basePackGuide.setText("未在 " + BASE_PACK_DIR + " 找到 base 环境包。\n"
+                + "① 点下方「下载 base 环境包」（gitee Release：rootfs-base-*.tar.xz + .sha256 + .manifest.json 三件）；\n"
+                + "② 或手动把三件放进该目录后点「刷新」导入"
+                + (online ? "。" : "。\n（当前线上源不可达——可稍后点「刷新」重试，或先手动放置。）"));
+        basePackGuide.setVisibility(View.VISIBLE);
+        if (basePackDlBtn != null) {
+            basePackDlBtn.setText("下载 base 环境包（gitee Release）");
+            basePackDlBtn.setVisibility(View.VISIBLE);
+            basePackDlBtn.setEnabled(online); // API 不可达时钮可见但禁点（点了会报真话+指引）
+        }
+    }
+
+    /** vc77（生产壳 startBasePackDownload 同款）：「下载 base 文件」点击链——确认框后
+     *  交 aiyayi://env-upgrade?source=gitee 深链（本壳 APP 侧全链：查询→断点续传→sha256→
+     *  解包→迁移→重拉；SELF 适配=替代生产壳进程内下载线程，进度经 boot_log 围观）。 */
+    private void startBasePackDownload() {
+        ensureBasePackDir();
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("下载 base 文件")
+                .setMessage("将从 gitee Release 下载基础环境包到：\n" + BASE_PACK_DIR + "\n\n"
+                        + "下载完成会做 sha256 全文件校验，并写同名 .manifest.json 供导入识别；"
+                        + "中断可续传。下载后自动进入导入链。")
+                .setPositiveButton("开始下载", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        startBasePackDownloadSilent();
+                    }
+                })
+                .setNegativeButton("先不了", null)
+                .show();
+    }
+
+    /** 下载深链单入口（确认框 positive 与 fresh 自动链共用；案O：全程三钮灰态）。
+     *  进度围观：boot_log（APP 侧下载段经 BootLogFeed 落盘）。 */
+    private void startBasePackDownloadSilent() {
+        if (envUpgrading) { toast("任务进行中（boot_log 围观）"); return; }
+        setState("downloading", null);
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("[base] 下载 base 环境包（aiyayi://env-upgrade?source=gitee 深链交 APP 全链）");
+        toast("已交给 APP：下载+导入进行中（boot_log 围观）");
+        // 深链路由复用 handleEnvUpgradeLink（giteeSrc 全链已含下载校验过自动接力导入）。
+        handleEnvUpgradeLink(android.net.Uri.parse("aiyayi://env-upgrade?source=gitee"));
+    }
+
+    /** vc85 追加件（生产壳 refreshLocalPack 同款）：导入页「刷新」钮——重跑 base 扫描、
+     *  更新按钮文案。防抖+扫描中提示；无新文件时列表原地不动。 */
+    private void refreshLocalPack() {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (localPackBtn != null) {
+                localPackBtn.setText("扫描中…");
+                localPackBtn.setEnabled(false); // 扫描中禁点（防抖）
+            }
+        }});
+        new Thread(new Runnable() { @Override public void run() {
+            final BasePackSource src = scanBasePack();
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (localPackBtn == null) return;
+                if (src == null || src.tar == null) {
+                    localPackBtn.setEnabled(true);
+                    localPackBtn.setText("② 从本地环境包导入…（未找到包）");
+                    showBasePackGuide(false);
+                    setBootStatus("扫描完成：base 目录仍无可用包（未找到或 manifest 无锚点）", false);
+                } else {
+                    localPackBtn.setEnabled(true);
+                    localPackBtn.setText("② 从本地环境包导入：" + src.tar.getName()
+                            + "（" + fmtMb(src.tar.length()) + "）");
+                    if (basePackGuide != null) basePackGuide.setVisibility(View.GONE);
+                    setBootStatus("检测到本地环境包——点导入或等自动链", false);
+                }
+            }});
+        }}, "localpack-rescan").start();
+    }
+
+    /** 案O（vc94，生产壳 setState 单入口同款）：busyState（idle/downloading/importing/error）
+     *  驱动三钮可用态与文案——所有决策/链路统一走本入口（内含 runOnUiThread，
+     *  Animators 安全由 UI 线程保证）；授权重扫回调等散点不得越过状态机直接 setEnabled。 */
+    private void setState(String st, String localPackText) {
+        final String prev;
+        synchronized (BUSY_LOCK) { prev = busyState; busyState = st; }
+        final boolean busy = "downloading".equals(st) || "importing".equals(st);
+        final String dls = "downloading".equals(st)
+                ? "① 下载中…（断点续传，完成后自动导入）"
+                : ("① 下载 base 环境包（gitee Release）" + ("error".equals(st) ? "——重试点此" : ""));
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (localPackBtn != null) {
+                localPackBtn.setEnabled(!busy);
+                if (localPackText != null) localPackBtn.setText(localPackText);
+            }
+            if (basePackRefreshBtn != null) basePackRefreshBtn.setEnabled(!busy);
+            if (basePackDlBtn != null) { basePackDlBtn.setEnabled(!busy); basePackDlBtn.setText(dls); }
+        }});
+    }
+
+    /** 导入执行链（生产壳 runLocalPackImport 同链最小版：进度喂 boot_log+账本，
+     * 收尾 EnvLedger 落账 + 重拉引擎）。 */
+    private void runBaseImport(final BasePackSource src) {
+        runBaseImport(src, false);
+    }
+
+    /** 0.4.50 vc83（灰态顺刀配套）：带前置置态标记的导入入口。statePreset=true=
+     *  调用方（probeLocalPackAsync 自动导入分支）已在分支入口完成置 importing——
+     *  本闸不再按 busyState 丢弃（否则把自己刚置的态当"已在跑"自弃，自动链死锁）；
+     *  双探针防重由分支入口的同锁去重承担（probe 分支 setState 前先查 busyState，
+     *  onCreate+onResume 双 probe 第二条在分支入口即被丢弃）。false=既有语义原样。 */
+    private void runBaseImport(final BasePackSource src, final boolean statePreset) {
+        if (envUpgrading) { toast("导入进行中（boot_log 围观）"); return; }
+        // vc82 刀②（单链去重闸，BUSY_LOCK 状态机口径）：onCreate+onResume 双 runProbe 会把
+        // probeLocalPackAsync 的 fresh 自动链拉两条，双链在 runBaseImport 汇流——第二条在此
+        // 丢弃（importing/downloading 都算在跑：下载深链的接力导入同在闸内）。判定+置态同锁
+        // 原子，防两条链同时过闸；error 态不算在跑（用户重试语义不受影响）。
+        synchronized (BUSY_LOCK) {
+            if (!statePreset
+                    && ("importing".equals(busyState) || "downloading".equals(busyState))) {
+                EngineLog.append(this, "[base] 去重闸：已有导入链在跑（busyState=" + busyState
+                        + "），第二条 runBaseImport 入口丢弃");
+                return;
+            }
+            setState("importing", null); // 案O伴生（v0.4.48）：导入全程三钮灰态（状态机单入口）
+        }
+        toast("已交给 APP：导入解包进行中");
+        envUpgrading = true;
+        envUpgradingSince = System.currentTimeMillis();
+        postBoot("", 0);
+        BootLogFeed.resetSession();
+        BootLogFeed.stage("本地环境包导入开始（" + src.tar.getName() + " @ " + BASE_PACK_DIR + "）");
+        final long packBytes = src.tar.length();
+        final long totalEntries = src.totalEntries;
+        final long startedTs = System.currentTimeMillis();
+        EngineManager.writeBaseLedger(true, "localpack", src.tar.getName(),
+                packBytes, totalEntries, startedTs);
+        new Thread(new Runnable() { @Override public void run() {
+            final long[] lastLedgerMs = {0};
+            try {
+                boolean wasRunning = EngineManager.isRunning();
+                if (wasRunning) {
+                    BootLogFeed.stage("停引擎（导入前停机）");
+                    EngineManager.stop(MainActivity.this);
+                    try { Thread.sleep(1500); } catch (InterruptedException ie) { throw new Exception("导入中断"); }
+                }
+                RuntimeExtractor.Progress cb = new RuntimeExtractor.Progress() {
+                    @Override public void on(String phase, String detail, long done, long total, int pct) {
+                        final String line;
+                        if ("verify".equals(phase)) line = "①/③ 校验中（sha256 流式 " + done + "/" + total + " 字节）";
+                        else if ("extract".equals(phase)) line = "②/③ 解包中 " + pct + "%（已落位 " + done + " 条）· " + detail;
+                        else if ("proot".equals(phase)) line = "③/③ proot 四件套…" + detail + "（" + done + "/4）";
+                        else if ("install".equals(phase)) line = "解包完成，导入落位中 · " + detail;
+                        else if ("verify2".equals(phase)) line = "导入验收（bin.js / 守卫标志）· " + detail;
+                        else line = detail;
+                        BootLogFeed.log("INFO", "[localpack] " + line);
+                        uiBoot(line, pct);
+                    }
+                };
+                RuntimeExtractor.Result r = RuntimeExtractor.bootstrapFromFile(
+                        src.tar, src.expectSha256, src.version, getFilesDir(), cb,
+                        totalEntries > 0 ? totalEntries : 0L, new RuntimeExtractor.ProgressTick() {
+                            @Override public void tick(String phase, long done, long total, int pct) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastLedgerMs[0] < 1000) return;
+                                lastLedgerMs[0] = now;
+                                EngineManager.writeBaseLedger(true, phase, "", done, total, startedTs);
+                            }
+                        });
+                if (!r.ok) throw new Exception("导入解包失败：" + r.error);
+                BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
+                // 刀2（vc85）：fresh 自动链进度文案过渡——解包链最后一次 cb 回调停在
+                // 「proot 四件套（4/4）」，到下面「第二段：引擎安装」首条日志之间 UI 大字
+                // 零更新（本行前的 stage 只进 boot_log 不上 bootStatus），用户停在旧文案
+                // 茫然。此处补一行 bootStatus 过渡文案（npm 从零装是 fresh r1 主场景；
+                // 全量包 bin.js 在位时下一行日志会立刻被「引擎在位跳过安装段」覆盖真话）。
+                postBoot("四件套就位 ✓ 引擎安装中（npm 从零装，可能需几分钟）…", 100);
+                MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version),
+                        "localpack:" + src.tar.getName());
+                EngineManager.writeBaseLedger(false, "done", "导入完成 " + r.version,
+                        1, 1, startedTs);
+                // ===== 0.4.50 vc83 引擎就位闸（生产壳 runLocalPackImport→postImportFinalize
+                //  引擎段同款最小移植）===== fresh r1 包不带 /opt/dsh（案G：新装机由 APP
+                //  引导链 npm 从零装 latest）——裸 start 撞空目录（12-15 10:44 实锤：守卫
+                //  hook printf /opt/dsh/package.json 目录不存在→bin.js 缺→引擎 5s 即死）。
+                //  bin.js 缺失时先 upgradeEngineNpm 从零装（骨架自愈+定版+版本校验），
+                //  装完才 start；bin.js 在位（全量包/已装环境）直过零动作。
+                BootLogFeed.stage("第二段：引擎安装（npm 定版链，8 分钟量级，此段无百分比用心跳）");
+                importFinalizeEngineEnsure();
+                // 生产壳 vc84 ②c 同款：profile 依赖交守卫链现场装（本壳守卫已对齐
+                // vc84 版：bin.js 在位跳引擎段不降级）。失败不挡拉起（面板补依赖后重拉）。
+                try {
+                    MigImporter.writeFlagAndHook(getFilesDir());
+                    BootLogFeed.log("INFO", "[vc84] .mig-pending 守卫标志已落（首拉 pnpm 现场装 "
+                            + "profile 依赖；引擎 bin.js 在位则守卫跳过引擎段不降级）");
+                } catch (Throwable flagT) {
+                    BootLogFeed.fail("[vc84] 守卫标志落位失败：" + flagT.getMessage()
+                            + "（profile 依赖未装，aiyayi 预设可能缺失——面板补依赖后重拉）");
+                }
+                BootLogFeed.stage("重拉引擎（token 预算 180s）");
+                EngineManager.start(MainActivity.this,
+                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                EngineLog.append(MainActivity.this, "[base] 本地导入完成 version=" + r.version);
+                envUpgrading = false;
+                setState("idle", null); // 案O伴生：成功恢复三钮（切面板态前）
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    switchToPanelAfterBoot(null);
+                } });
+            } catch (final Exception e) {
+                envUpgrading = false;
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                EngineLog.append(MainActivity.this, "[base] 导入失败: " + msg);
+                EngineManager.writeBaseLedger(false, "error", msg, 0, 0, startedTs);
+                setState("error", null); // 案O伴生：error 态恢复三钮（下载钮带重试文案）
+                BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    showEngineBanner("导入失败：" + msg);
+                } });
+            }
+        } }, "base-import").start();
+    }
+
+    /** 0.4.50 vc83：导入收尾引擎就位闸（生产壳 postImportFinalize 引擎段同款最小移植）。
+     *  bin.js 在位=零动作（全量包/已装环境直过）；缺失=fresh base 包（案G 不带 /opt/dsh）：
+     *  npmmirror 可达 → EngineManager.upgradeEngineNpm 从零装 latest（骨架自愈+定版+
+     *  版本校验；失败异常上抛走导入失败路报丧，rootfs 本体已就位可重试）；离线 → 落
+     *  /opt/dsh 骨架目录交守卫链（.mig-pending 拉起时 pnpm 现场装，联网后重试补齐），
+     *  不空拉。 */
+    private void importFinalizeEngineEnsure() throws Exception {
+        File rootfs = EngineManager.rootfsDir(MainActivity.this);
+        File binJs = new File(rootfs, "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js");
+        if (binJs.isFile()) {
+            BootLogFeed.ok("[案5] 引擎在位（bin.js ✓）——跳过安装段");
+            // 案G③（0.4.51 vc84）：引擎在位也要过插件对齐——盘上 dsh-aiyayi 可能
+            // 落后（base 钉版旧件/镜像滞后旧版），收尾窗口统一兜（幂等，已是latest跳）。
+            alignDshAiyayiFinalize(rootfs, null);
+            return;
+        }
+        String latest = null;
+        try { latest = BootstrapHeal.npmLatestVersion(); } catch (Throwable ignore) {}
+        if (latest == null || latest.isEmpty()) {
+            BootLogFeed.fail("[案5] npmmirror 不可达（离线）——落 /opt/dsh 骨架目录，"
+                    + "交守卫链现场装（.mig-pending；联网后重试补齐 bin.js）");
+            File eng = new File(rootfs, "opt/dsh");
+            if (!eng.isDirectory()) eng.mkdirs();
+            File pj = new File(eng, "package.json");
+            if (!pj.isFile()) {
+                java.io.PrintStream ps = new java.io.PrintStream(new java.io.FileOutputStream(pj));
+                ps.print("{\"name\":\"dsh-engine\",\"private\":true,"
+                        + "\"dependencies\":{\"@deepseek-ai/dsh\":\"*\"}}");
+                ps.close();
+            }
+            // 案G③：引擎线离线（npmmirror 不可达）不挡插件对齐——alignDshAiyayi
+            // 走官方源探测（与引擎线独立），可达即对齐，不可达内部跳过。
+            alignDshAiyayiFinalize(rootfs, null);
+            return;
+        }
+        BootLogFeed.stage("[案5] 引擎安装（npm " + latest + "，从零装）——boot_log 围观");
+        EngineManager.upgradeEngineNpm(MainActivity.this, rootfs, latest);
+        BootLogFeed.ok("[案5] 引擎安装完成 " + latest + "（版本校验过）");
+        // 案G③：引擎定版完成——同收尾窗口过插件对齐（升级链第二段 caseG 失败时兜底）。
+        alignDshAiyayiFinalize(rootfs, latest);
+    }
+
+    /** 案G③（0.4.51 vc84）收尾插件对齐入口：调 EngineManager.alignDshAiyayi
+     *  （target=官方源 latest 优先→回落声明版；失败不挡，真话落 boot-log）。 */
+    private void alignDshAiyayiFinalize(File rootfs, String latest) {
+        try {
+            BootLogFeed.stage("[案G] 插件对齐（dsh-aiyayi 落后即升，官方 registry）");
+            String r = EngineManager.alignDshAiyayi(MainActivity.this, rootfs, latest);
+            BootLogFeed.ok("[案G] 插件对齐收口：" + r);
+        } catch (Throwable t) {
+            BootLogFeed.fail("[案G] 插件对齐异常（不挡拉起）："
+                    + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
+        }
+    }
+
     private void toast(String msg) {
         try { android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show(); }
         catch (Throwable ignore) {}
@@ -1186,6 +1759,7 @@ public class MainActivity extends Activity {
     private static final String K_AUTOLAUNCH_VER = "autoLaunchDoneVer";
     /** vc47：自动点火钮 tag（autoTapRelaunch 按它命中——文案解耦，生产 69 回炉案同源防）。 */
     private static final String AUTO_TAP_TAG = "vc70.autoTapRelaunch";
+    private static final String REAL_CAUSE_TAG = "vc84.realCause"; // vc84：真实死因行 tag（生产壳 L1205 同款）
 
     /** 本次安装后首启判定：包 versionCode 与标记不一致=新装/升级后首启。 */
     /** vc44 ④：自动拉起开关（默认关）——读 3091 面板 config.json 的 auto_relaunch
@@ -1275,6 +1849,19 @@ public class MainActivity extends Activity {
         st.setGravity(android.view.Gravity.CENTER);
         st.setPadding(0, dp(10), 0, 0);
         page.addView(st);
+
+        // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
+        //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
+        //      平时 GONE；失败路径 refreshEngineCause() 填充后可见。（生产壳 L1292-1302 同款移植）
+        final TextView realCause = new TextView(this);
+        realCause.setTextColor(Color.parseColor("#FFB84C"));
+        realCause.setTextSize(12);
+        realCause.setTypeface(Typeface.MONOSPACE, Typeface.BOLD); // 等宽加粗（真死因原文行）
+        realCause.setGravity(android.view.Gravity.CENTER);
+        realCause.setPadding(0, dp(8), 0, 0);
+        realCause.setVisibility(View.GONE);
+        realCause.setTag(REAL_CAUSE_TAG); // vc70 教训：按 tag 命中（文案解耦）
+        page.addView(realCause);
 
         Button back = new Button(this);
         back.setText("先回主面板");
@@ -1378,6 +1965,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** vc84 ④：插页真实死因行按 tag 命中（生产壳 L1532-1541 同款移植）。 */
+    private TextView findRealCauseView(View page) {
+        if (!(page instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup pg = (android.view.ViewGroup) page;
+        for (int i = 0; i < pg.getChildCount(); i++) {
+            View c = pg.getChildAt(i);
+            if (REAL_CAUSE_TAG.equals(c.getTag()) && c instanceof TextView) return (TextView) c;
+        }
+        return null;
+    }
+
+    /** v0.4.48（A3 伴生）：文件拷贝小工具（下载三件同步 base 目录用；不覆盖语义=直接写）。 */
+    private static void copyFileTo(File src, File dst) throws Exception {
+        java.io.FileInputStream in = new java.io.FileInputStream(src);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(dst);
+        byte[] buf = new byte[65536];
+        int n;
+        try {
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        } finally {
+            try { in.close(); } catch (Throwable ignore) {}
+            try { out.close(); } catch (Throwable ignore) {}
+        }
+    }
+
     private void doRelaunch(final Button go, final TextView st) {
         // vc21 ①/vc23 ②：修复语义——先双口探活（3092 引擎 + 3093 面板），环境其实活着
         //（竞态恢复/误判）就不重跑启动链直接进面板。vc22 后 JS 活了，"活"的口径必须
@@ -1468,6 +2080,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
+                    BootLogFeed.openDeathCauseCatch(); // vc84 ④：开死亡证据捕获窗（本轮专属；生产壳 L1473 同款）
                     EngineManager.start(MainActivity.this,
                             EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                     EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
@@ -1478,9 +2091,44 @@ public class MainActivity extends Activity {
                 } catch (final Exception e) {
                     relaunchTickerOn = false;
                     EngineLog.append(MainActivity.this, "relaunch FAILED: " + e.getMessage());
+                    final String cause = BootLogFeed.takeDeathCause(); // vc84：关窗取死因（生产壳 L1484 同款）
+                    // 案4（relaunch 版本闸自愈，生产壳 L1488-1506 同款移植）：死因命中
+                    // 「disabling profile plugin row」+「incompatible with dsh」双指纹且未超限
+                    // （2 次防风暴）→ 合流触发 EngineEnsure 定版对齐+重试拉起。超限/非指纹
+                    // → 走原报丧态（realCause 行+钮恢复）。
+                    final String deathText = (e.getMessage() == null ? "" : e.getMessage() + "\n")
+                            + cause;
+                    if (EngineEnsure.versionGateHealEligible(deathText)) {
+                        runOnUiThread(new Runnable() { @Override public void run() {
+                            refreshTerminal();
+                            View pg2 = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            TextView rc2 = findRealCauseView(pg2);
+                            if (rc2 != null) {
+                                rc2.setText("版本闸拦截（插件与引擎代次错位）——自动定版对齐中（案4，"
+                                        + EngineEnsure.healCountForTest() + "/2）…\n" + deathText.trim());
+                                rc2.setVisibility(View.VISIBLE);
+                            }
+                        }});
+                        EngineEnsure.ensure(MainActivity.this, "version-gate-heal");
+                        return;
+                    }
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             refreshTerminal(); // 失败行已由 fail() 写入流（红色置顶复述）
+                            // vc84 ④：真实死因行上屏（exitCode+引擎最后一行错误）——
+                            // 替代"笼统 adb 文案"（生产壳 L1510-1527 同款移植）
+                            View pg = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            TextView rc = findRealCauseView(pg);
+                            if (rc != null) {
+                                String msg = e.getMessage() == null ? "" : e.getMessage();
+                                String shown = "";
+                                if (msg != null && !msg.isEmpty()) shown += msg + "\n";
+                                if (!cause.isEmpty()) shown += cause;
+                                if (!shown.isEmpty()) {
+                                    rc.setText(shown.trim());
+                                    rc.setVisibility(View.VISIBLE);
+                                }
+                            }
                             go.setEnabled(true);
                         }
                     });
@@ -1741,14 +2389,20 @@ public class MainActivity extends Activity {
         page.setPadding(p, dp(48), p, dp(20));
 
         TextView cap = new TextView(this);
-        cap.setText("环境自举（过渡路线 A）");
+        // 案I（vc92，李浩 14:17"可以把dshgo的内容去掉了"）：过渡路线 A 文案退役——
+        // 案5 架构落地后主线=「下载 base 环境包（gitee）/ 从本地环境包导入 / 引擎自动
+        // 安装」三条路。（生产壳 L1819-1829 同款文案移植；DSH-Go 直取代码链本壳无依赖，
+        // 探测链 startBootstrap 保留不动）
+        cap.setText("环境自举");
         cap.setTextColor(Color.WHITE);
         cap.setTextSize(20);
         cap.setTypeface(Typeface.DEFAULT_BOLD);
         page.addView(cap);
 
         TextView sub = new TextView(this);
-        sub.setText("首次使用：从本机已装的 DSH-Go 直取运行时，拉起娅伊自己的全套环境。\n流量 0（全程本机读取），预计首次耗时 2-5 分钟。");
+        sub.setText("三条路：① 下载 base 环境包（gitee Release，推荐）；\n"
+                + "② 从本地环境包导入（/sdcard/aiyayi/base/ 三件套）；\n"
+                + "③ 引擎自动安装（环境就绪后 npm 拉 latest，无需手动）。");
         sub.setTextColor(Color.parseColor("#AAAAAA"));
         sub.setTextSize(13);
         sub.setPadding(0, dp(10), 0, dp(16));
@@ -1765,13 +2419,44 @@ public class MainActivity extends Activity {
         page.addView(bootBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        bootBtn = new Button(this);
-        bootBtn.setText("修复环境");   // vc21：与插页按钮同口径（拉起→修复语义）
-        bootBtn.setEnabled(false);
-        bootBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { startBootstrap(); }
+        // 案J①（vc93，李浩 14:35）：下载钮置顶（三路顺序 下载/导入/刷新——生产壳
+        // L1834-1844 同款；本壳下载动作=env-upgrade?source=gitee 深链交 APP 全链）。
+        basePackDlBtn = new Button(this);
+        basePackDlBtn.setText("① 下载 base 环境包（gitee Release）");
+        basePackDlBtn.setEnabled(false);
+        basePackDlBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startBasePackDownload(); }
         });
-        page.addView(bootBtn, new LinearLayout.LayoutParams(
+        page.addView(basePackDlBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // vc74：本地环境包导入（生产壳 L1876-1883 同款）——从 /sdcard/aiyayi/base/
+        // 找 rootfs-*.tar.xz + .manifest.json 对，走 bootstrapFromFile 原链。
+        localPackBtn = new Button(this);
+        localPackBtn.setText("从本地环境包导入…");
+        localPackBtn.setEnabled(false);
+        localPackBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startLocalPackImport(); }
+        });
+        page.addView(localPackBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // vc77：base 目录无包时的引导行（生产壳 L1886-1893 同款：#E8B84C 12sp GONE）。
+        basePackGuide = new TextView(this);
+        basePackGuide.setTextColor(Color.parseColor("#E8B84C"));
+        basePackGuide.setTextSize(12);
+        basePackGuide.setPadding(0, dp(6), 0, 0);
+        basePackGuide.setVisibility(View.GONE);
+        page.addView(basePackGuide, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // vc85 追加件：导入页「刷新」钮（生产壳 L1896-1903 同款）——重跑 base 扫描。
+        basePackRefreshBtn = new Button(this);
+        basePackRefreshBtn.setText("刷新（重新扫描导入目录）");
+        basePackRefreshBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { refreshLocalPack(); }
+        });
+        page.addView(basePackRefreshBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         bootHint = new TextView(this);
@@ -1784,6 +2469,7 @@ public class MainActivity extends Activity {
     /** 探测 DSH-Go 并刷引导页状态（onCreate 后异步跑）。 */
     private void runProbe() {
         if (bootStatus == null) return; // 已进入面板态，不需要
+        probeLocalPackAsync();          // selftest-v0.4.48（A2）：base 探测+fresh 自动链（与 DSH-Go 探测并行，互不阻塞；生产壳 L2612 同位）
         setBootStatus("正在检测 DSH-Go…", false);
         new Thread(new Runnable() {
             @Override public void run() {
@@ -2055,7 +2741,17 @@ public class MainActivity extends Activity {
     // v0.5.0 自举引导页控件引用
     private TextView bootStatus, bootHint;
     private android.widget.ProgressBar bootBar;
+    // 案L（vc93，生产壳同款）：bootBtn 退役删除（三路布局接管）——变量保留（showBootError/
+    // runProbe 重试文案引用判空零动作；本壳 startBootstrap DSH-Go 直取链保留待后续裁决）。
     private Button bootBtn;
+    // selftest-v0.4.48（A1+A4）：三路自举页新钮引用（生产壳 L1946-1948 同名同形）+
+    // 案O 状态机字段（busyState/BUSY_LOCK 生产壳 L2184-2186 同款）。
+    private Button localPackBtn;
+    private Button basePackDlBtn;
+    private Button basePackRefreshBtn;
+    private TextView basePackGuide;
+    private static final Object BUSY_LOCK = new Object();
+    private volatile String busyState = "idle";
 
     // ==================== vc15 钉④：历史横幅生命周期 ====================
     // 原病灶（五钉之一）：showEngineBanner 无消失时机、同屏多次 addView 叠加，

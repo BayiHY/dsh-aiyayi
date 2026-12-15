@@ -128,12 +128,50 @@ public final class BootLogFeed {
     /** 最后事件时刻（epoch ms）；0=尚无事件。 */
     public static long lastEventAt() { return lastEventAt; }
 
+    // ==================== vc84 ④真实死因透出（K20"no such adb"误导案收口） ====================
+    // 抓取原理：log() 是全部死亡证据的漏斗（stdout tailer→RAW / drain→RAW / 退出报告→FAIL）。
+    // 拉起失败时死亡现场行（版本闸 disabling…incompatible / ERR_* / exitCode=…）都从这过。
+    // 开窗时机=doRelaunch 拉起前；读窗=插页失败路径（读后自动关窗，窗内证据只认本轮）。
+    private static volatile boolean lastCauseCatch = false;
+    private static volatile String lastDeathCause = "";
+
+    /** vc84：开死亡证据捕获窗（拉起前调；清上一轮死因，只认本轮）。 */
+    public static void openDeathCauseCatch() {
+        lastCauseCatch = true;
+        lastDeathCause = "";
+    }
+
+    /** vc84：读本轮死亡现场（读后自动关窗；无证据返回空串）。 */
+    public static String takeDeathCause() {
+        lastCauseCatch = false;
+        return lastDeathCause;
+    }
+
+    /** vc84：死亡窗内 RAW/FAIL 行特征捕获（log 主链调用；命中特征才收，防噪声灌爆）。 */
+    private static void maybeCatchDeath(String level, String text) {
+        if (!lastCauseCatch || text == null) return;
+        String t = text.toLowerCase(java.util.Locale.US);
+        boolean hit = t.contains("incompatible")            // 版本闸死法：disabling profile plugin row llm: dsh-llm@rc.5 incompatible with dsh@rc.1
+                || t.contains("disabling profile plugin")   // 插件禁用行（版本闸前半句独立出现时也收）
+                || t.contains("cannot find module")         // ERR_MODULE_NOT_FOUND
+                || t.contains("err_")                       // ERR_* 族
+                || t.contains("exitcode=")                  // 退出报告行（exitCode=N 存活=Ns）
+                || t.contains("exited with code")
+                || t.contains("eaddrinuse")
+                || t.contains("zod");                       // zod ESM 解析崩族（vc82 已知雷）
+        if (hit && lastDeathCause.length() < 800) {
+            String cand = text.length() > 400 ? text.substring(0, 400) + "…" : text;
+            lastDeathCause = lastDeathCause.isEmpty() ? cand : lastDeathCause + "\n" + cand;
+        }
+    }
+
     public static void log(String level, String text) {
         // ② v0.5.16：log 全链 catch Throwable——任何单点异常降级内存流+Log.e 全栈，
         // 绝不许弄死调用线程（两版修 scrub 的教训：真正死掉的是线程本身）。
         try {
             lastEventAt = System.currentTimeMillis();
             long t0 = System.currentTimeMillis();
+            maybeCatchDeath(level, text); // vc84：死亡窗内证据捕获（脱敏前后原文口径——死因行无凭据值）
             String safe = scrubDisabled ? text : timedScrub(text);
             if (safe == null) { // 看门狗熔断返回
                 safe = "[MASK-FAILED] " + text; // 本行放行原文+标记（安全/可用权衡记录在案）

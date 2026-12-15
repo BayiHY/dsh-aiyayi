@@ -743,20 +743,40 @@ public final class MigImporter {
                 + "fi\n"
                 + "if [ -n \"$PNPM\" ]; then\n"
                 + "  # r9（第七场定案）：面板依赖照旧 + 引擎包必须落 /opt/dsh——原脚本只装 profiles/web 却报 ok 是假绿灯（r7 案实证）。\n"
-                + "  if (cd /root/.dsh-launch/profiles/web && $PNPM install >> \"$LOG\" 2>&1); then\n"
+                + "  # vc80：panel 段 cd 前先判目录——minimal rootfs 包内无 profiles/web（dsh-launch 条目 0），\n"
+                + "  # cd 必败且曾把整个守卫拖 ~55s（boot-log 实证）。目录缺失说明面板 web 依赖还没铺，\n"
+                + "  # panel 段无从谈起，记 skip 不算 failed；守卫核心语义（/opt/dsh 引擎依赖正装 +\n"
+                + "  # bin.js 自证清标志）不受影响——该装的引擎包照装，不跳过。\n"
+                + "  if [ ! -d /root/.dsh-launch/profiles/web ]; then\n"
+                + "    echo '[mig] panel dir absent (minimal rootfs), skip panel deps' >> \"$LOG\" 2>/dev/null\n"
+                + "  # 0.4.51 vc84 刀3c（李浩定：首装 latest 解析必须查官方源——npmmirror\n"
+                + "  #  元数据滞后会首装就装到旧版，12-15 1.31.1 实弹案）；显式 --registry\n"
+                + "  #  覆盖 proot 环境 pnpm_config_registry（npmmirror）。引擎段（/opt/dsh）\n"
+                + "  #  源不动（大包走镜像口径本轮不变）。\n"
+                + "  elif (cd /root/.dsh-launch/profiles/web && $PNPM install --registry=https://registry.npmjs.org >> \"$LOG\" 2>&1); then\n"
                 + "    echo '[mig] panel deps ok' >> \"$LOG\" 2>/dev/null\n"
                 + "  else\n"
                 + "    wr done \"$PNPM\" failed \"panel pnpm install exited nonzero (see LOG)\"\n"
                 + "    echo '[mig] panel pnpm install FAILED (flag kept, retry next launch)'\n"
                 + "  fi\n"
                 + "  # 引擎包正装：/opt/dsh 无清单时引最小壳（引擎根依赖），有清单直接 install。\n"
-                + "  if [ ! -f /opt/dsh/package.json ]; then\n"
-                + "    printf '{\"name\":\"dsh-engine-root\",\"private\":true,\"dependencies\":{\"@deepseek-ai/dsh\":\"latest\"}}\\n' > /opt/dsh/package.json 2>>\"$LOG\"\n"
-                + "  fi\n"
-                + "  if (cd /opt/dsh && $PNPM install >> \"$LOG\" 2>&1); then\n"
-                + "    echo '[mig] engine deps ok' >> \"$LOG\" 2>/dev/null\n"
+                + "  # vc84：bin.js 已在位时跳过引擎段——防降级（base 骨架钉 rc.1，导入收尾可能已\n"
+                + "  # npm install 到 rc.5；pnpm 不读 package-lock.json，无条件 install 会按钉版装回 rc.1）。\n"
+                + "  # fresh 装机口径（0.4.50 vc83）：/opt/dsh 整目录缺席时先 mkdir -p 落位（sh 内\n"
+                + "  # printf 无父目录必炸 `cannot create ...: Directory nonexistent`——selftest 0.4.49\n"
+                + "  # r1 导入 RAW 尾实锤），再引最小壳+pnpm install 从零装 latest。\n"
+                + "  if [ -f /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js ]; then\n"
+                + "    echo '[mig] engine deps already ok (bin.js present), skip engine install' >> \"$LOG\" 2>/dev/null\n"
                 + "  else\n"
-                + "    echo '[mig] engine pnpm install FAILED (see LOG)' >> \"$LOG\" 2>/dev/null\n"
+                + "    [ -d /opt/dsh ] || mkdir -p /opt/dsh\n"
+                + "    if [ ! -f /opt/dsh/package.json ]; then\n"
+                + "      printf '{\"name\":\"dsh-engine-root\",\"private\":true,\"dependencies\":{\"@deepseek-ai/dsh\":\"latest\"}}\\n' > /opt/dsh/package.json 2>>\"$LOG\"\n"
+                + "    fi\n"
+                + "    if (cd /opt/dsh && $PNPM install >> \"$LOG\" 2>&1); then\n"
+                + "      echo '[mig] engine deps ok' >> \"$LOG\" 2>/dev/null\n"
+                + "    else\n"
+                + "      echo '[mig] engine pnpm install FAILED (see LOG)' >> \"$LOG\" 2>/dev/null\n"
+                + "    fi\n"
                 + "  fi\n"
                 + "  # r9 裁决①自证：bin.js 真在位才许 ok 清标志；否则 FAIL+路径线索，标志保留重试。\n"
                 + "  if [ -f /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js ]; then\n"
@@ -785,6 +805,9 @@ public final class MigImporter {
      *  rootfs 内 .dsh-launch 是迁移落位的活文件，补依赖=改包内副本（applyOne 落位自然生效）
      *  + 每次导入都补（幂等；rootfs 整包换代不清 .dsh-launch=home.carry 语义，不丢）。
      *  vc40 ⑨：版本号不再硬编码——从引擎侧实装件真值读（见 harnessRemoteVersion）。
+     *  0.4.51 vc84 刀3b（案G 声明去钉版）：声明改 "^" + version 活水——钉版会把守卫
+     *  链锁死在写死版本（实装件是当次快照，npm 发新版它不知道）；^ 区间随守卫链
+     *  pnpm install 吃最新兼容版。
      *  @return 补装动作说明（进结果日志；null=无该文件/已存在）。 */
     static String patchHarnessRemote(File stagingRoot, String version) {
         File pj = new File(stagingRoot, "dsh-home/profiles/web/package.json");
@@ -795,11 +818,11 @@ public final class MigImporter {
             org.json.JSONObject deps = o.optJSONObject("dependencies");
             if (deps == null) { deps = new org.json.JSONObject(); o.put("dependencies", deps); }
             if (deps.has("ds-harness-remote")) return "已存在（跳过）";
-            deps.put("ds-harness-remote", version);
+            deps.put("ds-harness-remote", "^" + version);
             java.io.FileOutputStream fo = new java.io.FileOutputStream(pj);
             fo.write(o.toString(2).getBytes("UTF-8"));
             fo.close();
-            return "已补 ds-harness-remote@" + version + "（守卫 pnpm 链将安装）";
+            return "已补 ds-harness-remote@^" + version + "（守卫 pnpm 链将安装）";
         } catch (Throwable t) {
             return "补装失败: " + t.getClass().getSimpleName();
         }
