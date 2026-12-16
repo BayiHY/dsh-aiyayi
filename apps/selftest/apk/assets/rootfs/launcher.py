@@ -606,7 +606,7 @@ def _self_instance_status():
                 pass
     else:
         info["uptime"] = None
-        info["message"] = "自家环境未拉起（runtime.pid 无活账 + 3090 无监听）——在 APP 迁移页点「拉起环境」"
+        info["message"] = "自家环境未拉起（runtime.pid 无活账 + %d 无监听）——在 APP 迁移页点「拉起环境」" % SELF_ENGINE_PORT
     # vc41 ③【挂账·本轮不修】：3090 挂起案——TCP LISTEN 在（宿主 netstat 见 3090/3091 监听+CLOSE_WAIT
     # 积压）但 HTTP 零应答（recv timeout，宿主侧 curl 同 000），形态=node event loop 冻死/
     # accept 积压不消费。本轮不修，复现后取证（jstack 不可用→node 场景用 kill -USR1/
@@ -1111,7 +1111,7 @@ def api_engine_restart():
     运行中重复触发→ApiError(409, "restart in progress ...")；不排队不重入。
     引擎本来就不在=不拒绝，走"启动"语义（幂等）。"""
     if not SELF_MODE:
-        return {"ok": False, "error": "restart 仅自家环境模式（3091）支持"}
+        return {"ok": False, "error": "restart 仅自家环境模式（%d）支持" % SELF_PANEL_PORT}
     # 幂等保护①：非阻塞抢锁，抢不到=有重启在途（worker 全程持锁）
     if not RESTART_LOCK.acquire(blocking=False):
         cur = dict(RESTART_STATE)
@@ -1288,7 +1288,7 @@ def pgrp_members(pgid):
 def api_stop(self=None):
     if SELF_MODE:
         # vc45 ①：启停权交还——按 runtime.pid 账本停自家引擎（SIGTERM 整组→等 3s→SIGKILL）。
-        # 红线复检：cmdline 必须是 3090 引擎特征（bin.js+port 3090），否则拒绝（绝不误杀）。
+        # 红线复检：cmdline 必须是自家引擎特征（bin.js+port 自家引擎口），否则拒绝（绝不误杀）。
         pid = None
         try:
             pid = int(open(SELF_RUNTIME_PID).read().strip())
@@ -1297,14 +1297,14 @@ def api_stop(self=None):
         if not pid or pid <= 1 or pid == os.getpid():
             if _tcp_alive(SELF_ENGINE_PORT):
                 return {"ok": False, "self_mode": True,
-                        "error": "3090 在监听但 runtime.pid 无有效账——请经 APP 侧停止（EngineManager 链）"}
+                        "error": "%d 在监听但 runtime.pid 无有效账——请经 APP 侧停止（EngineManager 链）" % SELF_ENGINE_PORT}
             return {"ok": True, "self_mode": True, "message": "自家引擎未运行（账与端口一致）"}
         cmd_now = proc_cmdline(pid) or ""
         ok_cmd = ("@deepseek-ai/dsh/lib/bin.js" in cmd_now
-                  and re.search(r"--port[ =]3090\b", cmd_now))
+                  and re.search(r"--port[ =]%d\b" % SELF_ENGINE_PORT, cmd_now))
         if not ok_cmd:
             return {"ok": False, "self_mode": True,
-                    "error": f"runtime.pid 记的 pid {pid} 不是 3090 引擎特征（{cmd_trunc(cmd_now, 80)}），拒绝停止（红线）"}
+                    "error": f"runtime.pid 记的 pid {pid} 不是 {SELF_ENGINE_PORT} 引擎特征（{cmd_trunc(cmd_now, 80)}），拒绝停止（红线）"}
         pgid = proc_pgrp(pid)
         try:
             if pgid == pid:
@@ -1330,7 +1330,7 @@ def api_stop(self=None):
             pass
         return {"ok": True, "self_mode": True, "pid": pid,
                 "message": "自家引擎已停止（runtime.pid 已清；APP 侧探活自然感知）。"
-                           "注意：停止将同时关闭管理页（3091 与引擎同一环境），重新拉起请打开 APP。"}
+                           "注意：停止将同时关闭管理页（%d 与引擎同一环境），重新拉起请打开 APP。" % SELF_PANEL_PORT}
     with START_LOCK:
         rec = read_pidfile()
         if not rec:
@@ -1633,10 +1633,10 @@ def api_runtime_announce(body):
     写 proot 内本地账本 + 内存缓存。零落日志（token 值不进任何日志）。"""
     if not isinstance(body, dict):
         raise ApiError("请求体必须是 JSON 对象")
-    port = int(body.get("port") or 3090)
+    port = int(body.get("port") or SELF_ENGINE_PORT)
     token = str(body.get("token") or "")
-    if port != 3090:
-        raise ApiError("port 必须是 3090（自家引擎口）")
+    if port != SELF_ENGINE_PORT:
+        raise ApiError("port 必须是 %d（自家引擎口）" % SELF_ENGINE_PORT)
     doc = {"port": port, "token": token, "running": bool(token),
            "url": "http://127.0.0.1:%d/?token=%s" % (port, token) if token
                   else "http://127.0.0.1:%d/" % port,
@@ -1654,7 +1654,7 @@ def api_runtime_announce(body):
 
 def _mig_runtime_url():
     """读自家环境实时地址（vc40 ①）：账本文件→内存缓存→None。
-    alive=TCP connect 3090 实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
+    alive=TCP connect 自家引擎口实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
     d = None
     try:
         with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as f:
@@ -1663,7 +1663,7 @@ def _mig_runtime_url():
         d = _RUNTIME_MEM.get("data")
     if d is None:
         return None
-    port = int(d.get("port") or 3090)
+    port = int(d.get("port") or SELF_ENGINE_PORT)
     d = dict(d)
     d["alive"] = _tcp_alive(port, 1.2)  # vc40：统一走 _tcp_alive（可测/可复用）
     return d
@@ -1694,7 +1694,7 @@ def api_instance_url(target=None):
         # （launcher-patch/APP 重报通常几秒内），最多 12s×2s；期间账本就绪即直通，不等死。
         rt = _mig_runtime_url()
         if not (rt and rt.get("alive") and rt.get("running") and rt.get("token")) \
-                and _tcp_alive(3090, 1.2):
+                and _tcp_alive(SELF_ENGINE_PORT, 1.2):
             for _ in range(6):
                 time.sleep(2.0)
                 rt = _mig_runtime_url()
@@ -1703,17 +1703,18 @@ def api_instance_url(target=None):
         if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
-                    "port": rt.get("port", 3090)}
-        if rt is None and _tcp_alive(3090, 1.2):
-            # vc40 ①：账本空+引擎端口活=3091 重启后账本丢失（等 APP 重报/用户重拉）
-            return {"ok": False, "runtime_alive": "unknown", "port": 3090,
-                    "error": "自家引擎 3090 在运行但面板没有它的地址账本（3091 可能刚重启）"
-                             "——等 APP 重报，或在 APP 重新拉起一次"}
+                    "port": rt.get("port", SELF_ENGINE_PORT)}
+        if rt is None and _tcp_alive(SELF_ENGINE_PORT, 1.2):
+            # vc40 ①：账本空+引擎端口活=面板重启后账本丢失（等 APP 重报/用户重拉）
+            return {"ok": False, "runtime_alive": "unknown", "port": SELF_ENGINE_PORT,
+                    "error": ("自家引擎 %d 在运行但面板没有它的地址账本（面板口 %d 可能刚重启）"
+                              "——等 APP 重报，或在 APP 重新拉起一次"
+                              % (SELF_ENGINE_PORT, SELF_PANEL_PORT))}
         if SELF_MODE:
             # vc42 ②（李浩拍板：APP 全面切断 308x 兜底）：自家面板 runtime 不可用=如实报，
             # 绝不静默回落 3081 受管实例（旧世界入口不进 APP 可达面）
-            return {"ok": False, "runtime_alive": False, "port": 3090, "self_mode": True,
-                    "error": "自家环境未拉起（3090 无监听）——在 APP 点「拉起环境」后再进 DSH"}
+            return {"ok": False, "runtime_alive": False, "port": SELF_ENGINE_PORT, "self_mode": True,
+                    "error": "自家环境未拉起（%d 无监听）——在 APP 点「拉起环境」后再进 DSH" % SELF_ENGINE_PORT}
         base_res = _api_instance_url_managed()
         if isinstance(base_res, dict):
             base_res["runtime_alive"] = False
@@ -1729,16 +1730,16 @@ def api_instance_url(target=None):
                 return {"ok": True, "target": "runtime",
                         "url": _rt["url"], "token": _rt["token"],
                         "source": "runtime-url", "runtime_alive": True,
-                        "port": _rt.get("port", 3090)}
+                        "port": _rt.get("port", SELF_ENGINE_PORT)}
             return {"ok": False, "target": "runtime", "runtime_alive": False,
-                    "port": _rt.get("port", 3090),
-                    "error": "runtime-url.json 有账本但 3090 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」"}
+                    "port": _rt.get("port", SELF_ENGINE_PORT),
+                    "error": "runtime-url.json 有账本但 %d 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」" % SELF_ENGINE_PORT}
         # 账本缺失/无 token→先看 3090 实活（vc67 诚实文案：面板重启窗口账本未就绪是
         # 常态真空，如实报"在运行但账本未就绪"，不再误导用户去点「拉起环境」）。
-        if _tcp_alive(3090, 1.2):
+        if _tcp_alive(SELF_ENGINE_PORT, 1.2):
             return {"ok": False, "target": "runtime", "runtime_alive": "unknown",
-                    "port": 3090,
-                    "error": "引擎 3090 在运行，但地址账本未就绪（面板刚重启）——稍候几秒再点朗读"}
+                    "port": SELF_ENGINE_PORT,
+                    "error": "引擎 %d 在运行，但地址账本未就绪（面板刚重启）——稍候几秒再点朗读" % SELF_ENGINE_PORT}
         # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
         # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
         # token。判据=日志里出现 3090 端口的 dsh web 行（新环境专用端口）。
@@ -1753,17 +1754,17 @@ def api_instance_url(target=None):
                     "error": f"新环境未拉起（读不到实例日志：{exc}）"}
         toks = []
         for u in re.findall(r"dsh web:\s*(\S+)", tail):
-            if ":3090/" not in u and ":3090?" not in u:
+            if (":%d/" % SELF_ENGINE_PORT) not in u and (":%d?" % SELF_ENGINE_PORT) not in u:
                 continue
             m = re.search(r"[?&]token=([A-Za-z0-9_.\-]+)", u)
             if m:
                 toks.append(m.group(1))
         if toks:
             return {"ok": True, "target": "runtime",
-                    "url": f"http://127.0.0.1:3090/?token={toks[-1]}", "token": toks[-1],
+                    "url": f"http://127.0.0.1:{SELF_ENGINE_PORT}/?token={toks[-1]}", "token": toks[-1],
                     "source": "runtime-log"}
         return {"ok": False, "target": "runtime",
-                "error": "新环境未拉起或日志无 3090 token 行（先在 APP 里点「拉起环境」）"}
+                "error": "新环境未拉起或日志无 %d token 行（先在 APP 里点「拉起环境」）" % SELF_ENGINE_PORT}
 
     return _api_instance_url_managed()  # target=managed：旧口径强制路径
 
@@ -2628,7 +2629,7 @@ def _plugin_worker(target):
             # vc38 ③自家口径：3090 活时才需要停（信号发不出也无妨——pnpm 改的是盘上文件，
             # 引擎内存态回写风险由「重启生效」链兜：装完引导 APP 重拉）；死实例跳过停。
             if _tcp_alive(SELF_ENGINE_PORT):
-                _plugin_set(step="检测到自家引擎 3090 在跑（盘上装新版本，装完请经 APP 重启生效）")
+                _plugin_set(step="检测到自家引擎 %d 在跑（盘上装新版本，装完请经 APP 重启生效）" % SELF_ENGINE_PORT)
             else:
                 _plugin_set(step="自家引擎未运行（跳过停止，直接装）")
         else:
@@ -3394,7 +3395,8 @@ def _env_health_impl():
                           "value": "可用 %d MB" % avail_mb})
         except Exception as exc:
             items.append({"item": "内存水位", "ok": False, "value": str(exc)[:60]})
-        for label, port in (("自家面板 3091", SELF_PANEL_PORT), ("自家引擎 3090", SELF_ENGINE_PORT)):
+        for label, port in (("自家面板 %d" % SELF_PANEL_PORT, SELF_PANEL_PORT),
+                            ("自家引擎 %d" % SELF_ENGINE_PORT, SELF_ENGINE_PORT)):
             ok = _tcp_alive(port, 1.0)
             items.append({"item": "端口 " + label, "ok": ok, "value": "监听中" if ok else "无监听"})
         items.append({"item": "引擎 pidfile", "ok": os.path.isfile(SELF_RUNTIME_PID),
@@ -5170,12 +5172,12 @@ class LauncherHandler(BaseHTTPRequestHandler):
         page = page.replace("__AY_ENGINE_PORT__", str(SELF_ENGINE_PORT))
         if SELF_MODE:
             page = page.replace("__FOOTER_EXTRA__",
-                "自家环境面板（管理页）· 引擎 3090 · 停止/拉起引擎请在 APP 侧操作")
+                "自家环境面板（管理页）· 引擎 %d · 停止/拉起引擎请在 APP 侧操作" % SELF_ENGINE_PORT)
             page = page.replace("__EK_DESC__",
-                "引擎在自家环境 rootfs 内 /opt/dsh（本面板管理自家环境 3090），随环境版本走。「检查更新」=本地 rootfs 版本 vs APP 内资产版本真对比；有差 → 「更新待部署」经 APP 重解包部署（aiyayi://env-upgrade，配置自动迁移）。")
+                "引擎在自家环境 rootfs 内 /opt/dsh（本面板管理自家环境 %d），随环境版本走。「检查更新」=本地 rootfs 版本 vs APP 内资产版本真对比；有差 → 「更新待部署」经 APP 重解包部署（aiyayi://env-upgrade，配置自动迁移）。" % SELF_ENGINE_PORT)
             page = page.replace("__REDLINE_NOTE__",
-                "红线：自家面板只描述/管理自家环境（3090 引擎/3091 面板）；宿主 308x 账本不掺和。")
-            page = page.replace("__WD_NOTE__", "（自家面板=自家引擎探活 3090）")
+                "红线：自家面板只描述/管理自家环境（%d 引擎/%d 面板）；宿主 308x 账本不掺和。" % (SELF_ENGINE_PORT, SELF_PANEL_PORT))
+            page = page.replace("__WD_NOTE__", "（自家面板=自家引擎探活 %d）" % SELF_ENGINE_PORT)
             # vc44 ③：迁移卡在自家页面整个隐藏（迁移=老世界→新世界单程票，SELF 世界无迁移需求；
             # 入口只保留在 APP 迁移页）
             page = page.replace("__MIG_TILE__", "")
