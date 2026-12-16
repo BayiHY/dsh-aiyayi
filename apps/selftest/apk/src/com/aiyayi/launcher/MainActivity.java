@@ -575,6 +575,11 @@ public class MainActivity extends Activity {
         if (!RuntimeExtractor.isInstalled(getFilesDir())) {
             runProbe();
         }
+        // ★vc93 治本配套（dsh-click-enginekill B 条）：stale(401/403) 时面板经桥 open
+        // 把 APP 带到前台来"请重报 token"——这条通道的落点就是这里：APP 一回前台就
+        // 把当前 token 重新 announce 给面板账本（EngineManager.refreshAnnounce 自带
+        // 引擎活+token 在手的守卫，引擎死时零动作）。只重发账本、绝不动引擎进程。
+        try { EngineManager.refreshAnnounce(this); } catch (Throwable ignore) {}
     }
 
     // ==================== fix8：存储权限自检引导 ====================

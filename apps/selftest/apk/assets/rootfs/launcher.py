@@ -759,13 +759,16 @@ def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0, retries=0):
     return False
 
 
-def _engine_token_probe(url, timeout=2.5):
+def _engine_token_probe(url, timeout=4.5):
     """账本 token 有效性 HTTP 核验（2026-12-16 agent-5 根因配套）：带 token 的 URL
     真发一次请求看应答——200/3xx=有效；401/403=token 过期（引擎重启后轮换，账本
     留旧值）；无 HTTP 应答=down（引擎没起来，另走引导）。返回 "ok"|"stale"|"down"。
     只看状态码不看正文，token 值零落日志。区别于 _tcp_alive/_engine_http_alive：
     后两者只证"引擎在听"，401 门内 token 是否仍有效管不着——面板"自认知有效
-    实际 401"（unauthorized 进不去 DSH）的根治即在此。"""
+    实际 401"（unauthorized 进不去 DSH）的根治即在此。
+    ★vc93 治本（dsh-click-enginekill 根因）：超时 2.5s→4.5s 放宽——慢一拍的引擎
+    别被误判成 down（down 会进自动重拉链）。401/stale 与 down 在此严格分流：
+    stale 只代表 token 过期≠引擎死，绝不喂自动重拉。"""
     try:
         urllib.request.urlopen(url, timeout=timeout)
         return "ok"
@@ -807,8 +810,10 @@ class _StatusOracle(object):
             self._detail = str(detail)[:200]
 
     def probe(self, retries=0):
-        """唯一探活入口：retries=0 三腿/探死快失败；retries=1 读端口径消抖（案N）。"""
-        return _engine_http_alive(timeout=1.5, retries=retries)
+        """唯一探活入口：retries=0 三腿/探死快失败；retries=1 读端口径消抖（案N）。
+        ★vc93 治本：超时 1.5s→3.0s 放宽（重启负载/慢机窗不够时误判"拉起中"的
+        假阴性根因之一）——读端口径 retries=1 消抖保留，慢一拍不再误判死。"""
+        return _engine_http_alive(timeout=3.0, retries=retries)
 
     def feed(self, event, alive=None, detail=""):
         """唯一写者：transition(event)。事件=start/stop/restart/install/alive/done/timeout。
@@ -1438,20 +1443,71 @@ class ApiError(Exception):
 
 
 # ===== vc91：面板侧 down/stale 自动重拉引擎（治本空缺闭环）=====
-# 现状：面板探到 3092 stale/down 只出文案引导用户手动拉（api_instance_url 的
-# stale/down 分支），面板侧无自动重拉路径——引擎冻死（do_wait 挂起）期间用户
-# 只能手动点「拉起环境」。本批补：探到 down/stale 连续 2 次（防抖）→ 自动触发
-# 一次 api_engine_restart()（复用现成重启链：stop→探死→交 APP 拉→探活，含
-# 防重启锁）；限次=每 10 分钟最多 1 次（防死循环/频繁重启）。零新安全面：
-# 不新开 exec shell 口子，只挂既有 /api/engine/restart 端点。
+# ★★vc93 治本改版（dsh-click-enginekill 根因，2026-12-16）：自动重拉整体禁用。
+# vc91 原口径（探到 down/stale 连续 2 次→自动 api_engine_restart()）被实测证伪为
+# 误杀闭环：判活物理基础不稳（token 轮换 vs 账本重报窗口、超时偏短）时，401(stale)
+# 也被当"引擎死"计数，前端六处 jfetch instance_url（进入/长按/刷新）每次都喂计数，
+# 密集点「进入 DSH」凑满 2 次 → 无条件 SIGTERM/SIGKILL 杀掉账本里活着的引擎 pid，
+# 且 start 腿拉不起 → 引擎净死亡。硬底线（lead 2026-12-16 定）：本轮交付后任何用户
+# 前端动作都绝不能触发引擎 stop——故：
+#   ①api_instance_url 全路径 allow_relaunch 默认 False（查询语义，永不喂 feed）；
+#   ②_auto_relaunch_feed 保留计数与文案（观察能力），触发出口=永 no-op（D 条硬底线：
+#     没有专用后台探活节拍前，宁可不自动修，也绝不自动杀）；
+#   ③stale(401/403) 永远不当"引擎死"：只引导 APP 重报 token（engine-reannounce 深链）；
+#   ④down 才可能进重拉链，且重拉前必须过 _engine_down_confirm 二次确认（B 条）。
 _AUTO_RELAUNCH = {"n": 0, "last_fired": 0.0, "note": ""}
 _AUTO_RELAUNCH_N = 2           # 连续 2 次 down/stale 判稳（防抖，间隔由调用方轮询节流）
 _AUTO_RELAUNCH_COOLDOWN = 600  # 限次：10 分钟最多 1 次
 _AUTO_RELAUNCH_SEEN_STALE = False  # 本轮是否见过 stale（stale 也应重拉：账本 token 过期）
+_AUTO_RELAUNCH_DISABLED = True  # ★vc93：自动重拉总开关=False 时 feed 只计数不触发
+
+
+def _engine_down_confirm():
+    """B 条纵深防御：引擎"真死"二次确认（宽窗 + 双腿 HTTP 探）。
+
+    判死一次不可信（慢应答/重启负载/线程抢占都会假阴性）。真死判据=在
+    RESTART_STOP_TIMEOUT 级的宽窗内，_engine_http_alive(retries=2, timeout=3)
+    连续两轮都无任何 HTTP 应答（含 401 也算活）。任一轮有应答=引擎活着。
+    返回 True=确认真死（可进重拉链）；False=还活着（绝不 stop）。
+    绝不因本函数去 stop 任何进程——它只读。"""
+    # 第一轮：宽窗探活（retries=2 消抖，timeout=3s 放宽）
+    if _engine_http_alive(timeout=3.0, retries=2):
+        return False
+    # 第二轮：再给一次机会（引擎若正在慢启动，这轮往往就起来了）
+    time.sleep(1.5)
+    if _engine_http_alive(timeout=3.0, retries=2):
+        return False
+    return True
+
+
+def _request_runtime_reannounce():
+    """B 条：stale(401/403) 时请 APP 重报 token——绝不 stop/重启引擎。
+
+    401 只代表账本里的 token 过期（引擎重启后 token 轮换），引擎本身活着。
+    正确修复=让 EngineManager 把当前 token 重新 announce 到面板账本。
+    通道：桥 open 动词把 APP 带到前台（触发 APP 侧 announce/孤儿接管链），
+    绝不携带任何 stop 语义。
+    ★异步执行（fire-and-forget 后台线程）：_bridge_open_app 的 socket 连接最长
+    可达十几秒，绝不能在进入 DSH 的查询路径里同步阻塞（jfetch 15s 兜底会被拖）。
+    本函数立即返回，实际重报在后台跑，失败静默（不影响查询回执）。"""
+    app = _restart_world_app()
+    def _run():
+        try:
+            _bridge_open_app(app)
+        except Exception:
+            pass
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except Exception:
+        pass
 
 def _auto_relaunch_note(ar):
-    """自动重拉状态 → 附在 error 文案后的一句人话（给前端/日志看按钮有没有真在修）。"""
+    """自动重拉状态 → 附在 error 文案后的一句人话（给前端/日志看按钮有没有真在修）。
+    ★vc93：自动重拉已禁用，本函数只可能看到 triggered=False/disabled 的回执，
+    不再产出"已自动触发"文案（保持兼容：入参异常时一律空串）。"""
     if not isinstance(ar, dict):
+        return ""
+    if ar.get("disabled"):
         return ""
     if ar.get("triggered"):
         return "（已自动触发第 %d 次引擎重拉：%s）" % (
@@ -1462,8 +1518,13 @@ def _auto_relaunch_note(ar):
 
 def _auto_relaunch_feed(state):
     """探活结果喂自动重拉判定（state: 'down'|'stale'|'ok'）。返回 None=本轮不触发；
-    返回 dict 含触发结果（triggered/cooldown/note）。调用方在 api_instance_url 的
-    stale/down 分支喂——只喂不阻塞（全部在毫秒级内，绝不进 HTTP 长等待）。"""
+    返回 dict 含触发结果（triggered/cooldown/note）。
+    ★★vc93 治本（硬底线）：触发出口整体拆除——本函数只保留计数与文案观测，
+    任何 state 都绝不再调 api_engine_restart()。理由：判活物理基础不稳时
+    （token 轮换 vs 账本重报窗口、401≠引擎死、慢应答≠死），"自动判死自动重启"
+    在用户密集点击场景退化为"点一下杀一次引擎"。恢复自动重拉的前提（后续批次）：
+    ①专用后台探活节拍（唯一喂食源，前端动作永不喂）＋②down 二次确认＋③stale
+    永不进链。当前无节拍，宁可禁用（D 条：no-op 保留计数）。"""
     global _AUTO_RELAUNCH_SEEN_STALE
     if state == "ok":
         _AUTO_RELAUNCH["n"] = 0
@@ -1471,36 +1532,33 @@ def _auto_relaunch_feed(state):
         return None
     if state == "stale":
         _AUTO_RELAUNCH_SEEN_STALE = True
-    # down/stale 均计数（stale 也要重拉：账本 token 过期同样需要 APP 重报）
+    # down/stale 均计数（仅观测：供日志/回执看判死频率，不再触发任何动作）
     _AUTO_RELAUNCH["n"] += 1
+    if _AUTO_RELAUNCH_DISABLED:
+        # vc93 硬底线：触发出口拆除。连续判死达到阈值时只留痕一行（观测用），
+        # 绝不 stop/绝不动引擎进程。计数不清零（保持判死连击可观测），直到 ok 归零。
+        if _AUTO_RELAUNCH["n"] == _AUTO_RELAUNCH_N:
+            # B 条纵深防御：即使将来恢复自动重拉，"重拉前二次确认引擎真死"也是硬前置。
+            # 这里先跑一遍确认逻辑并留痕（观测：判断"判死"是真死还是慢一拍假阴性），
+            # 仍不触发任何动作（disabled 恒 True）。
+            try:
+                _really_dead = not _engine_down_confirm()
+            except Exception:
+                _really_dead = None
+            try:
+                with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as _f:
+                    _f.write("\n[launcher " + time.strftime("%Y-%m-%d %H:%M:%S")
+                             + "] [vc93-auto-relaunch] 引擎 %s 连续 %d 次判死（stale=%s，"
+                             "二次确认真死=%s）——自动重拉已禁用（vc93 治本），仅观测不动作\n"
+                             % (SELF_ENGINE_PORT, _AUTO_RELAUNCH["n"],
+                                _AUTO_RELAUNCH_SEEN_STALE, _really_dead))
+            except Exception:
+                pass
+        return None
+    # ——以下原触发链已死代码化（_AUTO_RELAUNCH_DISABLED 恒 True 不可达，留档备查）——
     if _AUTO_RELAUNCH["n"] < _AUTO_RELAUNCH_N:
         return None
-    now = time.time()
-    if now - _AUTO_RELAUNCH["last_fired"] < _AUTO_RELAUNCH_COOLDOWN:
-        return {"triggered": False, "cooldown": True,
-                "cooldown_left": int(_AUTO_RELAUNCH_COOLDOWN - (now - _AUTO_RELAUNCH["last_fired"]))}
-    was_stale = _AUTO_RELAUNCH_SEEN_STALE
-    _AUTO_RELAUNCH["n"] = 0
-    _AUTO_RELAUNCH["last_fired"] = now
-    _AUTO_RELAUNCH_SEEN_STALE = False
-    try:
-        _r = api_engine_restart()   # 现成重启链（幂等锁 + stop→探死→交 APP 拉→探活）
-        ok = bool(_r.get("ok"))
-        _AUTO_RELAUNCH["note"] = _r.get("message") or _r.get("error") or ""
-        try:
-            with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as _f:
-                _f.write("\n[launcher " + time.strftime("%Y-%m-%d %H:%M:%S")
-                         + "] [vc91-auto-relaunch] 引擎 %s 连续 %d 次判死（stale=%s）"
-                         "→ 自动重拉：ok=%s %s\n"
-                         % (SELF_ENGINE_PORT, _AUTO_RELAUNCH_N, was_stale,
-                            ok, _AUTO_RELAUNCH["note"][:120]))
-        except Exception:
-            pass
-        return {"triggered": True, "ok": ok, "note": _AUTO_RELAUNCH["note"],
-                "cooldown": _AUTO_RELAUNCH_COOLDOWN}
-    except Exception as exc:
-        _AUTO_RELAUNCH["note"] = "自动重拉触发异常: %s" % exc
-        return {"triggered": False, "error": _AUTO_RELAUNCH["note"]}
+    return None
 
 
 # ===== 件C（2026-12-07 重启反馈链修复）：引擎半死侦测（TCP 通但 HTTP 无响应）=====
@@ -1754,8 +1812,17 @@ def _mig_runtime_url():
     return d
 
 
-def api_instance_url(target=None):
+def api_instance_url(target=None, allow_relaunch=False):
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
+
+    ★★vc93 治本（dsh-click-enginekill 根因）：本函数默认是**纯只读查询**
+    （allow_relaunch=False）——判 stale/down 只返回 ok:false + 引导文案，
+    绝不喂 _auto_relaunch_feed，绝不 stop/restart 引擎。前端全部六处
+    jfetch('/api/instance_url')（进入 DSH/标签渲染/长按/刷新/iframe 换址/tabActivate）
+    一律走默认 False 路径。只有"专用后台探活节拍"（当前未启用）才显式传 True。
+    实现选型说明：选了**默认 False 的参数**而非"前端统一加 ?noauto=1"——
+    理由：①默认安全（漏改任一调用点也不会误杀，改动最小）；②路由层无新分支；
+    ③参数名与语义直白，日后恢复自动重拉时只有节拍处显式 True，易审计。
 
     vc37 终局口径（李浩拍板）：「我们的实例」=迁移后的自家环境（3090，/root/.dsh-launch）。
     默认分支（无 target）= 3090 优先：读 APP external dir / runtime-url.json（APP
@@ -1792,20 +1859,31 @@ def api_instance_url(target=None):
             # down=引擎没应答（走未拉起引导）；只有 ok 才当真有效地址返回。
             _tp = _engine_token_probe(rt["url"])
             if _tp == "stale":
-                _ar = _auto_relaunch_feed("stale")   # vc91：自动重拉判定（防抖+限次）
+                # vc93 B 条：401/403=token 过期≠引擎死，绝不喂自动重拉、绝不 stop。
+                # 只请 APP 重报 token（桥 open 触发 announce 链，不携带 stop 语义）。
+                _ar = None
+                if allow_relaunch:
+                    _ar = _auto_relaunch_feed("stale")  # 仅专用节拍（当前无）才会走到
+                try: _request_runtime_reannounce()
+                except Exception: pass
                 return {"ok": False, "runtime_alive": "stale", "port": rt.get("port", SELF_ENGINE_PORT),
                         "token_state": "stale", "self_mode": True,
                         "auto_relaunch": _ar,
                         "error": ("账本里的引擎 token 已失效（引擎重启后 token 轮换，账本留的是旧值）"
-                                  "——在 APP 点「拉起环境」让 APP 重新自报门牌，或等还原链完成后自动刷新"
-                                  + _auto_relaunch_note(_ar))}
+                                  "——已请 APP 重报门牌，稍候再点进入；或在 APP 点「拉起环境」"
+                                  + (_auto_relaunch_note(_ar) if _ar else ""))}
             if _tp == "down":
-                _ar = _auto_relaunch_feed("down")    # vc91：自动重拉判定（防抖+限次）
+                # vc93 B 条：down=无 HTTP 应答。纯查询路径（allow_relaunch=False）只出文案，
+                # 绝不喂 feed、绝不 stop。只有专用节拍（当前无）且二次确认真死才尝试重拉。
+                _ar = None
+                if allow_relaunch:
+                    if _engine_down_confirm():
+                        _ar = _auto_relaunch_feed("down")
                 return {"ok": False, "runtime_alive": False, "port": rt.get("port", SELF_ENGINE_PORT),
                         "token_state": "down", "self_mode": True,
                         "auto_relaunch": _ar,
                         "error": "自家引擎 %d 无 HTTP 应答（账本在但引擎没起）——在 APP 点「拉起环境」"
-                                 % SELF_ENGINE_PORT + _auto_relaunch_note(_ar)}
+                                 % SELF_ENGINE_PORT + (_auto_relaunch_note(_ar) if _ar else "")}
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
                     "port": rt.get("port", SELF_ENGINE_PORT)}
@@ -1836,14 +1914,23 @@ def api_instance_url(target=None):
                 # 账本留旧值→401 unauthorized）。真发一次带 token 请求核验。
                 _tp = _engine_token_probe(_rt["url"])
                 if _tp == "stale":
-                    _ar = _auto_relaunch_feed("stale")   # vc91：自动重拉判定（防抖+限次）
+                    # vc93 B 条：stale≠引擎死，绝不 stop。只请 APP 重报。
+                    _ar = None
+                    if allow_relaunch:
+                        _ar = _auto_relaunch_feed("stale")
+                    try: _request_runtime_reannounce()
+                    except Exception: pass
                     return {"ok": False, "target": "runtime", "runtime_alive": "stale",
                             "token_state": "stale", "port": _rt.get("port", SELF_ENGINE_PORT),
                             "auto_relaunch": _ar,
                             "error": ("账本引擎 token 已失效（引擎重启后轮换，账本留旧值）"
-                                      "——在 APP 点「拉起环境」重新自报门牌，或等还原链完成后自动刷新")}
+                                      "——已请 APP 重报门牌，稍候再点；或在 APP 点「拉起环境」重新自报门牌")}
                 if _tp == "down":
-                    _ar = _auto_relaunch_feed("down")    # vc91：自动重拉判定（防抖+限次）
+                    # vc93 B 条：down 查询路径只文案；仅专用节拍+二次确认真死才尝试重拉。
+                    _ar = None
+                    if allow_relaunch:
+                        if _engine_down_confirm():
+                            _ar = _auto_relaunch_feed("down")
                     return {"ok": False, "target": "runtime", "runtime_alive": False,
                             "token_state": "down", "port": _rt.get("port", SELF_ENGINE_PORT),
                             "auto_relaunch": _ar,
@@ -5405,7 +5492,12 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_logs(urlparse(self.path).query))
             elif path == "/api/instance_url":
                 q = parse_qs(urlparse(self.path).query)
-                self._send_json(api_instance_url(target=q.get("target", [None])[0]))
+                # vc93 治本：默认只读查询（allow_relaunch=False）——前端六处调用点
+                # 全部不带参数=走纯查询路径，判 stale/down 只出文案绝不触发重拉。
+                # 仅专用后台探活节拍（当前未启用）显式带 ?allow_relaunch=1 才喂自动重拉。
+                _allow_rl = (q.get("allow_relaunch", ["0"])[0] == "1")
+                self._send_json(api_instance_url(target=q.get("target", [None])[0],
+                                                 allow_relaunch=_allow_rl))
             elif path == "/api/migrate/instances":
                 self._send_json(api_migrate_instances())
             elif path == "/api/migrate/status":
