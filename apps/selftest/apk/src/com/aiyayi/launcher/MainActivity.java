@@ -453,7 +453,7 @@ public class MainActivity extends Activity {
                         // 冻结面板（TCP 通但 HTTP 零应答的 lost-wakeup 形态）90s 内被判定重启。
                         // vc92：冷启动接管加载控制页前再验一次引擎 HTTP——panelProbe 循环
                         // 最长 12s，期间 3092 可能冻死；HTTP 不活则停拉起页，绝不 loadUrl 控制页
-                        if (!canJumpToPanel()) {
+                        if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
                             runOnUiThread(new Runnable() { @Override public void run() {
                                 showEngineDown();
                                 toast("引擎 HTTP 未就绪，已停在拉起页");
@@ -472,7 +472,7 @@ public class MainActivity extends Activity {
                 }
                 // vc92：端口活但无 token 的死角——onCreate 尾部会 loadUrl(panelUrl())
                 // 预载控制页；此处引擎 HTTP 若不活则不许预载，改停拉起页。
-                if (!canJumpToPanel()) {
+                if (!waitEngineHttpGrace(ENGINE_BOOT_GRACE_MS)) {
                     runOnUiThread(new Runnable() { @Override public void run() {
                         showEngineDown();
                         toast("引擎 HTTP 未就绪，已停在拉起页");
@@ -1902,16 +1902,21 @@ public class MainActivity extends Activity {
         page.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("正在自动进入（vc46 启动改制：环境未运行，正在替你拉起，约 30-60 秒）。\n若下方报错再点「修复环境」；运行时已就位（流量 0）。");
+        msg.setText("正在自动进入（环境未运行时会自动替你拉起，约 30-60 秒）。请稍候，无需操作。"); // vc96：去「点修复环境」引导（李浩 12-16：开 APP 全自动，不甩给用户）
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(13);
         msg.setGravity(android.view.Gravity.CENTER);
         msg.setPadding(0, dp(10), 0, dp(16));
         page.addView(msg);
 
+        // vc96（李浩 12-16）：去掉「修复环境」按钮——开 APP 全自动拉起+自动进 DSH，不甩给用户点。
+        // 保留一个 GONE 的占位 Button 作自动点火载体（autoTapRelaunch 按 AUTO_TAP_TAG 命中
+        // performClick），doRelaunch 逻辑零改动。正常态用户看不到任何按钮；真故障时错误行
+        // （realCause）与日志区照常可见。
         final Button go = new Button(this);
-        go.setText("修复环境");   // vc21（李浩 14:52 点名）：拉起→修复语义（环境异常时一键修复）
+        go.setText("重试");
         go.setTag(AUTO_TAP_TAG);  // vc47：点火器按 tag 命中（文案解耦）
+        go.setVisibility(View.GONE); // vc96：去「修复环境」按钮（正常态隐藏）
         go.setTextColor(Color.WHITE);
         go.setTextSize(15);
         go.setPadding(0, dp(12), 0, dp(12));
@@ -2019,6 +2024,12 @@ public class MainActivity extends Activity {
     // 顺手项（李浩 2026-11-29 拍板）：手点拉起 120s 异常线自动取证，一次拉起最多触发一次
     private static final int FORENSICS_LINE_MS = 120_000;
     private volatile boolean forensicsDone = false;
+
+    // ---- vc96（李浩 12-16）：开 APP 自动拉起自动进 DSH——宽限期等待+重试探活 ----
+    /** 引擎启动窗口宽限期（启动本来要 9-30s，开 APP 瞬间 HTTP 常未就绪，不立即判死）。 */
+    private static final long ENGINE_BOOT_GRACE_MS = 60_000L;
+    /** 链中二次/三次复查的短宽限（链上已等过前置闸，此处仅防链内秒级抖动）。 */
+    private static final long ENGINE_MID_GRACE_MS = 15_000L;
 
     /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
      *  跳系统 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权页，用户点一次即永久豁免；
@@ -2140,7 +2151,7 @@ public class MainActivity extends Activity {
         // vc92：清空点=全量修复链起点（链上最早、确认无并发写者）；resetSession 内部
         // 走 write lock 整文件 truncate（不产生半行）+ 写 "cleared" 标记；3s 去重。
         BootLogFeed.resetSession("relaunch");
-        BootLogFeed.stage("拉起流程开始（用户点击「修复环境」）");
+        BootLogFeed.stage("拉起流程开始（自动拉起，无需操作）");
         BootLogFeed.feedFromEngineLog(this); // 上一段真日志尾部 20 行打底
         buildTerminalIntoPage((LinearLayout) st.getParent());
         relaunchT0 = System.currentTimeMillis();
@@ -2671,7 +2682,7 @@ public class MainActivity extends Activity {
                     enterPanel("http://127.0.0.1:3093/", true);
                 } else if (fup) {
                     toast("引擎 HTTP 未就绪，留在插页（不跳控制页）");
-                    if (go != null) { go.setEnabled(true); go.setText("修复环境"); }
+                    if (go != null) { go.setEnabled(true); go.setText("重试"); }
                 } else {
                     showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3093 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
                 }
@@ -2744,8 +2755,8 @@ public class MainActivity extends Activity {
         BootLogFeed.ok("引擎已就绪（3092），「进入 DSH」不受影响——管理页问题单独修，不挡用");
     }
 
-    /** vc92 核心闸：引擎 3092 HTTP 真活着才允许跳控制页。复用 EngineManager 的 HTTP 探
-     *  （任何 HTTP 应答含 401=活，TCP 通但 read 超时/冻死=死）。短超时自身不卡死。 */
+    /** vc92 核心闸（vc96 收窄）：引擎 3092 HTTP 真活着才允许跳控制页；未活时只留 INFO 取证行
+     *  （不甩红字/不催修复）——等待与重试统一走 waitEngineHttpGrace 宽限期。 */
     private static boolean engineHttpAlive() { return EngineManager.engineHttpAlive(); }
 
     /** vc92：所有"跳控制页"路径的统一收口。★跳转前置硬闸＝3092 引擎 HTTP 真活；
@@ -2756,12 +2767,35 @@ public class MainActivity extends Activity {
     static boolean canJumpToPanel() {
         boolean eng = EngineManager.engineHttpAlive();
         if (!eng) {
-            BootLogFeed.fail("[vc92] 跳转拦截：引擎 3092 HTTP 未活（TCP 可能 LISTEN 但 event loop 冻死）——"
-                    + "停在拉起页，不跳控制页；请点「修复环境」");
-            try { EngineLog.append(AppCtx.get(), "[vc92] jump blocked: engine 3092 HTTP not alive"); }
+            // vc96：默认态不再甩「请点修复环境」红字——引擎启动窗口内 HTTP 未就绪是正常现象，
+            // 真正的等待/重试交给 waitEngineHttpGrace；此处只留一条 INFO 取证行（无红字）。
+            BootLogFeed.log("INFO", "[vc96] 引擎 3092 HTTP 暂未就绪（可能在启动窗口内）——重试探活中");
+            try { EngineLog.append(AppCtx.get(), "[vc96] engine 3092 HTTP not alive yet (grace-retry pending)"); }
             catch (Throwable ignore) {}
         }
         return eng;
+    }
+
+    /** vc96（李浩 12-16）：开 APP 自动拉起自动进 DSH——宽限期等待+重试探活。
+     *  引擎启动本来要 9-30s，硬闸立即判死会甩红字停在拉起页（每次开 APP 都误报）。
+     *  本方法在 {@code graceMs} 内每 2.5s 重试 engineHttpAlive()，任一次活了立即返回 true
+     *  放行进 DSH；全程只写 INFO 进度行、不写 FAIL 红字、不甩「请点修复」。
+     *  ★只探活等待：绝不调用任何 stop/kill/restart 引擎动作（本轮红线）。 */
+    static boolean waitEngineHttpGrace(final long graceMs) {
+        if (EngineManager.engineHttpAlive()) return true;   // 秒活直接过（不刷进度）
+        final long t0 = System.currentTimeMillis();
+        int attempt = 0;
+        while (System.currentTimeMillis() - t0 < graceMs) {
+            if (EngineManager.engineHttpAlive()) return true;
+            attempt++;
+            if (attempt == 1 || attempt % 4 == 0) {   // ≤每 10s 一条 INFO 进度，不刷屏
+                final long sec = (System.currentTimeMillis() - t0) / 1000;
+                BootLogFeed.log("INFO", "[vc96] 引擎启动中，等待 HTTP 就绪…（已等待 " + sec + "s / 宽限 "
+                        + (graceMs / 1000) + "s）");
+            }
+            try { Thread.sleep(2500); } catch (InterruptedException e) { return EngineManager.engineHttpAlive(); }
+        }
+        return EngineManager.engineHttpAlive();   // 宽限期最后一探
     }
 
     void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调
@@ -2772,17 +2806,13 @@ public class MainActivity extends Activity {
         postBoot("引擎就绪 ✓ 管理页判活中…", 100);
         new Thread(new Runnable() {
             @Override public void run() {
-                // ---- 前置硬闸：短重试 3 次×1s，覆盖"token 刚出、HTTP 稍晚就绪"的竞态 ----
-                boolean engOk = false;
-                for (int i = 0; i < 3 && !engOk; i++) {
-                    engOk = canJumpToPanel();
-                    if (!engOk) try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
-                }
+                // ---- 前置硬闸：vc96 宽限期等待+重试探活（引擎启动要 9-30s，不能立即判死）----
+                boolean engOk = waitEngineHttpGrace(ENGINE_BOOT_GRACE_MS);
                 if (!engOk) {
-                    // HTTP 冻死：停拉起页（不 N 秒后自动跳、不 loadUrl 控制页），日志区+按钮保留
+                    // 宽限期用尽仍不活：报真故障（保留错误提示的必要性），但绝不自动 stop/kill/restart。
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        stayOnBootPage(go, "引擎 HTTP 未就绪（3092 TCP 可 LISTEN 但无应答）——"
-                                + "已停在拉起页，点「修复环境」重拉");
+                        stayOnBootPage(go, "引擎 3092 HTTP 在 " + (ENGINE_BOOT_GRACE_MS / 1000)
+                                + "s 宽限期内未就绪（不跳控制页；本轮不自动重启引擎）");
                     } });
                     return;
                 }
@@ -2792,9 +2822,9 @@ public class MainActivity extends Activity {
                     t = EngineManager.token();
                 }
                 // token 预检后二次校验：整条链耗时可能已跨秒，跳之前再确认引擎 HTTP 仍活
-                if (!canJumpToPanel()) {
+                if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        stayOnBootPage(go, "引擎 HTTP 在跳转前复查未活——停在拉起页，请点「修复环境」");
+                        stayOnBootPage(go, "引擎 HTTP 在跳转前复查未活（宽限期已重试）——停在拉起页，不跳控制页");
                     } });
                     return;
                 }
@@ -2810,9 +2840,9 @@ public class MainActivity extends Activity {
                 }
                 if (p91) {
                     // ★跳之前第三次确认引擎 HTTP 仍活（3093 判活最长 60s，期间 3092 可能冻死）
-                    if (!canJumpToPanel()) {
+                    if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
                         runOnUiThread(new Runnable() { @Override public void run() {
-                            stayOnBootPage(go, "引擎 HTTP 在管理页判活期间转死——停在拉起页，不跳控制页");
+                            stayOnBootPage(go, "引擎 HTTP 在管理页判活期间转死（宽限期已重试）——停在拉起页，不跳控制页");
                         } });
                         return;
                     }
@@ -2833,7 +2863,7 @@ public class MainActivity extends Activity {
      *  不触发任何自动跳转。若当前不在插页态（如从深链路径进入），补建插页。 */
     private void stayOnBootPage(Button go, String reason) {
         relaunchTickerOn = false;   // 取消任何倒计时自动跳（autoTapRelaunch 等的后续心跳）
-        BootLogFeed.fail("[vc92] 停在拉起页：" + reason);
+        BootLogFeed.fail("[vc96] 停在拉起页：" + reason);
         View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
         boolean bootPageUp = top instanceof LinearLayout
                 && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;
