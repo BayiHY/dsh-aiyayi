@@ -1952,6 +1952,15 @@ public class MainActivity extends Activity {
                 root.addView(mWebView);
                 root.addView(mErrorView);
                 setContentView(root);
+                // vc92：用户点「先回主面板」也过引擎 HTTP 硬闸——HTTP 冻死时绝不允许
+                // 跳控制页（面板 3093 可能活着但引擎死，跳过去是死环境）。不活则留在
+                // 拉起页并 toast 说明。
+                if (!canJumpToPanel()) {
+                    setContentView(page);
+                    refreshTerminal();
+                    toast("引擎 HTTP 未就绪，留在拉起页（不跳控制页）");
+                    return;
+                }
                 mWebView.loadUrl(panelUrl());
             }
         });
@@ -2700,8 +2709,16 @@ public class MainActivity extends Activity {
             }
             final boolean fup = up;
             runOnUiThread(new Runnable() { @Override public void run() {
-                if (fup) enterPanel("http://127.0.0.1:3093/", true);
-                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3093 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+                // vc92：重试管理页判活成功进面板前也过引擎 HTTP 硬闸——3092 冻死时
+                // 面板 3093 活着也没用，跳过去是死环境，停在插页让用户复制/修复。
+                if (fup && canJumpToPanel()) {
+                    enterPanel("http://127.0.0.1:3093/", true);
+                } else if (fup) {
+                    toast("引擎 HTTP 未就绪，留在插页（不跳控制页）");
+                    if (go != null) { go.setEnabled(true); go.setText("修复环境"); }
+                } else {
+                    showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3093 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+                }
             } });
         } }, "aiyayi-panel-retry").start();
     }
