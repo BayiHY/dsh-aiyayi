@@ -1985,17 +1985,10 @@ public class MainActivity extends Activity {
         });
         // vc91：插页即带「启动日志」区（点修复前可见已有日志，修复中实时滚动）。
         // doRelaunch 的全量链会复用本区（已建则跳过）。
+        // vc95：撤掉"拉起页一开页即从 boot-log.jsonl 尾部播种 40 行"的逻辑——
+        // 故障修好后，旧会话的 FAIL 行（红色）会默认出现在日志区=噪音。日志区保留，
+        // 但只显示本段实时链产生的行，不再带上一轮的残留红字。
         buildTerminalIntoPage(page);
-        // vc92：拉起页一出现日志区就立刻有内容——内存流空时从 boot-log.jsonl 尾部
-        // 读最近 40 条种子进内存流（判活/走链/token 捕获关键行一眼可见），实时刷新
-        // 仍走 BootLogFeed（relaunch ticker 每 500ms 刷）。
-        if (BootLogFeed.snapshot().isEmpty()) {
-            for (BootLogFeed.Line l : BootLogFeed.tailFromSink(40)) {
-                BootLogFeed.log("INFO", l.render());
-            }
-        } else {
-            refreshTerminal();
-        }
         setContentView(page);
     }
 
@@ -2410,8 +2403,9 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(180));
         lp.topMargin = dp(8);
         page.addView(bootTermScroll, 3, lp); // 插在状态行原位置附近（go 之后）
-        // vc92：启动日志区标题行 + 复制按钮（同区，样式与同页「修复环境」钮对齐）
-        // 标题排版对齐 bootElapsed 行（淡绿标题+深色底，与页面其他区块一致）。
+        // vc92 起：启动日志区标题行（淡绿标题+与同页区块一致的排版）。
+        // vc95：「复制日志」按钮整块退役（李浩 12-16：故障修好后排障 UI 是噪音），
+        //      标题保留、日志区保留（只读展示）。
         LinearLayout hd = new LinearLayout(this);
         hd.setOrientation(LinearLayout.HORIZONTAL);
         hd.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -2422,63 +2416,11 @@ public class MainActivity extends Activity {
         hl.setTypeface(Typeface.DEFAULT_BOLD);
         hl.setPadding(dp(2), dp(4), dp(4), dp(2));
         hd.addView(hl);
-        Button copyBtn = new Button(this);
-        copyBtn.setText("复制日志");
-        copyBtn.setTag("vc91.copyBootLog");
-        // vc92 样式对齐「修复环境」主钮（深底浅蓝底+白字+圆角+按下态反馈），视觉统一
-        copyBtn.setTextSize(12);
-        copyBtn.setPadding(dp(14), dp(4), dp(14), dp(4));
-        copyBtn.setTextColor(Color.WHITE);
-        android.graphics.drawable.GradientDrawable cbg =
-                new android.graphics.drawable.GradientDrawable(
-                        android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
-                        new int[]{Color.parseColor("#2b3b52"), Color.parseColor("#1e2a3a")});
-        cbg.setCornerRadius(dp(6));
-        cbg.setStroke(dp(1), Color.parseColor("#3d5273"));
-        copyBtn.setBackground(cbg);
-        copyBtn.setAllCaps(false);
-        copyBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                // vc92：按下态反馈
-                copyBtn.setAlpha(0.75f);
-                copyBootLogToClipboard();
-                copyBtn.setAlpha(1.0f);
-            }
-        });
-        copyBtn.setOnTouchListener(new View.OnTouchListener() {
-            @Override public boolean onTouch(View v, android.view.MotionEvent e) {
-                if (e.getAction() == android.view.MotionEvent.ACTION_DOWN) copyBtn.setAlpha(0.65f);
-                else if (e.getAction() == android.view.MotionEvent.ACTION_UP
-                        || e.getAction() == android.view.MotionEvent.ACTION_CANCEL) copyBtn.setAlpha(1.0f);
-                return false;
-            }
-        });
-        hd.addView(copyBtn);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         hlp.bottomMargin = dp(2);
         page.addView(hd, 4, hlp); // 终端区下方（日志跟随视图）
         refreshTerminal();
-    }
-
-    /** vc92：一键复制启动日志——复制的是日志区展示的精简内容（内存流尾部），
-     *  非整个 boot-log.jsonl（16MB 量级）。主日志完整路径 toast 提示供 adb 取全文。 */
-    private void copyBootLogToClipboard() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== 娅伊自测 · 拉起环境启动日志（复制 "
-                + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-                    .format(new java.util.Date()) + "）===\n");
-        java.util.List<String> lines = BootLogFeed.snapshot();
-        for (String l : lines) sb.append(l).append('\n');
-        String sdPath = BootLogFeed.sinkPath();
-        try {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                    getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("aiyayi-boot", sb.toString()));
-            toast("启动日志已复制到剪贴板（主日志：" + (sdPath.isEmpty() ? "boot-log.jsonl" : sdPath) + "）");
-        } catch (Throwable t) {
-            toast("复制失败，主日志：" + (sdPath.isEmpty() ? "boot-log.jsonl" : sdPath) + "（adb 可读）");
-        }
     }
 
     /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
@@ -2724,7 +2666,7 @@ public class MainActivity extends Activity {
             final boolean fup = up;
             runOnUiThread(new Runnable() { @Override public void run() {
                 // vc92：重试管理页判活成功进面板前也过引擎 HTTP 硬闸——3092 冻死时
-                // 面板 3093 活着也没用，跳过去是死环境，停在插页让用户复制/修复。
+                // 面板 3093 活着也没用，跳过去是死环境，停在插页让用户修复。
                 if (fup && canJumpToPanel()) {
                     enterPanel("http://127.0.0.1:3093/", true);
                 } else if (fup) {
@@ -2807,7 +2749,7 @@ public class MainActivity extends Activity {
     private static boolean engineHttpAlive() { return EngineManager.engineHttpAlive(); }
 
     /** vc92：所有"跳控制页"路径的统一收口。★跳转前置硬闸＝3092 引擎 HTTP 真活；
-     *  HTTP 冻死时绝不跳，停在拉起页显示日志+修复/复制按钮（李浩 12-16 实机反馈治本）。
+     *  HTTP 冻死时绝不跳，停在拉起页显示日志+修复按钮（李浩 12-16 实机反馈治本）。
      *  vc91 只探 3093 面板 HTTP——面板 proot 与引擎独立，3092 冻死但 3093 活时照样硬跳，
      *  这就是"修复后还是往控制页冲、没机会看日志"的根因。本闸补上引擎侧 HTTP 校验。
      *  engineHttpAlive 为 static，包内 EngineEnsure 也能直调（见其调用点）。 */
@@ -2815,7 +2757,7 @@ public class MainActivity extends Activity {
         boolean eng = EngineManager.engineHttpAlive();
         if (!eng) {
             BootLogFeed.fail("[vc92] 跳转拦截：引擎 3092 HTTP 未活（TCP 可能 LISTEN 但 event loop 冻死）——"
-                    + "停在拉起页，不跳控制页；请点「修复环境」或复制日志");
+                    + "停在拉起页，不跳控制页；请点「修复环境」");
             try { EngineLog.append(AppCtx.get(), "[vc92] jump blocked: engine 3092 HTTP not alive"); }
             catch (Throwable ignore) {}
         }
@@ -2840,7 +2782,7 @@ public class MainActivity extends Activity {
                     // HTTP 冻死：停拉起页（不 N 秒后自动跳、不 loadUrl 控制页），日志区+按钮保留
                     runOnUiThread(new Runnable() { @Override public void run() {
                         stayOnBootPage(go, "引擎 HTTP 未就绪（3092 TCP 可 LISTEN 但无应答）——"
-                                + "已停在拉起页，可复制日志 / 点「修复环境」重拉");
+                                + "已停在拉起页，点「修复环境」重拉");
                     } });
                     return;
                 }
@@ -2887,7 +2829,7 @@ public class MainActivity extends Activity {
         }, "aiyayi-engine-load").start();
     }
 
-    /** vc92：HTTP 未活时停在拉起页——确保插页在位、日志区可见、修复/复制按钮可用，
+    /** vc92：HTTP 未活时停在拉起页——确保插页在位、日志区可见、修复按钮可用，
      *  不触发任何自动跳转。若当前不在插页态（如从深链路径进入），补建插页。 */
     private void stayOnBootPage(Button go, String reason) {
         relaunchTickerOn = false;   // 取消任何倒计时自动跳（autoTapRelaunch 等的后续心跳）
@@ -2896,7 +2838,7 @@ public class MainActivity extends Activity {
         boolean bootPageUp = top instanceof LinearLayout
                 && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;
         if (!bootPageUp) {
-            showEngineDown();       // 补建拉起页（内含日志区+修复+复制按钮）
+            showEngineDown();       // 补建拉起页（内含日志区+修复按钮）
         } else {
             // 已在拉起页：确保日志区已建、刷新一次、显示原因
             LinearLayout pg = (LinearLayout) ((android.view.ViewGroup)

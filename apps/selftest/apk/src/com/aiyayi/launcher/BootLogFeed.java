@@ -92,12 +92,6 @@ public final class BootLogFeed {
         }
     }
 
-    /** vc92：当前主日志落点（toast/取证提示用；init 未跑过返回空串）。 */
-    public static String sinkPath() {
-        File f = sinkFile;
-        return f == null ? "" : f.getAbsolutePath();
-    }
-
     /** 路径写权限探针：mkdirs+写 probe.txt 一行+删。 */
     private static boolean probeWritable(File dir) {
         try {
@@ -302,15 +296,6 @@ public final class BootLogFeed {
         }
     }
 
-    /** 全量快照（渲染行）。 */
-    public static List<String> snapshot() {
-        synchronized (LOCK) {
-            List<String> out = new ArrayList<>(LINES.size());
-            for (Line l : LINES) out.add(l.render());
-            return out;
-        }
-    }
-
     /** 结构化快照（RAW 分色用）。 */
     public static java.util.List<Line> snapshotLines() {
         synchronized (LOCK) {
@@ -348,7 +333,7 @@ public final class BootLogFeed {
                 lastTruncateAt = now;
                 java.io.FileOutputStream o = new java.io.FileOutputStream(sf, false); // truncate
                 // vc92：清空标记行用标准 {ts,level,text} 形状（面板 /api/boot_log 与
-                // tailFromSink 同款渲染；时间戳精确到秒，含原因）
+                // 内存流同款渲染；时间戳精确到秒，含原因）
                 String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                         .format(new Date());
                 String note = "boot-log cleared at " + ts
@@ -361,44 +346,6 @@ public final class BootLogFeed {
                 android.util.Log.e("BootLogFeed", "clearSink 失败（不挡拉起链）", t);
             }
         }
-    }
-
-    /** vc92：从 jsonl 尾部读最近 N 条（拉起页日志区种子/复制内容用）。只读不写、
-     *  行级 JSON 解析（坏行降级 RAW，绝不抛）。 */
-    public static java.util.List<Line> tailFromSink(int n) {
-        java.util.List<Line> out = new ArrayList<>();
-        File sf = sinkFile;
-        if (sf == null || !sf.isFile()) return out;
-        try {
-            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(sf, "r");
-            long size = raf.length();
-            long max = 256 * 1024;   // 只读尾 256KB（够 N 条，别啃 16MB）
-            long start = Math.max(0, size - max);
-            raf.seek(start);
-            byte[] buf = new byte[(int) (size - start)];
-            raf.readFully(buf);
-            raf.close();
-            String[] rawLines = new String(buf, "UTF-8").split("\n");
-            java.util.List<String> keep = new ArrayList<>();
-            for (int i = rawLines.length - 1; i >= 0 && keep.size() < n; i--) {
-                String s = rawLines[i].trim();
-                if (!s.isEmpty()) keep.add(0, s);
-            }
-            for (String s : keep) {
-                try {
-                    org.json.JSONObject o = new org.json.JSONObject(s);
-                    String ts = o.optString("ts", "?");
-                    String level = o.optString("level", "INFO");
-                    String text = o.optString("text", o.optString("t", s));
-                    out.add(new Line(ts, level, text));
-                } catch (Exception e) {
-                    out.add(new Line("?", "RAW", s.length() > 120 ? s.substring(0, 120) : s));
-                }
-            }
-        } catch (Throwable t) {
-            android.util.Log.e("BootLogFeed", "tailFromSink 失败", t);
-        }
-        return out;
     }
 
     /** 开新一段拉起日志。
