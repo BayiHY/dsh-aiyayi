@@ -1140,8 +1140,14 @@ public class MainActivity extends Activity {
                 BootLogFeed.ok("换代资产已部署：" + r.version + "（" + upApkVer + "）");
                 // ⑥ 重拉引擎（既有拉起链；成功自动回面板）
                 BootLogFeed.stage("重拉引擎（token 预算 180s）");
-                EngineManager.start(MainActivity.this,
-                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                // 刀B（0.4.54）：start 段秒表——12-15 12:36 实测 29.8s 黑窗段（1s tick，
+                // 本链非清单链，走 bootSecTicker 单行心跳）
+                final boolean[] engStarting = {true};
+                bootSecTicker("引擎启动中…· ", 1000, engStarting, "aiyayi-start-tick");
+                try {
+                    EngineManager.start(MainActivity.this,
+                            EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                } finally { engStarting[0] = false; }
                 EngineLog.append(MainActivity.this, "[env-upgrade] 换代完成 version=" + r.version);
                 // start() 内 resetSession 清流（面板围观窗口切到引擎 boot 段）——换代汇总行
                 // 在清流后补一条，boot_log 持续可见换代结果
@@ -1599,6 +1605,7 @@ public class MainActivity extends Activity {
                 packBytes, totalEntries, startedTs);
         new Thread(new Runnable() { @Override public void run() {
             final long[] lastLedgerMs = {0};
+            final boolean[] chkTick = {true}; // 刀B/C：清单心跳旗标（链尾 finally 关）
             try {
                 boolean wasRunning = EngineManager.isRunning();
                 if (wasRunning) {
@@ -1631,12 +1638,17 @@ public class MainActivity extends Activity {
                         });
                 if (!r.ok) throw new Exception("导入解包失败：" + r.error);
                 BootLogFeed.ok("③/③ 导入完成 entries=" + r.entries + " version=" + r.version);
-                // 刀2（vc85）：fresh 自动链进度文案过渡——解包链最后一次 cb 回调停在
-                // 「proot 四件套（4/4）」，到下面「第二段：引擎安装」首条日志之间 UI 大字
-                // 零更新（本行前的 stage 只进 boot_log 不上 bootStatus），用户停在旧文案
-                // 茫然。此处补一行 bootStatus 过渡文案（npm 从零装是 fresh r1 主场景；
-                // 全量包 bin.js 在位时下一行日志会立刻被「引擎在位跳过安装段」覆盖真话）。
-                postBoot("四件套就位 ✓ 引擎安装中（npm 从零装，可能需几分钟）…", 100);
+                // 刀C（0.4.54）：阶段清单上屏（4 行 pending，当前段 running 后秒表心跳）
+                // ——兼刀2 vc85 过渡职责：清单首行即视觉进展，不再用单行过渡文案；
+                // 刀D：ticker 兼 watch ①段 node_modules 落盘字节（4s，npm 无百分比回调
+                // 的土法近似，label「落盘」不写「下载%」）。
+                bootChecklistReset(new String[]{
+                        "npm 引擎安装（@deepseek-ai/dsh@latest，下载+解包）",
+                        "插件对齐（dsh-aiyayi · 官方源）",
+                        "守卫脚本/patch 落位",
+                        "引擎启动（3092 探活）"});
+                bootChecklistTicker(4000, chkTick, 0,
+                        new File(EngineManager.rootfsDir(MainActivity.this), "opt/dsh/node_modules"));
                 MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version),
                         "localpack:" + src.tar.getName());
                 EngineManager.writeBaseLedger(false, "done", "导入完成 " + r.version,
@@ -1651,17 +1663,34 @@ public class MainActivity extends Activity {
                 importFinalizeEngineEnsure();
                 // 生产壳 vc84 ②c 同款：profile 依赖交守卫链现场装（本壳守卫已对齐
                 // vc84 版：bin.js 在位跳引擎段不降级）。失败不挡拉起（面板补依赖后重拉）。
+                bootChecklistMark(2, "RUN", ""); // 刀C：③ 起
                 try {
                     MigImporter.writeFlagAndHook(getFilesDir());
+                    bootChecklistDone(2, ".mig-pending 落位"); // 刀C：③ 止=标志落位
                     BootLogFeed.log("INFO", "[vc84] .mig-pending 守卫标志已落（首拉 pnpm 现场装 "
                             + "profile 依赖；引擎 bin.js 在位则守卫跳过引擎段不降级）");
                 } catch (Throwable flagT) {
+                    bootChecklistFail(2, String.valueOf(flagT.getMessage()) + "（不挡拉起）");
                     BootLogFeed.fail("[vc84] 守卫标志落位失败：" + flagT.getMessage()
                             + "（profile 依赖未装，aiyayi 预设可能缺失——面板补依赖后重拉）");
                 }
                 BootLogFeed.stage("重拉引擎（token 预算 180s）");
-                EngineManager.start(MainActivity.this,
-                        EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                // 刀C：④ 引擎启动——dsh web 进程起+3092 探活成功=段结束（探活=engineUp
+                // 现有 3092 口径；start 内部 token 捕获已含引擎 http alive，探活作旁证锚）
+                bootChecklistMark(3, "RUN", "");
+                try {
+                    EngineManager.start(MainActivity.this,
+                            EngineManager.rootfsDir(MainActivity.this), getFilesDir());
+                } catch (Exception es) {
+                    bootChecklistFail(3, String.valueOf(es.getMessage()));
+                    throw es;
+                }
+                boolean up3092 = false;
+                for (int i = 0; i < 3 && !up3092; i++) {
+                    up3092 = engineUp();
+                    if (!up3092) try { Thread.sleep(500); } catch (InterruptedException ie2) { break; }
+                }
+                bootChecklistDone(3, up3092 ? "3092 探活 ✓" : "token 已捕获（3092 旁证未通）");
                 EngineLog.append(MainActivity.this, "[base] 本地导入完成 version=" + r.version);
                 envUpgrading = false;
                 setState("idle", null); // 案O伴生：成功恢复三钮（切面板态前）
@@ -1672,12 +1701,16 @@ public class MainActivity extends Activity {
                 envUpgrading = false;
                 String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                 EngineLog.append(MainActivity.this, "[base] 导入失败: " + msg);
+                bootChecklistFailRunning(msg); // 刀C：清单当前段定格失败（红字真话）
                 EngineManager.writeBaseLedger(false, "error", msg, 0, 0, startedTs);
                 setState("error", null); // 案O伴生：error 态恢复三钮（下载钮带重试文案）
+                final long el = (System.currentTimeMillis() - startedTs) / 1000; // 刀B：报丧带耗时
                 BootLogFeed.fail("导入失败：" + msg + "（rootfs.old 保留旧环境，可回滚）");
                 runOnUiThread(new Runnable() { @Override public void run() {
-                    showEngineBanner("导入失败：" + msg);
+                    showEngineBanner("导入失败：" + msg + "（已进行 " + el + "s）");
                 } });
+            } finally {
+                chkTick[0] = false; // 刀B/C：链尾停心跳
             }
         } }, "base-import").start();
     }
@@ -1692,6 +1725,7 @@ public class MainActivity extends Activity {
         File rootfs = EngineManager.rootfsDir(MainActivity.this);
         File binJs = new File(rootfs, "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js");
         if (binJs.isFile()) {
+            bootChecklistSkip(0, "引擎已在位（bin.js ✓）"); // 刀C：① 跳过=真话
             BootLogFeed.ok("[案5] 引擎在位（bin.js ✓）——跳过安装段");
             // 案G③（0.4.51 vc84）：引擎在位也要过插件对齐——盘上 dsh-aiyayi 可能
             // 落后（base 钉版旧件/镜像滞后旧版），收尾窗口统一兜（幂等，已是latest跳）。
@@ -1701,6 +1735,7 @@ public class MainActivity extends Activity {
         String latest = null;
         try { latest = BootstrapHeal.npmLatestVersion(); } catch (Throwable ignore) {}
         if (latest == null || latest.isEmpty()) {
+            bootChecklistSkip(0, "npm 源不可达·转守卫链"); // 刀C：① 跳过=真话
             BootLogFeed.fail("[案5] npmmirror 不可达（离线）——落 /opt/dsh 骨架目录，"
                     + "交守卫链现场装（.mig-pending；联网后重试补齐 bin.js）");
             File eng = new File(rootfs, "opt/dsh");
@@ -1718,7 +1753,17 @@ public class MainActivity extends Activity {
             return;
         }
         BootLogFeed.stage("[案5] 引擎安装（npm " + latest + "，从零装）——boot_log 围观");
-        EngineManager.upgradeEngineNpm(MainActivity.this, rootfs, latest);
+        // 刀B/C（0.4.54，生产壳案A 第二段 vc88 心跳机制延伸）：① 段起=命令起、
+        // 段止=进程退；当前行"▶ …· Xs"由清单心跳刷新，D 刀兼刷落盘字节
+        bootChecklistMark(0, "RUN", "目标 " + latest);
+        try {
+            EngineManager.upgradeEngineNpm(MainActivity.this, rootfs, latest);
+        } catch (Exception e0) {
+            bootChecklistFail(0, String.valueOf(e0.getMessage()));
+            throw e0;
+        }
+        bootChecklistFinalBytes(0, new File(rootfs, "opt/dsh/node_modules")); // 刀D：终态体积
+        bootChecklistDone(0, "版本校验过");
         BootLogFeed.ok("[案5] 引擎安装完成 " + latest + "（版本校验过）");
         // 案G③：引擎定版完成——同收尾窗口过插件对齐（升级链第二段 caseG 失败时兜底）。
         alignDshAiyayiFinalize(rootfs, latest);
@@ -1727,11 +1772,18 @@ public class MainActivity extends Activity {
     /** 案G③（0.4.51 vc84）收尾插件对齐入口：调 EngineManager.alignDshAiyayi
      *  （target=官方源 latest 优先→回落声明版；失败不挡，真话落 boot-log）。 */
     private void alignDshAiyayiFinalize(File rootfs, String latest) {
+        bootChecklistMark(1, "RUN", "官方源探测/落后即升"); // 刀C：② 起
         try {
             BootLogFeed.stage("[案G] 插件对齐（dsh-aiyayi 落后即升，官方 registry）");
             String r = EngineManager.alignDshAiyayi(MainActivity.this, rootfs, latest);
             BootLogFeed.ok("[案G] 插件对齐收口：" + r);
+            if (r == null) bootChecklistDone(1, null);
+            else if (r.contains("异常") || r.contains("失败")) bootChecklistFail(1, r + "（不挡拉起）");
+            else if (r.contains("离线跳过")) bootChecklistSkip(1, "离线");
+            else bootChecklistDone(1, r);
         } catch (Throwable t) {
+            bootChecklistFail(1, (t.getMessage() == null ? t.getClass().getSimpleName()
+                    : t.getMessage()) + "（不挡拉起）");
             BootLogFeed.fail("[案G] 插件对齐异常（不挡拉起）："
                     + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage()));
         }
@@ -2466,40 +2518,16 @@ public class MainActivity extends Activity {
         return page;
     }
 
-    /** 探测 DSH-Go 并刷引导页状态（onCreate 后异步跑）。 */
+    /** 探测自举环境并刷引导页状态（onCreate 后异步跑）。
+     *  0.4.54 刀A（李浩 2026-12-15「去 dshgo 相关逻辑」授权）：原 vc54 DSH-Go 探测段整删
+     *  （DshGoLocator.probe 线程 + ✗/△/✓ 三分支 bootStatus/bootHint UI）——探测结果不再进
+     *  自举页 UI。base 包探测+fresh 自动链（probeLocalPackAsync，selftest-v0.4.48 A2）为
+     *  唯一主线；生产壳同款探测链保留（案I 旁路化口径），本壳不动生产壳线。
+     *  DshGoLocator 类保留：runEnvUpgradeFlow（env-upgrade 非 gitee 源）/startBootstrap
+     *  （已无调用方）/EngineManager.engineAssetInfo（已无调用方）仍引用，另批清理。 */
     private void runProbe() {
         if (bootStatus == null) return; // 已进入面板态，不需要
-        probeLocalPackAsync();          // selftest-v0.4.48（A2）：base 探测+fresh 自动链（与 DSH-Go 探测并行，互不阻塞；生产壳 L2612 同位）
-        setBootStatus("正在检测 DSH-Go…", false);
-        new Thread(new Runnable() {
-            @Override public void run() {
-                final DshGoLocator.Info info = DshGoLocator.probe(MainActivity.this);
-                runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        if (bootStatus == null) return;
-                        if (!info.installed) {
-                            setBootStatus("✗ " + (info.error == null ? "未检测到 DSH-Go" : info.error), true);
-                            setBootHint("兜底：先用 ADB 卡连上后，用 adb 把 DSH-Go 的 base.apk 拷到可读位置再试；"
-                                    + "或等 v0.5.x 的下载路线（引擎现场下载）。");
-                            return;
-                        }
-                        if (info.rootfsSha256 == null) {
-                            setBootStatus("△ 已找到 DSH-Go " + (info.versionName == null ? "" : info.versionName)
-                                    + "，但 manifest 读不出（" + info.error + "）", true);
-                            setBootHint("对方版本可能过旧，升级 DSH-Go 后再试。");
-                            return;
-                        }
-                        setBootStatus("✓ DSH-Go " + (info.versionName == null ? "" : info.versionName)
-                                + "\n  rootfs " + fmtMb(info.rootfsBytes) + "（解压约 780MB）\n  校验锚点已就绪"
-                                + (EngineManager.isRunning() ? "\n  引擎：已在运行" : "")
-                                + "\n  桥接：B 批接入（当前状态行仅提示，不作阻塞判据）", false);
-                        bootBtn.setEnabled(true);
-                        setBootHint("点「拉起环境」开始：先校验 sha256（约 10-20 秒），再解包落位（约 3-6 分钟），"
-                                + "然后自动拉起引擎。全程不要锁屏。");
-                    }
-                });
-            }
-        }, "aiyayi-probe").start();
+        probeLocalPackAsync();          // base 探测+fresh 自动链（唯一主线；DSH-Go 探测段已按刀A 整删）
     }
 
     /** 「拉起环境」点击链：抽取校验 → 落位 → 拉起 → 进面板。全程后台线程，UI 只收进度。 */
@@ -2715,6 +2743,184 @@ public class MainActivity extends Activity {
 
     private static String fmtMb(long bytes) {
         return (bytes >> 20) + "MB";
+    }
+
+    // ==================== 0.4.54 刀C：引擎安装阶段清单（bootStatus 区 4 行） ====================
+    // 状态机：null=pending（灰 ·）→ RUN（亮黄 ▶ + 秒表）→ DONE（绿 ✓+注记）/SKIP（灰 ○+
+    // 注记）/FAIL（红 ✗+真话）。静态数组+锁；envUpgrading 闸保证单链不并存。渲染全走
+    // runOnUiThread。与刀B 关系：秒表心跳=清单当前行的重渲染；bootSecTicker 单行版供
+    // 非清单链（env-upgrade 等），bootChecklistTicker 清单版兼 D 刀落盘字节 watch。
+    private static final Object CHK_LOCK = new Object();
+    private static final String[] CHK_LABELS = {"", "", "", ""};
+    private static final String[] CHK_STATE = {null, null, null, null};
+    private static final String[] CHK_NOTE = {"", "", "", ""};
+    private static final String[] CHK_FAIL = {"", "", "", ""};
+    private static final long[] CHK_T0 = {0L, 0L, 0L, 0L};
+
+    private void bootChecklistReset(String[] labels) {
+        synchronized (CHK_LOCK) {
+            for (int i = 0; i < 4; i++) {
+                CHK_LABELS[i] = labels[i];
+                CHK_STATE[i] = null;
+                CHK_NOTE[i] = "";
+                CHK_FAIL[i] = "";
+                CHK_T0[i] = 0L;
+            }
+        }
+        bootChecklistRender();
+    }
+
+    private void bootChecklistMark(int idx, String state, String note) {
+        synchronized (CHK_LOCK) {
+            CHK_STATE[idx] = state;
+            CHK_NOTE[idx] = note == null ? "" : note;
+            CHK_T0[idx] = System.currentTimeMillis();
+        }
+        bootChecklistRender();
+    }
+
+    private void bootChecklistDone(int idx, String noteOrNull) {
+        synchronized (CHK_LOCK) {
+            CHK_STATE[idx] = "DONE";
+            if (noteOrNull != null) CHK_NOTE[idx] = noteOrNull;
+        }
+        bootChecklistRender();
+    }
+
+    private void bootChecklistSkip(int idx, String note) {
+        synchronized (CHK_LOCK) {
+            CHK_STATE[idx] = "SKIP";
+            CHK_NOTE[idx] = note == null ? "" : note;
+        }
+        bootChecklistRender();
+    }
+
+    private void bootChecklistFail(int idx, String text) {
+        synchronized (CHK_LOCK) {
+            CHK_STATE[idx] = "FAIL";
+            CHK_FAIL[idx] = text == null ? "" : text;
+        }
+        bootChecklistRender();
+    }
+
+    /** 清单当前段（RUN）定格失败——失败路兜底（真话=失败原因进红字）。 */
+    private void bootChecklistFailRunning(String text) {
+        synchronized (CHK_LOCK) {
+            for (int i = 0; i < 4; i++) {
+                if ("RUN".equals(CHK_STATE[i])) {
+                    CHK_STATE[i] = "FAIL";
+                    CHK_FAIL[i] = text == null ? "" : text;
+                }
+            }
+        }
+        bootChecklistRender();
+    }
+
+    /** 刀D：段终态报最终体积（node_modules 落盘 MB）。 */
+    private void bootChecklistFinalBytes(int idx, File dir) {
+        long b = dirSizeQuiet(dir);
+        synchronized (CHK_LOCK) {
+            CHK_NOTE[idx] = "落盘 " + fmtMb(b);
+        }
+        bootChecklistRender();
+    }
+
+    /** 刀B/C：清单心跳——当前 RUN 行秒表重渲染；watchIdx>=0 时兼刷 D 刀落盘字节
+     *  （npm 无下载百分比回调的土法近似）。flag[0]=false 即停（调用链 finally 收）。 */
+    private void bootChecklistTicker(final long tickMs, final boolean[] flag,
+                                     final int watchIdx, final File watchDir) {
+        new Thread(new Runnable() { @Override public void run() {
+            while (!Thread.currentThread().isInterrupted() && flag[0]) {
+                try { Thread.sleep(tickMs); } catch (InterruptedException ie) { return; }
+                if (watchIdx >= 0 && watchDir != null && watchDir.isDirectory()) {
+                    synchronized (CHK_LOCK) {
+                        if ("RUN".equals(CHK_STATE[watchIdx])) {
+                            CHK_NOTE[watchIdx] = "落盘 " + fmtMb(dirSizeQuiet(watchDir));
+                        }
+                    }
+                }
+                bootChecklistRender();
+            }
+        }}, "aiyayi-chk-tick").start();
+    }
+
+    /** 刀B：单行秒表心跳（非清单链用：env-upgrade/ensure 等）——prefix+Xs 每 tickMs 刷。 */
+    Thread bootSecTicker(final String prefix, final long tickMs, final boolean[] flag,
+                         final String name) {
+        final long t0 = System.currentTimeMillis();
+        final Thread hb = new Thread(new Runnable() { @Override public void run() {
+            while (!Thread.currentThread().isInterrupted() && flag[0]) {
+                try { Thread.sleep(tickMs); } catch (InterruptedException ie) { return; }
+                final long sec = (System.currentTimeMillis() - t0) / 1000;
+                runOnUiThread(new Runnable() { @Override public void run() {
+                    if (bootStatus != null && flag[0]) {
+                        bootStatus.setTextColor(Color.parseColor("#7FE39B"));
+                        bootStatus.setText(prefix + sec + "s");
+                    }
+                }});
+            }
+        }}, name);
+        hb.start();
+        return hb;
+    }
+
+    /** 清单渲染：SpannableStringBuilder 逐行上色（✓ 绿/○ 灰/✗ 红/▶ 亮黄加粗/· pending 灰）。 */
+    private void bootChecklistRender() {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (bootStatus == null) return;
+            android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+            synchronized (CHK_LOCK) {
+                for (int i = 0; i < 4; i++) {
+                    if (i > 0) sb.append("\n");
+                    String st = CHK_STATE[i];
+                    String head;
+                    int color;
+                    if ("DONE".equals(st)) { head = "✓ "; color = Color.parseColor("#7FE39B"); }
+                    else if ("SKIP".equals(st)) { head = "○ "; color = Color.parseColor("#777777"); }
+                    else if ("FAIL".equals(st)) { head = "✗ "; color = Color.parseColor("#FF5C5C"); }
+                    else if ("RUN".equals(st)) { head = "▶ "; color = Color.parseColor("#E8B84C"); }
+                    else { head = "· "; color = Color.parseColor("#777777"); }
+                    String tail;
+                    if ("RUN".equals(st)) {
+                        tail = " · " + ((System.currentTimeMillis() - CHK_T0[i]) / 1000) + "s"
+                                + (CHK_NOTE[i].isEmpty() ? "" : " · " + CHK_NOTE[i]);
+                    } else if ("FAIL".equals(st)) {
+                        tail = CHK_FAIL[i].isEmpty() ? "" : "（" + CHK_FAIL[i] + "）";
+                    } else {
+                        tail = (CHK_NOTE[i] == null || CHK_NOTE[i].isEmpty()) ? ""
+                                : "（" + CHK_NOTE[i] + "）";
+                    }
+                    int from = sb.length();
+                    sb.append(head + CHK_LABELS[i] + tail);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(color), from, sb.length(),
+                            android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    if ("RUN".equals(st)) {
+                        sb.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                                from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                }
+            }
+            bootStatus.setText(sb);
+        }});
+    }
+
+    /** 刀D：目录累计字节（安静版：异常按 0/跳过，权限残缺不抛）。 */
+    private static long dirSizeQuiet(File dir) {
+        long total = 0L;
+        try {
+            java.util.ArrayDeque<File> stack = new java.util.ArrayDeque<File>();
+            stack.push(dir);
+            while (!stack.isEmpty()) {
+                File cur = stack.pop();
+                File[] kids = cur.listFiles();
+                if (kids == null) continue;
+                for (File k : kids) {
+                    if (k.isDirectory()) stack.push(k);
+                    else total += k.length();
+                }
+            }
+        } catch (Throwable ignore) {}
+        return total;
     }
 
     /** 案5：EngineEnsure 进度入口（=postBoot 同义；与生产壳 uiBoot 同名对齐）。 */

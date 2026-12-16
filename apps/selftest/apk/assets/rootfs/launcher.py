@@ -1633,10 +1633,10 @@ def api_runtime_announce(body):
     写 proot 内本地账本 + 内存缓存。零落日志（token 值不进任何日志）。"""
     if not isinstance(body, dict):
         raise ApiError("请求体必须是 JSON 对象")
-    port = int(body.get("port") or SELF_ENGINE_PORT)
+    port = int(body.get("port") or 3090)
     token = str(body.get("token") or "")
-    if port != SELF_ENGINE_PORT:
-        raise ApiError("port 必须是 %d（自家引擎口）" % SELF_ENGINE_PORT)
+    if port != 3090:
+        raise ApiError("port 必须是 3090（自家引擎口）")
     doc = {"port": port, "token": token, "running": bool(token),
            "url": "http://127.0.0.1:%d/?token=%s" % (port, token) if token
                   else "http://127.0.0.1:%d/" % port,
@@ -1654,7 +1654,7 @@ def api_runtime_announce(body):
 
 def _mig_runtime_url():
     """读自家环境实时地址（vc40 ①）：账本文件→内存缓存→None。
-    alive=TCP connect 自家引擎口（SELF_ENGINE_PORT）实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
+    alive=TCP connect 3090 实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
     d = None
     try:
         with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as f:
@@ -1663,7 +1663,7 @@ def _mig_runtime_url():
         d = _RUNTIME_MEM.get("data")
     if d is None:
         return None
-    port = int(d.get("port") or SELF_ENGINE_PORT)
+    port = int(d.get("port") or 3090)
     d = dict(d)
     d["alive"] = _tcp_alive(port, 1.2)  # vc40：统一走 _tcp_alive（可测/可复用）
     return d
@@ -1672,30 +1672,29 @@ def _mig_runtime_url():
 def api_instance_url(target=None):
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
 
-    vc37 终局口径（李浩拍板）：「我们的实例」=迁移后的自家环境（自家引擎口
-    SELF_ENGINE_PORT，/root/.dsh-launch；env 未注入=生产默认口，自测壳注入=自测口）。
-    默认分支（无 target）= 自家引擎口优先：读 APP external dir / runtime-url.json（APP
-    EngineManager 持有 token 后落盘的权威源；引擎 token 不落任何 proot 可读日志，
-    前置验证双日志源皆死——instance.log 无引擎口 token 行、boot-log.jsonl 不在盘上且 v0.5.8
-    脱敏闸门挡明文）。引擎口活→返回其实时 token URL（source=runtime-preferred）；
+    vc37 终局口径（李浩拍板）：「我们的实例」=迁移后的自家环境（3090，/root/.dsh-launch）。
+    默认分支（无 target）= 3090 优先：读 APP external dir / runtime-url.json（APP
+    EngineManager 持有 token 后落盘的权威源；3090 token 不落任何 proot 可读日志，
+    前置验证双日志源皆死——instance.log 无 3090 行、boot-log.jsonl 不在盘上且 v0.5.8
+    脱敏闸门挡明文）。3090 活→返回其实时 token URL（source=runtime-preferred）；
     未拉起/文件缺→回落现行为（3081 受管实例日志解析），响应带 runtime_alive 布尔，
     前端按它显示「先拉起环境」引导。
-    target=runtime（v0.5.3 案1 保留）：强制查新环境（SELF_ENGINE_PORT 口），不可达如实 ok=false。
+    target=runtime（v0.5.3 案1 保留）：强制查新环境（3090），不可达如实 ok=false。
     target=managed：强制旧口径（3081 受管实例），降级路径保留。
-    无 target 且引擎口活=runtime-preferred；引擎口死=managed 口径。
+    无 target 且 3090 活=runtime-preferred；3090 死=managed 口径。
 
     token 每次实例重启都会变（独立 DSH_HOME 各自生成），静态 dsh_url 裸访问只会撞 401；
     这里实时读 logs/instance.log 尾部 64KB，取最后一条 `dsh web: ...?token=...` 的 token。
     解析不到（实例没跑/日志轮转）时兜底 dsh_url，前端按 fallback 提示。"""
     if target is None:
-        # vc37 默认分支：自家引擎口优先（终局口径=「我们的实例」=迁移后自家环境）。
+        # vc37 默认分支：3090 优先（终局口径=「我们的实例」=迁移后自家环境）。
         # runtime-url.json（APP EngineManager 落盘的权威 token 源）活着→runtime-preferred；
         # 否则回落 managed 口径并带 runtime_alive=false（前端引导「先拉起环境」）。
-        # vc68（李浩 16:03 回访案）：面板重启窗口账本未就绪=真空常态——引擎口活时主动等账
+        # vc68（李浩 16:03 回访案）：面板重启窗口账本未就绪=真空常态——3090 活时主动等账
         # （launcher-patch/APP 重报通常几秒内），最多 12s×2s；期间账本就绪即直通，不等死。
         rt = _mig_runtime_url()
         if not (rt and rt.get("alive") and rt.get("running") and rt.get("token")) \
-                and _tcp_alive(SELF_ENGINE_PORT, 1.2):
+                and _tcp_alive(3090, 1.2):
             for _ in range(6):
                 time.sleep(2.0)
                 rt = _mig_runtime_url()
@@ -1704,18 +1703,17 @@ def api_instance_url(target=None):
         if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
-                    "port": rt.get("port", SELF_ENGINE_PORT)}
-        if rt is None and _tcp_alive(SELF_ENGINE_PORT, 1.2):
+                    "port": rt.get("port", 3090)}
+        if rt is None and _tcp_alive(3090, 1.2):
             # vc40 ①：账本空+引擎端口活=3091 重启后账本丢失（等 APP 重报/用户重拉）
-            return {"ok": False, "runtime_alive": "unknown", "port": SELF_ENGINE_PORT,
-                    "error": ("自家引擎 %d 在运行但面板没有它的地址账本（3091 可能刚重启）"
-                              "——等 APP 重报，或在 APP 重新拉起一次") % SELF_ENGINE_PORT}
+            return {"ok": False, "runtime_alive": "unknown", "port": 3090,
+                    "error": "自家引擎 3090 在运行但面板没有它的地址账本（3091 可能刚重启）"
+                             "——等 APP 重报，或在 APP 重新拉起一次"}
         if SELF_MODE:
             # vc42 ②（李浩拍板：APP 全面切断 308x 兜底）：自家面板 runtime 不可用=如实报，
             # 绝不静默回落 3081 受管实例（旧世界入口不进 APP 可达面）
-            return {"ok": False, "runtime_alive": False, "port": SELF_ENGINE_PORT, "self_mode": True,
-                    "error": ("自家环境未拉起（%d 无监听）——在 APP 点「拉起环境」后再进 DSH"
-                              % SELF_ENGINE_PORT)}
+            return {"ok": False, "runtime_alive": False, "port": 3090, "self_mode": True,
+                    "error": "自家环境未拉起（3090 无监听）——在 APP 点「拉起环境」后再进 DSH"}
         base_res = _api_instance_url_managed()
         if isinstance(base_res, dict):
             base_res["runtime_alive"] = False
@@ -1731,21 +1729,19 @@ def api_instance_url(target=None):
                 return {"ok": True, "target": "runtime",
                         "url": _rt["url"], "token": _rt["token"],
                         "source": "runtime-url", "runtime_alive": True,
-                        "port": _rt.get("port", SELF_ENGINE_PORT)}
+                        "port": _rt.get("port", 3090)}
             return {"ok": False, "target": "runtime", "runtime_alive": False,
-                    "port": _rt.get("port", SELF_ENGINE_PORT),
-                    "error": ("runtime-url.json 有账本但 %d 无监听（引擎未拉起或已退出）"
-                              "——在 APP 点「拉起环境」") % SELF_ENGINE_PORT}
-        # 账本缺失/无 token→先看引擎口实活（vc67 诚实文案：面板重启窗口账本未就绪是
+                    "port": _rt.get("port", 3090),
+                    "error": "runtime-url.json 有账本但 3090 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」"}
+        # 账本缺失/无 token→先看 3090 实活（vc67 诚实文案：面板重启窗口账本未就绪是
         # 常态真空，如实报"在运行但账本未就绪"，不再误导用户去点「拉起环境」）。
-        if _tcp_alive(SELF_ENGINE_PORT, 1.2):
+        if _tcp_alive(3090, 1.2):
             return {"ok": False, "target": "runtime", "runtime_alive": "unknown",
-                    "port": SELF_ENGINE_PORT,
-                    "error": ("引擎 %d 在运行，但地址账本未就绪（面板刚重启）"
-                              "——稍候几秒再点朗读") % SELF_ENGINE_PORT}
+                    "port": 3090,
+                    "error": "引擎 3090 在运行，但地址账本未就绪（面板刚重启）——稍候几秒再点朗读"}
         # 新环境实例：APP 自家 rootfs 的 DSH_HOME（/root/.dsh-launch）独立于本面板管的实例；
         # 面板侧从 APK 转写的实例日志（logs/instance.log 由 launcher-patch 兼容路径写）取最新
-        # token。判据=日志里出现自家引擎口端口的 dsh web 行（新环境专用端口）。
+        # token。判据=日志里出现 3090 端口的 dsh web 行（新环境专用端口）。
         try:
             with open(LOG_FILE, "rb") as f:
                 f.seek(0, os.SEEK_END)
@@ -1757,18 +1753,17 @@ def api_instance_url(target=None):
                     "error": f"新环境未拉起（读不到实例日志：{exc}）"}
         toks = []
         for u in re.findall(r"dsh web:\s*(\S+)", tail):
-            if (":%d/" % SELF_ENGINE_PORT) not in u and (":%d?" % SELF_ENGINE_PORT) not in u:
+            if ":3090/" not in u and ":3090?" not in u:
                 continue
             m = re.search(r"[?&]token=([A-Za-z0-9_.\-]+)", u)
             if m:
                 toks.append(m.group(1))
         if toks:
             return {"ok": True, "target": "runtime",
-                    "url": f"http://127.0.0.1:{SELF_ENGINE_PORT}/?token={toks[-1]}", "token": toks[-1],
+                    "url": f"http://127.0.0.1:3090/?token={toks[-1]}", "token": toks[-1],
                     "source": "runtime-log"}
         return {"ok": False, "target": "runtime",
-                "error": ("新环境未拉起或日志无 %d token 行（先在 APP 里点「拉起环境」）"
-                          % SELF_ENGINE_PORT)}
+                "error": "新环境未拉起或日志无 3090 token 行（先在 APP 里点「拉起环境」）"}
 
     return _api_instance_url_managed()  # target=managed：旧口径强制路径
 
@@ -2361,6 +2356,28 @@ def _bk_verify_pack(tarpath):
     return top
 
 
+def _bk_nm_bundled_complete(nm_members):
+    """还原包内是否自带完整 node_modules 实体（决定是否跳过 pnpm install）。
+
+    nm_members: 包内 root/profiles/web/node_modules/ 下的相对路径集合，
+                如 {'dsh-aiyayi/package.json', 'dsh-free-model/package.json', ...}。
+
+    根因（2026-12-16 现场实证）：还原包含完整 node_modules（dsh-free-model 3.4.4
+    等实体文件）时，旧逻辑无条件落 .mig-pending → 守卫下次拉起跑 pnpm install →
+    ①stdin/网络阻塞卡死（进程活着、3092 LISTEN、HTTP 全 CLOSE_WAIT）；
+    ②按 pnpm-lock.yaml 把 dsh-free-model 3.4.4 打回旧版 3.3.2。
+    此时 install 完全多余且有害——不写标志、跳过 install 才是根治。
+
+    判据（两个判据文件全在才算完整，缺任一即不完整→照旧走 install 自愈）：
+      · dsh-aiyayi/package.json —— 框架核心（软链重放会指回 /sdcard src）；
+      · dsh-free-model/package.json —— 本次事故主角、防被打回的锚点。
+    只认『包内自带』而非落盘残留：minimal 包不含 node_modules 时 home 里即使有
+    上次残留的完整实体也不能误判 skip（新 package.json 的依赖仍需 install）。
+    """
+    return ("dsh-aiyayi/package.json" in nm_members
+            and "dsh-free-model/package.json" in nm_members)
+
+
 def _bk_apply_pack(tarpath):
     """vc42 还原：解包 → root/ 落位 DSH_HOME（逐件备份 .pre-bk-<ts>）→
     软链重放（dsh-aiyayi/dsh-aiyayi-model 指回 /sdcard/1/dsh/src/）→
@@ -2369,6 +2386,7 @@ def _bk_apply_pack(tarpath):
     ts = time.strftime("%Y%m%d-%H%M%S")
     bak_log, apply_log, skip_log, err_log = [], [], [], []
     home = SELF_HOME
+    nm_members = set()  # 2026-12-16：记录包内自带 node_modules 的判据文件（skip 依据）
     with tarfile.open(tarpath, "r:gz") as tf:
         for m in tf.getmembers():
             if not m.isfile():
@@ -2376,6 +2394,9 @@ def _bk_apply_pack(tarpath):
             rel = m.name
             if not rel.startswith(top + "/root/"):
                 continue  # README/src 段跳过（src 真仓以 /sdcard 为准）
+            _nm_prefix = top + "/root/profiles/web/node_modules/"
+            if rel.startswith(_nm_prefix):
+                nm_members.add(rel[len(_nm_prefix):])
             dst = os.path.join(home, rel[len(top + "/root/"):])
             if dst.endswith("/"):
                 continue
@@ -2413,24 +2434,31 @@ def _bk_apply_pack(tarpath):
         except OSError as exc:
             err_log.append("symlink %s: %s" % (link, exc))
     removed = _bk_rotate(BK_ROOT, os.path.basename(tarpath))
-    # 2026-12-13 自举配套（口径订正：守卫脚本只认 .mig-pending 标志作触发闸，
-    # .mig-guard-status.json 只是执行状态记录——只清 status 守卫不会跑）：
-    # 还原后落 .mig-pending（守卫下次拉起必真跑一次 pnpm install，重铺
-    # node_modules——还原包不含 node_modules，_BK_ROOT_EXCLUDES 排除）+
-    # 清 .mig-guard-status.json（旧状态清场，守卫执行后覆盖写新状态）。
-    # 失败不阻断还原结果，只进 aybk 日志。
-    try:
-        with open(os.path.join(home, ".mig-pending"), "w") as _h:
-            _h.write(str(int(time.time())))
-        _bk_line("restore guard: .mig-pending dropped (守卫将重装依赖)")
-    except OSError as exc:
-        _bk_line("restore guard WARN: .mig-pending 未落地: %s" % exc)
+    # 2026-12-16 还原链死锁根治：包自带完整 node_modules 实体 → 跳过 pnpm install。
+    # 旧逻辑无条件落 .mig-pending（守卫下次拉起跑 pnpm install）；但还原包含完整
+    # node_modules 时 install 既卡死（HTTP CLOSE_WAIT）又按 pnpm-lock 把 dsh-free-model
+    # 3.4.4 打回 3.3.2——完全多余且有害。判据见 _bk_nm_bundled_complete。
+    # 守卫脚本 ay-mig-pnpm.sh 另有一道兜底自检（防旧版 launcher/他路写标志）。
+    nm_complete = _bk_nm_bundled_complete(nm_members)
+    if nm_complete:
+        _bk_line("restore guard SKIP: bundled node_modules complete, no .mig-pending "
+                 "(avoid pnpm install deadlock/downgrade)")
+    if not nm_complete:
+        # 2026-12-13 自举配套（守卫脚本只认 .mig-pending 作触发闸，status 只是记录）：
+        # 包不含完整 node_modules 才落标志，守卫下次拉起真跑一次 pnpm install 重铺依赖。
+        try:
+            with open(os.path.join(home, ".mig-pending"), "w") as _h:
+                _h.write(str(int(time.time())))
+            _bk_line("restore guard: .mig-pending dropped (守卫将重装依赖)")
+        except OSError as exc:
+            _bk_line("restore guard WARN: .mig-pending 未落地: %s" % exc)
     try:
         os.remove(os.path.join(home, ".mig-guard-status.json"))
         _bk_line("restore guard: .mig-guard-status.json cleared")
     except OSError:
         pass
     return {"applied": len(apply_log), "backed_up": len(bak_log),
+            "guard_install_skipped": nm_complete,
             "skipped": len(skip_log), "errors": err_log,
             "applied_list": apply_log[:12], "backed_up_list": bak_log[:8],
             "rotated_away": removed, "tar": os.path.basename(tarpath)}
@@ -2446,8 +2474,10 @@ def _bk_apply_worker(tarpath):
         _BK_APPLY_LAST["state"] = r
         _bk_line("restore ok: %s applied=%s rotated=%s"
                  % (r["tar"], r["applied"], len(r["rotated_away"])))
-        _bootlog_line("[mig-restore] 还原完成 %s（%d 件）；重启引擎生效，守卫将重装依赖"
-                      % (r["tar"], r["applied"]))
+        _tail = ("包自带完整 node_modules，已跳过 pnpm install"
+                 if r.get("guard_install_skipped") else "守卫将重装依赖")
+        _bootlog_line("[mig-restore] 还原完成 %s（%d 件）；重启引擎生效，%s"
+                      % (r["tar"], r["applied"], _tail))
     except Exception as exc:
         _BK_APPLY_LAST["state"] = {
             "ok": False, "error": "%s: %s" % (exc.__class__.__name__, exc)[:300],

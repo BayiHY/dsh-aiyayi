@@ -94,6 +94,7 @@ final class EngineEnsure {
         }
         inFlight = true;
         new Thread(new Runnable() { @Override public void run() {
+            final long tChain0 = System.currentTimeMillis(); // 刀B：全链耗时锚（失败报丧带）
             try {
                 // 案3 幂等：幸存插件与引擎代次已对齐 + 引擎实物在位 → 只拉起不重装
                 boolean aligned = versionsAligned(act);
@@ -114,13 +115,28 @@ final class EngineEnsure {
                         BootLogFeed.stage("[案5] 引擎全新安装开始 target=" + target
                                 + " reason=" + reason
                                 + (plugin == null ? "" : "（幸存 llm=" + plugin + "，重铺后对齐定版）"));
-                        EngineManager.upgradeEngineNpm(act, EngineManager.rootfsDir(act), target);
-                        act.uiBoot("引擎安装完成（" + target + "）——拉起中…", 90);
-                        BootLogFeed.ok("[案5] 引擎全新安装完成 " + target);
+                        // 刀B/C（0.4.54，生产壳案A 第二段 vc88 同款）：① 安装秒表心跳
+                        // （从零装 8 分钟量级此前黑窗；5s tick；D 刀字节只挂清单链，
+                        // ensure 链走单行秒表）
+                        final boolean[] engInstalling = {true};
+                        final long tEng0 = System.currentTimeMillis();
+                        act.bootSecTicker("引擎安装中（npm 从零装）· 已进行 ", 5000, engInstalling,
+                                "aiyayi-npm-tick");
+                        try {
+                            EngineManager.upgradeEngineNpm(act, EngineManager.rootfsDir(act), target);
+                        } finally { engInstalling[0] = false; }
+                        final long engSec = (System.currentTimeMillis() - tEng0) / 1000;
+                        act.uiBoot("引擎安装完成 · 耗时 " + engSec + "s", 90);
+                        BootLogFeed.ok("[案5] 引擎全新安装完成 " + target + " · 耗时 " + engSec + "s");
                     }
                 }
                 // 装完自动拉起（同 relaunch 链：成功进面板；失败走报丧）
-                EngineManager.start(act, EngineManager.rootfsDir(act), act.getFilesDir());
+                // 刀B：start 段秒表（12-15 12:36 实测 29.8s 黑窗段；1s tick）
+                final boolean[] engStarting = {true};
+                act.bootSecTicker("引擎启动中…· ", 1000, engStarting, "aiyayi-start-tick");
+                try {
+                    EngineManager.start(act, EngineManager.rootfsDir(act), act.getFilesDir());
+                } finally { engStarting[0] = false; }
                 healCount = 0; // 案4：成功即清计数
                 act.uiBoot("引擎就绪 ✓ 进入面板…", 100);
                 act.runOnUiThread(new Runnable() { @Override public void run() {
@@ -128,9 +144,11 @@ final class EngineEnsure {
                 }});
             } catch (final Throwable t) {
                 String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
-                BootLogFeed.fail("[案5] 引擎安装/对齐失败（" + reason + "）：" + msg);
+                final long el = (System.currentTimeMillis() - tChain0) / 1000; // 刀B：报丧带耗时
+                BootLogFeed.fail("[案5] 引擎安装/对齐失败（" + reason + "，已进行 " + el + "s）：" + msg);
                 act.runOnUiThread(new Runnable() { @Override public void run() {
-                    act.showBootErrorPublic("引擎安装失败：" + msg + "（点「重试」再走安装链）");
+                    act.showBootErrorPublic("引擎安装失败（已进行 " + el + "s）：" + msg
+                            + "（点「重试」再走安装链）");
                 }});
             } finally {
                 inFlight = false;
