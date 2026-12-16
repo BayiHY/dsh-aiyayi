@@ -453,10 +453,19 @@ public class MainActivity extends Activity {
                         // 冻结面板（TCP 通但 HTTP 零应答的 lost-wakeup 形态）90s 内被判定重启。
                         // vc92：冷启动接管加载控制页前再验一次引擎 HTTP——panelProbe 循环
                         // 最长 12s，期间 3092 可能冻死；HTTP 不活则停拉起页，绝不 loadUrl 控制页
-                        if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
+                        // vc97 修断点（vc96 回归）：引擎 HTTP 不活=引擎没起，此时绝不「停拉起页等死」，
+                        // 必须自动点火——否则引擎永远不会被拉起（vc96 的死锁根：等引擎活但没人启动它）。
+                        // 只做一次短宽限探活（覆盖 panelProbe 12s 内 HTTP 稍晚就绪的竞态），仍不活即点火。
+                        markEngineLaunchStart(); // vc97：短宽限窗口用新鲜锚（不被旧拉起尝试的锚吃掉）
+                        if (EngineManager.engineHttpAlive()) {
+                            // 秒活，正常走接管分支
+                        } else if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
+                            // 短宽限后仍不活：走自动点火（引擎死，必须自己拉起）
                             runOnUiThread(new Runnable() { @Override public void run() {
                                 showEngineDown();
-                                toast("引擎 HTTP 未就绪，已停在拉起页");
+                            } });
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                startEngineFlow();
                             } });
                             return;
                         }
@@ -472,10 +481,19 @@ public class MainActivity extends Activity {
                 }
                 // vc92：端口活但无 token 的死角——onCreate 尾部会 loadUrl(panelUrl())
                 // 预载控制页；此处引擎 HTTP 若不活则不许预载，改停拉起页。
-                if (!waitEngineHttpGrace(ENGINE_BOOT_GRACE_MS)) {
+                // vc97 修断点（vc96 回归·主死分支）：引擎 HTTP 不活=引擎没起。vc96 在此
+                // waitEngineHttpGrace(60s) 空转后 return——点火链（autoGo→autoTapRelaunch）
+                // 被整段跳过，引擎永远没人启动=鸡生蛋死锁（23:46 现场坐实）。改法：短宽限
+                // 15s 只覆盖「引擎其实已起、HTTP 稍晚就绪」的竞态；仍不活=引擎真没起，
+                // 走自动点火拉起引擎。宽限 60s 长等只在 EngineManager.start() 之后才有意义。
+                markEngineLaunchStart(); // vc97：短宽限窗口用新鲜锚
+                if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
+                    if (EngineManager.isRunning()) return; // 正在拉：不打扰
                     runOnUiThread(new Runnable() { @Override public void run() {
-                        showEngineDown();
-                        toast("引擎 HTTP 未就绪，已停在拉起页");
+                        if (!isFinishing()) showEngineDown();
+                    } });
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (!isFinishing()) startEngineFlow();
                     } });
                     return;
                 }
@@ -1929,6 +1947,7 @@ public class MainActivity extends Activity {
         st.setGravity(android.view.Gravity.CENTER);
         st.setPadding(0, dp(10), 0, 0);
         page.addView(st);
+        bootStatusView = st; // vc97：登记 st，供 startEngineFlow 解耦取用（不靠按钮/tag）
 
         // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
         //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
@@ -1999,19 +2018,21 @@ public class MainActivity extends Activity {
 
     /** v0.5.6 案2：安装后首启自动重拉入口（插页就位后替用户点一次，链路同一份）。 */
     private void autoTapRelaunch() {
-        // 找到插页上的点火钮直接触发（showEngineDown 刚 setContentView，控件已就绪）。
-        // vc47 回炉同源防（生产 69 案：按文案找钮在文案改名后静默失灵）——按 tag 命中。
-        try {
-            android.view.ViewGroup content = findViewById(android.R.id.content);
-            android.view.View top = content.getChildAt(0);
-            if (top instanceof LinearLayout) {
-                LinearLayout pg = (LinearLayout) top;
-                for (int i = 0; i < pg.getChildCount(); i++) {
-                    android.view.View c = pg.getChildAt(i);
-                    if (AUTO_TAP_TAG.equals(c.getTag())) { c.performClick(); return; }
-                }
-            }
-        } catch (Exception ignore) {}
+        // vc97（李浩 12-16 解耦令）：启动不再经由任何 UI 按钮 performClick 触发——直接调
+        // 纯逻辑入口 startEngineFlow()。此前「启动钩在按钮可见性/可点击性/文案上」是 vc96
+        // 断链病根（按钮 GONE 后点火哑火）。现在按钮只是另一个调用者，删掉它也照样能启动。
+        startEngineFlow();
+    }
+
+    /** vc97（李浩 12-16）：启动引擎的纯逻辑入口——不依赖任何 View 的 visibility/enabled/text/tag。
+     *  自动点火（autoTapRelaunch）与「重试」按钮都调它；按钮不参与任何流程判断。
+     *  内部从当前 ContentView 顶层取 st（日志区父容器）传给 doRelaunch 刷新用——取不到时传 null
+     *  （doRelaunch 已做 null 安全）。 */
+    private void startEngineFlow() {
+        if (isFinishing()) return;
+        // st（拉起页红字进度行）由 showEngineDown 建页时登记到 bootStatusView，这里直接取；
+        // 取不到（如面板态）就传 null——doRelaunch 内 st/go 均已 null 安全，启动不依赖 UI。
+        doRelaunch(null, bootStatusView);
     }
 
     /** v0.5.6 案4：拉起链逐级状态文案（三行滚动+耗时标注+超时提示），案1 同链统一入口。 */
@@ -2019,6 +2040,7 @@ public class MainActivity extends Activity {
     private TextView bootTerm;          // 终端风日志区
     private android.widget.ScrollView bootTermScroll;
     private TextView bootElapsed;       // v0.5.10：顶部常驻读秒行
+    private TextView bootStatusView;    // vc97：拉起页红字进度行 st（startEngineFlow 取它传给 doRelaunch 刷新用）
     private long relaunchT0 = 0;        // 读秒起点
     private volatile boolean relaunchTickerOn = false;
     // 顺手项（李浩 2026-11-29 拍板）：手点拉起 120s 异常线自动取证，一次拉起最多触发一次
@@ -2122,13 +2144,13 @@ public class MainActivity extends Activity {
                     final boolean fok = ok;
                     runOnUiThread(new Runnable() { @Override public void run() {
                         if (fok) switchToPanelAfterBoot(go);
-                        else { toast("面板修复未就绪，稍后重试"); go.setEnabled(true); }
+                        else { toast("面板修复未就绪，稍后重试"); if (go != null) go.setEnabled(true); }
                     } });
                 } catch (final Exception e) {
                     EngineLog.append(MainActivity.this, "[relaunch] 面板单修 FAILED: " + e.getMessage());
                     runOnUiThread(new Runnable() { @Override public void run() {
                         toast("面板修复失败：" + e.getMessage());
-                        go.setEnabled(true);
+                        if (go != null) go.setEnabled(true);
                     } });
                 }
             } }, "aiyayi-panel-fix").start();
@@ -2146,14 +2168,14 @@ public class MainActivity extends Activity {
             EngineLog.append(this, "[bootguard] 点火失败(不挡修复链): " + t.getClass().getSimpleName());
         }
         guideBatteryExemption();   // vc21 ②：HyperOS 冻结豁免引导（一次即可）
-        go.setEnabled(false);
-        st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
+        if (go != null) go.setEnabled(false); // vc97：go 可空（自动点火无按钮），null 安全
+        if (st != null) st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
         // vc92：清空点=全量修复链起点（链上最早、确认无并发写者）；resetSession 内部
         // 走 write lock 整文件 truncate（不产生半行）+ 写 "cleared" 标记；3s 去重。
         BootLogFeed.resetSession("relaunch");
         BootLogFeed.stage("拉起流程开始（自动拉起，无需操作）");
         BootLogFeed.feedFromEngineLog(this); // 上一段真日志尾部 20 行打底
-        buildTerminalIntoPage((LinearLayout) st.getParent());
+        buildTerminalIntoPage(st != null ? (LinearLayout) st.getParent() : null);
         relaunchT0 = System.currentTimeMillis();
         relaunchTickerOn = true;
         forensicsDone = false; // 每次拉起重置（一次拉起最多取证一次）
@@ -2192,6 +2214,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 try {
                     BootLogFeed.openDeathCauseCatch(); // vc84 ④：开死亡证据捕获窗（本轮专属；生产壳 L1473 同款）
+                    markEngineLaunchStart(); // vc97：以本次拉起尝试为锚（宽限计时不被重入重置）
                     EngineManager.start(MainActivity.this,
                             EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                     EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
@@ -2212,7 +2235,7 @@ public class MainActivity extends Activity {
                     if (EngineEnsure.versionGateHealEligible(deathText)) {
                         runOnUiThread(new Runnable() { @Override public void run() {
                             refreshTerminal();
-                            View pg2 = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            View pg2 = st != null && st.getParent() instanceof View ? (View) st.getParent() : null;
                             TextView rc2 = findRealCauseView(pg2);
                             if (rc2 != null) {
                                 rc2.setText("版本闸拦截（插件与引擎代次错位）——自动定版对齐中（案4，"
@@ -2228,7 +2251,7 @@ public class MainActivity extends Activity {
                             refreshTerminal(); // 失败行已由 fail() 写入流（红色置顶复述）
                             // vc84 ④：真实死因行上屏（exitCode+引擎最后一行错误）——
                             // 替代"笼统 adb 文案"（生产壳 L1510-1527 同款移植）
-                            View pg = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            View pg = st != null && st.getParent() instanceof View ? (View) st.getParent() : null;
                             TextView rc = findRealCauseView(pg);
                             if (rc != null) {
                                 String msg = e.getMessage() == null ? "" : e.getMessage();
@@ -2240,7 +2263,7 @@ public class MainActivity extends Activity {
                                     rc.setVisibility(View.VISIBLE);
                                 }
                             }
-                            go.setEnabled(true);
+                            if (go != null) go.setEnabled(true);
                         }
                     });
                 }
@@ -2388,6 +2411,12 @@ public class MainActivity extends Activity {
 
     /** v0.5.7：把终端风日志区插进插页（st 位置），深底/等宽/绿字，可上滑自动滚底。 */
     private void buildTerminalIntoPage(LinearLayout page) {
+        if (page == null) { // vc97：自动点火无拉起页 st 时，取当前 ContentView 顶层兜底
+            android.view.View tv = ((android.view.ViewGroup)
+                    findViewById(android.R.id.content)).getChildAt(0);
+            page = (tv instanceof LinearLayout) ? (LinearLayout) tv : null;
+        }
+        if (page == null) return; // 无可挂载容器：不建终端区，启动链本身不依赖它
         if (bootTerm != null && bootTerm.getParent() != null) return; // 已在
         bootElapsed = new TextView(this);
         bootElapsed.setTypeface(android.graphics.Typeface.MONOSPACE);
@@ -2769,8 +2798,8 @@ public class MainActivity extends Activity {
         if (!eng) {
             // vc96：默认态不再甩「请点修复环境」红字——引擎启动窗口内 HTTP 未就绪是正常现象，
             // 真正的等待/重试交给 waitEngineHttpGrace；此处只留一条 INFO 取证行（无红字）。
-            BootLogFeed.log("INFO", "[vc96] 引擎 3092 HTTP 暂未就绪（可能在启动窗口内）——重试探活中");
-            try { EngineLog.append(AppCtx.get(), "[vc96] engine 3092 HTTP not alive yet (grace-retry pending)"); }
+            BootLogFeed.log("INFO", "[vc97] 引擎 3092 HTTP 暂未就绪（可能在启动窗口内）——重试探活中");
+            try { EngineLog.append(AppCtx.get(), "[vc97] engine 3092 HTTP not alive yet (grace-retry pending)"); }
             catch (Throwable ignore) {}
         }
         return eng;
@@ -2785,17 +2814,37 @@ public class MainActivity extends Activity {
         if (EngineManager.engineHttpAlive()) return true;   // 秒活直接过（不刷进度）
         final long t0 = System.currentTimeMillis();
         int attempt = 0;
-        while (System.currentTimeMillis() - t0 < graceMs) {
+        while (graceElapsedMs(t0) < graceMs) {
             if (EngineManager.engineHttpAlive()) return true;
             attempt++;
             if (attempt == 1 || attempt % 4 == 0) {   // ≤每 10s 一条 INFO 进度，不刷屏
-                final long sec = (System.currentTimeMillis() - t0) / 1000;
-                BootLogFeed.log("INFO", "[vc96] 引擎启动中，等待 HTTP 就绪…（已等待 " + sec + "s / 宽限 "
+                final long sec = graceElapsedMs(t0) / 1000;
+                BootLogFeed.log("INFO", "[vc97] 引擎启动中，等待 HTTP 就绪…（已等待 " + sec + "s / 宽限 "
                         + (graceMs / 1000) + "s）");
             }
             try { Thread.sleep(2500); } catch (InterruptedException e) { return EngineManager.engineHttpAlive(); }
         }
         return EngineManager.engineHttpAlive();   // 宽限期最后一探
+    }
+
+    /** vc97：本次拉起尝试的锚点时刻（EngineManager.start 前打点）。宽限期以它为基准计时，
+     *  Activity 重建/onResume 重入/BootLogFeed.init 重入都只续写日志、不重置计时
+     *  （vc96 现场症状：已等待 40s → 重置 0s → 永远走不完、也永不报 FAIL）。 */
+    private static volatile long engineLaunchAnchorMs = 0;
+
+    /** vc97：拉起尝试打点（start 之前调用）。 */
+    static void markEngineLaunchStart() {
+        engineLaunchAnchorMs = System.currentTimeMillis();
+    }
+
+    /** vc97：宽限期计时锚——有拉起锚点就用锚点（本次拉起已过去的时长），否则用本次调用起点。 */
+    private static long graceElapsedMs(long callStartMs) {
+        long anchor = engineLaunchAnchorMs;
+        if (anchor > 0 && anchor <= callStartMs) {
+            long d = System.currentTimeMillis() - anchor;
+            if (d >= 0) return d;   // 以拉起尝试为锚，重入不重置
+        }
+        return System.currentTimeMillis() - callStartMs;
     }
 
     void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调
@@ -2863,7 +2912,7 @@ public class MainActivity extends Activity {
      *  不触发任何自动跳转。若当前不在插页态（如从深链路径进入），补建插页。 */
     private void stayOnBootPage(Button go, String reason) {
         relaunchTickerOn = false;   // 取消任何倒计时自动跳（autoTapRelaunch 等的后续心跳）
-        BootLogFeed.fail("[vc96] 停在拉起页：" + reason);
+        BootLogFeed.fail("[vc97] 停在拉起页：" + reason);
         View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
         boolean bootPageUp = top instanceof LinearLayout
                 && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;

@@ -56,6 +56,11 @@ public final class BootLogFeed {
      *  resetSession 时只真清一次，避免"cleared"标记连写两行）。 */
     private static volatile long lastTruncateAt = 0;
 
+    /** vc97：init 首行本进程只写一次——Activity 重建/onResume 重入不再写 "t=init phase=boot"
+     *  刷屏（vc96 现场日志里该行反复出现、被误读为「宽限计数重置回 0s」）。计时已由
+     *  MainActivity.markEngineLaunchStart 锚点接管，这里只管日志不刷屏。 */
+    private static volatile boolean initFirstLineWritten = false;
+
     public static void init(Context ctx) {
         // ③ 路径自证：Download 先探针（mkdirs+写 probe.txt+删），拒则改道 app-specific
         File dlDir = new File(android.os.Environment
@@ -76,6 +81,7 @@ public final class BootLogFeed {
                             + altDir.getAbsolutePath());
         }
         // ① 首行无条件先写：文件存在=链活只是后续断；不存在=链根本没启动
+        if (initFirstLineWritten) return; // vc97：同进程内重入不重复写 init 首行
         synchronized (WRITE_LOCK) {
             try {
                 if (!sinkFile.exists()) sinkFile.createNewFile();
@@ -84,6 +90,7 @@ public final class BootLogFeed {
                         "sink", sinkIsAppSpecific ? "app-specific" : "download",
                         "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
                 o.close();
+                initFirstLineWritten = true;
             } catch (Throwable t) {
                 // 首行失败=写入链死，打系统日志（Log.e）绝不静默
                 android.util.Log.e("BootLogFeed", "init 首行写入失败 sink="
