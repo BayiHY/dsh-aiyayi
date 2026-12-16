@@ -759,26 +759,51 @@ def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0, retries=0):
     return False
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """vc94：禁自动重定向的 opener 组件——urllib 默认跟随 3xx Location（且不带
+    cookie），`/?token=T` 首跳 303+set-cookie 正确，但跟随后的裸 `/` 无 cookie
+    撞 401，token 被误判 stale（2026-12-16 vc94 根因）。禁用后只看首跳。
+    redirect_request 返回 None = urllib 不跟随、原响应以 HTTPError 抛出。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _engine_token_probe(url, timeout=4.5):
     """账本 token 有效性 HTTP 核验（2026-12-16 agent-5 根因配套）：带 token 的 URL
     真发一次请求看应答——200/3xx=有效；401/403=token 过期（引擎重启后轮换，账本
     留旧值）；无 HTTP 应答=down（引擎没起来，另走引导）。返回 "ok"|"stale"|"down"。
-    只看状态码不看正文，token 值零落日志。区别于 _tcp_alive/_engine_http_alive：
+    只看状态码不看正文，token 值零落日志。★vc94：禁自动重定向只看首跳——
+    `/?token=T` 首跳 303(种 cookie)/200=token 有效；裸 urlopen 自动跟随 Location
+    再 GET `/`（不带 cookie）撞 401 是 vc93 误判 stale 的真根因（同日实证坐实）。
+    urllib 细节：禁跟随下 303/401/403/500 全以 HTTPError 抛出，判定全走 code。
+    区别于 _tcp_alive/_engine_http_alive：
     后两者只证"引擎在听"，401 门内 token 是否仍有效管不着——面板"自认知有效
     实际 401"（unauthorized 进不去 DSH）的根治即在此。
     ★vc93 治本（dsh-click-enginekill 根因）：超时 2.5s→4.5s 放宽——慢一拍的引擎
     别被误判成 down（down 会进自动重拉链）。401/stale 与 down 在此严格分流：
     stale 只代表 token 过期≠引擎死，绝不喂自动重拉。"""
+    import urllib.error  # 显式顶部导入，避免 except 分支内 import 使 urllib 变局部变量
+    op = urllib.request.build_opener(_NoRedirect)
     try:
-        urllib.request.urlopen(url, timeout=timeout)
-        return "ok"
+        op.open(url, timeout=timeout)
+        return "ok"  # 2xx 等正常应答=token 有效
     except Exception as exc:
-        import urllib.error
         if isinstance(exc, urllib.error.HTTPError):
             if exc.code in (401, 403):
                 return "stale"
-            return "ok"  # 其他 HTTP 应答=门在听且没拒（重定向等）
+            return "ok"  # 含 303 首跳（种 cookie）在内的一切其它 HTTP 应答=门在听且没拒
         return "down"
+
+
+def _mask_url_token(url):
+    """vc94 留痕脱敏：把 url 里 `token=<val>` 的 val 打码成前4***后3（≤7 位全 ***），
+    零明文。BootLogFeed.log 侧脱敏闸门兜底，此处先打一道双保险。"""
+    def _sub(m):
+        val = m.group(2)
+        if len(val) <= 7:
+            return m.group(1) + "***"
+        return m.group(1) + val[:4] + "***" + val[-3:]
+    return re.sub(r"([?&]token=)([A-Za-z0-9_.\-]+)", _sub, str(url))
 
 
 # ======================================================================
@@ -1858,6 +1883,9 @@ def api_instance_url(target=None, allow_relaunch=False):
             # 这里真发一次带 token 的请求核验：stale=账本过期（引导重报/重拉起），
             # down=引擎没应答（走未拉起引导）；只有 ok 才当真有效地址返回。
             _tp = _engine_token_probe(rt["url"])
+            # vc94 留痕：面板实际读到的账本 URL + 判活结果（token 打码，消 down 残留疑点）
+            _bootlog_line("[vc94][token-probe] branch=default rt_url=%s tp=%s" %
+                          (_mask_url_token(rt.get("url", "")), _tp))
             if _tp == "stale":
                 # vc93 B 条：401/403=token 过期≠引擎死，绝不喂自动重拉、绝不 stop。
                 # 只请 APP 重报 token（桥 open 触发 announce 链，不携带 stop 语义）。
@@ -1913,6 +1941,9 @@ def api_instance_url(target=None, allow_relaunch=False):
                 # ★2026-12-16（agent-5 根因）：账本 token 可能已过期（引擎重启轮换，
                 # 账本留旧值→401 unauthorized）。真发一次带 token 请求核验。
                 _tp = _engine_token_probe(_rt["url"])
+                # vc94 留痕：target=runtime 分支实际读到的账本 URL + 判活结果（token 打码）
+                _bootlog_line("[vc94][token-probe] branch=runtime rt_url=%s tp=%s" %
+                              (_mask_url_token(_rt.get("url", "")), _tp))
                 if _tp == "stale":
                     # vc93 B 条：stale≠引擎死，绝不 stop。只请 APP 重报。
                     _ar = None
