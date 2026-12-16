@@ -197,20 +197,33 @@ public final class EngineManager {
         return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    /** vc91：引擎 HTTP 层判活（接管门/重拉判定共用）。任何 HTTP 应答（含 401 门）=活；
+     *  TCP 拒连/HTTP 超时=死。口径对齐 launcher.py _engine_http_alive 与 vc49 ②
+     *  （TCP connect 在挂起态会被内核 backlog 代答=假活）。短超时 connect 1.2s/
+     *  read 1.2s，探活自身不卡死。 */
+    static boolean engineHttpAlive() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + ENGINE_PORT + "/").openConnection();
+            c.setConnectTimeout(1200);
+            c.setReadTimeout(1200);
+            int code = c.getResponseCode();   // 401/200/303/任何应答=HTTP 栈活
+            c.disconnect();
+            return code > 0;
+        } catch (Exception e) { return false; }
+    }
+
     /** v0.5.5：探测式接管（不拉起、不阻塞）——引擎活着且盘里有 token 就恢复内存态。
+     *  vc91 口径修正：判活从纯 TCP 升级为 HTTP 探（3092 根路径 200/401）——TCP LISTEN
+     *  在但 event loop 冻死（do_wait 挂起形态）时 TCP 通=假活，接管会把死引擎当活
+     *  引擎恢复，拉起链空转后照样跳面板（vc91「修复按钮硬往控制页跳」根因之一）。
+     *  HTTP 探短超时（connect 1.2s/read 1.2s），自身不卡死。
      *  @return 恢复成功（token 已在手）true；否则 false（未拉起/无盘 token）。 */
     public static synchronized boolean tryOrphanTakeover(Context ctx) {
         if (running && token != null && !token.isEmpty()) return true;
         String saved = prefs(ctx).getString(K_TOKEN, "");
         if (saved.isEmpty()) return false;
-        boolean portUp = false;
-        try {
-            java.net.Socket s = new java.net.Socket();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
-            s.close();
-            portUp = true;
-        } catch (Exception ignore) {}
-        if (!portUp) return false;
+        if (!engineHttpAlive()) return false;   // vc91：HTTP 冻死=不接管，走重拉链
         token = saved;
         baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";
         running = true;
@@ -355,13 +368,10 @@ public final class EngineManager {
         // 闪退重启）——prefs 里有 token 就直接恢复，绝不重复拉起（会撞端口/杀孤儿的坑）。
         {
             String saved = prefs(ctx).getString(K_TOKEN, "");
-            boolean portUp = false;
-            try {
-                java.net.Socket s = new java.net.Socket();
-                s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
-                s.close();
-                portUp = true;
-            } catch (Exception ignore) {}
+            // vc91：孤儿接管判活从纯 TCP 升级为 HTTP 探——TCP 通但 HTTP 冻死（do_wait 挂起）
+            // 时接管会吃掉真死引擎、拉起链空转后照样跳面板（「修复按钮硬往控制页跳」根因）。
+            // HTTP 冻死=不接管，落到下面全量拉起链（reapOrphanProots 收尸 + 重拉）。
+            boolean portUp = engineHttpAlive();
             if (portUp && !saved.isEmpty()) {
                 token = saved;
                 baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";

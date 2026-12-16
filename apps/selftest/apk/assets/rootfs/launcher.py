@@ -1437,6 +1437,72 @@ class ApiError(Exception):
         self.status = status
 
 
+# ===== vc91：面板侧 down/stale 自动重拉引擎（治本空缺闭环）=====
+# 现状：面板探到 3092 stale/down 只出文案引导用户手动拉（api_instance_url 的
+# stale/down 分支），面板侧无自动重拉路径——引擎冻死（do_wait 挂起）期间用户
+# 只能手动点「拉起环境」。本批补：探到 down/stale 连续 2 次（防抖）→ 自动触发
+# 一次 api_engine_restart()（复用现成重启链：stop→探死→交 APP 拉→探活，含
+# 防重启锁）；限次=每 10 分钟最多 1 次（防死循环/频繁重启）。零新安全面：
+# 不新开 exec shell 口子，只挂既有 /api/engine/restart 端点。
+_AUTO_RELAUNCH = {"n": 0, "last_fired": 0.0, "note": ""}
+_AUTO_RELAUNCH_N = 2           # 连续 2 次 down/stale 判稳（防抖，间隔由调用方轮询节流）
+_AUTO_RELAUNCH_COOLDOWN = 600  # 限次：10 分钟最多 1 次
+_AUTO_RELAUNCH_SEEN_STALE = False  # 本轮是否见过 stale（stale 也应重拉：账本 token 过期）
+
+def _auto_relaunch_note(ar):
+    """自动重拉状态 → 附在 error 文案后的一句人话（给前端/日志看按钮有没有真在修）。"""
+    if not isinstance(ar, dict):
+        return ""
+    if ar.get("triggered"):
+        return "（已自动触发第 %d 次引擎重拉：%s）" % (
+            1, ar.get("note") or ("已交 APP 拉起链" if ar.get("ok") else "触发失败"))
+    if ar.get("cooldown"):
+        return "（自动重拉冷却中，%ds 后再试）" % ar.get("cooldown_left", 0)
+    return ""
+
+def _auto_relaunch_feed(state):
+    """探活结果喂自动重拉判定（state: 'down'|'stale'|'ok'）。返回 None=本轮不触发；
+    返回 dict 含触发结果（triggered/cooldown/note）。调用方在 api_instance_url 的
+    stale/down 分支喂——只喂不阻塞（全部在毫秒级内，绝不进 HTTP 长等待）。"""
+    global _AUTO_RELAUNCH_SEEN_STALE
+    if state == "ok":
+        _AUTO_RELAUNCH["n"] = 0
+        _AUTO_RELAUNCH_SEEN_STALE = False
+        return None
+    if state == "stale":
+        _AUTO_RELAUNCH_SEEN_STALE = True
+    # down/stale 均计数（stale 也要重拉：账本 token 过期同样需要 APP 重报）
+    _AUTO_RELAUNCH["n"] += 1
+    if _AUTO_RELAUNCH["n"] < _AUTO_RELAUNCH_N:
+        return None
+    now = time.time()
+    if now - _AUTO_RELAUNCH["last_fired"] < _AUTO_RELAUNCH_COOLDOWN:
+        return {"triggered": False, "cooldown": True,
+                "cooldown_left": int(_AUTO_RELAUNCH_COOLDOWN - (now - _AUTO_RELAUNCH["last_fired"]))}
+    was_stale = _AUTO_RELAUNCH_SEEN_STALE
+    _AUTO_RELAUNCH["n"] = 0
+    _AUTO_RELAUNCH["last_fired"] = now
+    _AUTO_RELAUNCH_SEEN_STALE = False
+    try:
+        _r = api_engine_restart()   # 现成重启链（幂等锁 + stop→探死→交 APP 拉→探活）
+        ok = bool(_r.get("ok"))
+        _AUTO_RELAUNCH["note"] = _r.get("message") or _r.get("error") or ""
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8", errors="replace") as _f:
+                _f.write("\n[launcher " + time.strftime("%Y-%m-%d %H:%M:%S")
+                         + "] [vc91-auto-relaunch] 引擎 %s 连续 %d 次判死（stale=%s）"
+                         "→ 自动重拉：ok=%s %s\n"
+                         % (SELF_ENGINE_PORT, _AUTO_RELAUNCH_N, was_stale,
+                            ok, _AUTO_RELAUNCH["note"][:120]))
+        except Exception:
+            pass
+        return {"triggered": True, "ok": ok, "note": _AUTO_RELAUNCH["note"],
+                "cooldown": _AUTO_RELAUNCH_COOLDOWN}
+    except Exception as exc:
+        _AUTO_RELAUNCH["note"] = "自动重拉触发异常: %s" % exc
+        return {"triggered": False, "error": _AUTO_RELAUNCH["note"]}
+
+
 # ===== 件C（2026-12-07 重启反馈链修复）：引擎半死侦测（TCP 通但 HTTP 无响应）=====
 # 移植自 selftest 壳 vc32 ③（apps/selftest/apk/assets/rootfs/launcher.py L972-1047）：
 # 3090 挂起案（vc41 ③ 挂账）形态=TCP LISTEN 在但 HTTP 零应答（event loop 冻死）。
@@ -1726,15 +1792,20 @@ def api_instance_url(target=None):
             # down=引擎没应答（走未拉起引导）；只有 ok 才当真有效地址返回。
             _tp = _engine_token_probe(rt["url"])
             if _tp == "stale":
+                _ar = _auto_relaunch_feed("stale")   # vc91：自动重拉判定（防抖+限次）
                 return {"ok": False, "runtime_alive": "stale", "port": rt.get("port", SELF_ENGINE_PORT),
                         "token_state": "stale", "self_mode": True,
+                        "auto_relaunch": _ar,
                         "error": ("账本里的引擎 token 已失效（引擎重启后 token 轮换，账本留的是旧值）"
-                                  "——在 APP 点「拉起环境」让 APP 重新自报门牌，或等还原链完成后自动刷新")}
+                                  "——在 APP 点「拉起环境」让 APP 重新自报门牌，或等还原链完成后自动刷新"
+                                  + _auto_relaunch_note(_ar))}
             if _tp == "down":
+                _ar = _auto_relaunch_feed("down")    # vc91：自动重拉判定（防抖+限次）
                 return {"ok": False, "runtime_alive": False, "port": rt.get("port", SELF_ENGINE_PORT),
                         "token_state": "down", "self_mode": True,
+                        "auto_relaunch": _ar,
                         "error": "自家引擎 %d 无 HTTP 应答（账本在但引擎没起）——在 APP 点「拉起环境」"
-                                 % SELF_ENGINE_PORT}
+                                 % SELF_ENGINE_PORT + _auto_relaunch_note(_ar)}
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
                     "port": rt.get("port", SELF_ENGINE_PORT)}
@@ -1765,13 +1836,17 @@ def api_instance_url(target=None):
                 # 账本留旧值→401 unauthorized）。真发一次带 token 请求核验。
                 _tp = _engine_token_probe(_rt["url"])
                 if _tp == "stale":
+                    _ar = _auto_relaunch_feed("stale")   # vc91：自动重拉判定（防抖+限次）
                     return {"ok": False, "target": "runtime", "runtime_alive": "stale",
                             "token_state": "stale", "port": _rt.get("port", SELF_ENGINE_PORT),
+                            "auto_relaunch": _ar,
                             "error": ("账本引擎 token 已失效（引擎重启后轮换，账本留旧值）"
                                       "——在 APP 点「拉起环境」重新自报门牌，或等还原链完成后自动刷新")}
                 if _tp == "down":
+                    _ar = _auto_relaunch_feed("down")    # vc91：自动重拉判定（防抖+限次）
                     return {"ok": False, "target": "runtime", "runtime_alive": False,
                             "token_state": "down", "port": _rt.get("port", SELF_ENGINE_PORT),
+                            "auto_relaunch": _ar,
                             "error": "runtime-url.json 有账本但 %d 无 HTTP 应答（引擎未拉起）——在 APP 点「拉起环境」" % SELF_ENGINE_PORT}
                 return {"ok": True, "target": "runtime",
                         "url": _rt["url"], "token": _rt["token"],

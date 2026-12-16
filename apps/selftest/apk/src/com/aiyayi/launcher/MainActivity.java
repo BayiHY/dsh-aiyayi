@@ -1951,6 +1951,9 @@ public class MainActivity extends Activity {
         go.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doRelaunch(go, st); }
         });
+        // vc91：插页即带「启动日志」区（点修复前可见已有日志，修复中实时滚动，
+        // 修复完成「复制日志」可用）。doRelaunch 的全量链会复用本区（已建则跳过）。
+        buildTerminalIntoPage(page);
         setContentView(page);
     }
 
@@ -2048,8 +2051,14 @@ public class MainActivity extends Activity {
         // 两个口都通——只查 3092 会漏"引擎活但面板死"的半死形态（vc19/20 两病形态）。
         boolean engUp = engineUp();
         boolean panUp = panelProbe();
-        EngineLog.append(this, "[relaunch] 修复探活: engine3092=" + engUp + " panel3093=" + panUp);
+        // vc91：按钮执行时把判活结果+走哪条链写进日志区（用户一眼看出按钮有没有真在修）
+        EngineLog.append(this, "[relaunch] 修复探活: engine3092(HTTP)=" + engUp + " panel3093(HTTP)=" + panUp);
+        BootLogFeed.log("INFO", "[relaunch] 判活：引擎3092(HTTP)=" + (engUp ? "活" : "死")
+                + " / 面板3093(HTTP)=" + (panUp ? "活" : "死"));
         if (engUp && panUp) {
+            // vc91：双 HTTP 探皆活才走「直接进面板」短路——TCP 假活（LISTEN 在但 HTTP 冻死）
+            // 已被面板探/引擎探挡在门外，不会硬跳控制页。
+            BootLogFeed.ok("[relaunch] 双口 HTTP 均活——直接进面板（不重跑链）");
             toast("环境已在运行，直接进面板");
             switchToPanelAfterBoot(go);
             return;
@@ -2057,8 +2066,8 @@ public class MainActivity extends Activity {
         if (engUp && !panUp) {
             // 引擎活、面板死：不重跑引擎启动链（免 30-60s），只重铺+重启面板（startPanel
             // 全链含孤儿清场+部署件重写——幂等，vc53 c 注释坐实）。
+            BootLogFeed.stage("[relaunch] 引擎 3092 HTTP 活、面板 3093 HTTP 死——走「面板单修」链（startPanel 全链）");
             toast("引擎在跑，修复面板中…");
-            BootLogFeed.stage("修复链：引擎 3092 活，仅修复面板（startPanel 全链）");
             new Thread(new Runnable() { @Override public void run() {
                 try {
                     boolean ok = EngineManager.startPanelForWatchdog(MainActivity.this,
@@ -2079,7 +2088,9 @@ public class MainActivity extends Activity {
             } }, "aiyayi-panel-fix").start();
             return;
         }
-        EngineLog.append(this, "[relaunch] 引擎未活，走全量修复链（含面板）");
+        EngineLog.append(this, "[relaunch] 引擎未活（HTTP 无应答），走全量修复链（清孤儿+重铺 assets+重拉+announce）");
+        BootLogFeed.fail("[relaunch] 引擎 3092 HTTP 无应答（" + (panUp ? "面板活但引擎冻死/未起" : "引擎面板皆死")
+                + "）——走全量重拉链：清孤儿 proot → 重拉引擎 → 捕获 token → announce 重报账本");
         // vc21 ②：启动期防冻结 FGS——修复/拉起链全程顶伞，双探活通过自收（180s 兜底）
         try {
             Intent fgs = new Intent(this, BootGuardService.class);
@@ -2355,7 +2366,56 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(180));
         lp.topMargin = dp(8);
         page.addView(bootTermScroll, 3, lp); // 插在状态行原位置附近（go 之后）
+        // vc91：启动日志区标题行 + 复制按钮（同区，最小改动）
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView hl = new TextView(this);
+        hl.setText("启动日志");
+        hl.setTextColor(Color.parseColor("#7FE39B"));
+        hl.setTextSize(12);
+        hl.setTypeface(Typeface.DEFAULT_BOLD);
+        hd.addView(hl);
+        Button copyBtn = new Button(this);
+        copyBtn.setText("复制日志");
+        copyBtn.setTag("vc91.copyBootLog");
+        copyBtn.setTextSize(12);
+        copyBtn.setPadding(dp(12), 0, dp(12), 0);
+        copyBtn.setTextColor(Color.WHITE);
+        copyBtn.setBackgroundColor(Color.parseColor("#2b3b52"));
+        copyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                copyBootLogToClipboard();
+            }
+        });
+        hd.addView(copyBtn);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hlp.bottomMargin = dp(2);
+        page.addView(hd, 4, hlp); // 终端区下方（日志跟随视图）
         refreshTerminal();
+    }
+
+    /** vc91：一键复制启动日志到剪贴板——剪贴板拿当前日志流全量渲染文本；
+     *  失败时提示落盘路径（/sdcard/1/dsh/logs/selftest/bootlog-latest.txt，
+     *  adb 可直读：adb shell cat <path>）。落盘先行（复制失败兜底路径在盘上）。 */
+    private void copyBootLogToClipboard() {
+        String sdPath = BootLogFeed.dumpToSdcard();   // 先落盘（成功失败都先试）
+        try {
+            java.util.List<String> lines = BootLogFeed.snapshot();
+            StringBuilder sb = new StringBuilder();
+            sb.append("=== 娅伊自测 · 拉起环境启动日志（导出 "
+                    + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date()) + "）===\n");
+            for (String l : lines) sb.append(l).append('\n');
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("aiyayi-boot", sb.toString()));
+            toast("启动日志已复制到剪贴板（落盘 " + (sdPath.isEmpty() ? BootLogFeed.DUMP_LATEST : sdPath) + "）");
+        } catch (Throwable t) {
+            toast("复制失败，日志已落盘：" + (sdPath.isEmpty() ? BootLogFeed.DUMP_LATEST : sdPath)
+                    + "（adb 可读）");
+        }
     }
 
     /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
@@ -2710,13 +2770,24 @@ public class MainActivity extends Activity {
         }, "aiyayi-engine-load").start();
     }
 
-    /** 3091 自家面板可达性（2s 探测）。 */
+    /** 3093 自家面板可达性（vc91：TCP+HTTP 双探，短超时不卡死）。
+     *  vc91 前=纯 TCP：面板 proot 冻死时 LISTEN 在但 HTTP 零应答，TCP 通=假活，
+     *  修复按钮被假阳性骗成"直接跳控制页"。改=先 TCP connect 短超时，再 HTTP
+     *  GET /api/status 期望 200；任一环节不通即判死，触发重拉链。 */
     private static boolean panelProbe() {
         try {
             java.net.Socket s = new java.net.Socket();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 2000);
+            s.connect(new java.net.InetSocketAddress("127.0.0.1", 3093), 1500);
             s.close();
-            return true;
+        } catch (Exception e) { return false; }
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:3093/api/status").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(2000);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200;
         } catch (Exception e) { return false; }
     }
 

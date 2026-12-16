@@ -315,6 +315,49 @@ public final class BootLogFeed {
         }
     }
 
+    // ===== vc91：拉起环境页「启动日志」区落盘（用户存储 /sdcard，adb 直读）=====
+    // 李浩定调：落盘必须落在用户存储固定路径（app 私有目录 adb 够不着=白落），
+    // 路径固定可预测 → /sdcard/1/dsh/logs/selftest/bootlog-latest.txt（外加
+    // 带时间戳的归档份）。内容=内存流全量渲染行（脱敏已在 log() 出口做过，
+    // token 行只留前 4 后 3；本处不二次加工）。
+    public static final String DUMP_DIR = "/sdcard/1/dsh/logs/selftest";
+    public static final String DUMP_LATEST = DUMP_DIR + "/bootlog-latest.txt";
+
+    /** 落盘当前日志流到固定 /sdcard 路径（覆盖 latest + 留时间戳归档）。
+     *  @return 实际写入的 latest 路径；失败返回 ""（调用方提示兜底路径）。 */
+    public static String dumpToSdcard() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== 娅伊自测 · 拉起环境启动日志 ===\n");
+        sb.append("导出时刻：").append(fmt.format(new Date())).append('\n');
+        sb.append("来源：APP 终端日志流（BootLogFeed，token 已打码）\n");
+        sb.append("======================================================\n");
+        synchronized (LOCK) {
+            for (Line l : LINES) sb.append(l.render()).append('\n');
+        }
+        try {
+            File dir = new File(DUMP_DIR);
+            if (!dir.isDirectory() && !dir.mkdirs()) return "";
+            File latest = new File(DUMP_LATEST);
+            java.io.FileOutputStream o =
+                    new java.io.FileOutputStream(latest, false);
+            try { o.write(sb.toString().getBytes("UTF-8")); } finally { o.close(); }
+            // 时间戳归档份（同目录，adb 通配取）
+            try {
+                java.text.SimpleDateFormat df = new java.text.SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", java.util.Locale.US);
+                File arc = new File(DUMP_DIR, "bootlog-"
+                        + df.format(new Date()) + ".txt");
+                java.io.FileOutputStream o2 =
+                        new java.io.FileOutputStream(arc, false);
+                try { o2.write(sb.toString().getBytes("UTF-8")); } finally { o2.close(); }
+            } catch (Throwable ignore) {}
+            return latest.getAbsolutePath();
+        } catch (Throwable t) {
+            android.util.Log.e("BootLogFeed", "dumpToSdcard 失败", t);
+            return "";
+        }
+    }
+
     /** 引擎 boot 真日志尾部 20 行流入（raw 级混排）。 */
     public static void feedFromEngineLog(Context ctx) {
         try {
