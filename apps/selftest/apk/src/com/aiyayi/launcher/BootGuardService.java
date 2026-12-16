@@ -36,8 +36,8 @@ public class BootGuardService extends Service {
                 try {
                     while (System.currentTimeMillis() < deadline) {
                         if (mDone) return;
-                        if (tcpUp(3092) && tcpUp(3093)) {
-                            finish("环境已就绪（3092/3093 双通）");
+                        if (httpUp(3092) && httpUp(3093)) {
+                            finish("环境已就绪（3092/3093 HTTP 双通）");
                             return;
                         }
                         Thread.sleep(3000);
@@ -67,12 +67,17 @@ public class BootGuardService extends Service {
         stopSelf();
     }
 
-    private static boolean tcpUp(int port) {
+    /** vc92：探活从纯 TCP 升级为 HTTP——TCP LISTEN 在但 HTTP 冻死（do_wait 挂起）时
+     *  TCP 通=假活，伞会提前收掉、启动链误判就绪。HTTP 任何应答（含 401 门）=活。 */
+    private static boolean httpUp(int port) {
         try {
-            java.net.Socket s = new java.net.Socket();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", port), 1500);
-            s.close();
-            return true;
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + port + "/").openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(1500);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code > 0;
         } catch (Exception e) { return false; }
     }
 

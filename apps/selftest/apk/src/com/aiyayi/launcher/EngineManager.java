@@ -651,20 +651,17 @@ public final class EngineManager {
             boolean up = false;
             long lastProbeLog = System.currentTimeMillis();
             int attempts = 0;
+            // vc92：④ 端口探测从纯 TCP 升级为 HTTP 探——TCP LISTEN 在但 HTTP 零应答
+            // （do_wait 挂起/event loop 冻死形态）时 TCP 通=假活，会把冻死引擎判成
+            // "引擎就绪"、启动链随后照样跳控制页（「修复后硬跳控制页」根因之一）。
+            // 探活口径对齐 engineHttpAlive()（HTTP 根路径任何应答=活；超时=死）。
             while (running && System.currentTimeMillis() < pDeadline) {
-                java.net.Socket s = new java.net.Socket();
-                try {
-                    s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
-                    up = true;
-                    break;
-                } catch (Exception ignore) {
-                } finally {
-                    try { s.close(); } catch (Exception ignore) {}
-                }
+                up = engineHttpAlive();
+                if (up) break;
                 attempts++;
                 long now = System.currentTimeMillis();
                 if (now - lastProbeLog >= 10_000) {
-                    BootLogFeed.log("INFO", "端口未应答 (attempt " + attempts
+                    BootLogFeed.log("INFO", "引擎 HTTP 未应答 (attempt " + attempts
                             + ", " + ((now - pDeadline + PORT_PROBE_MS) / 1000)
                             + "s)——node 内部启动中（插件核对/冷探活，可达 150s）");
                     lastProbeLog = now;
@@ -672,10 +669,10 @@ public final class EngineManager {
                 Thread.sleep(250);
             }
             if (running && !up) {
-                BootLogFeed.fail("④ 端口 3092 连通失败（90s 预算，attempts=" + attempts + "）");
-                throw new Exception("token 已出但 90s 内端口 3092 未连通");
+                BootLogFeed.fail("④ 引擎 HTTP 探活失败（90s 预算，attempts=" + attempts + "）");
+                throw new Exception("token 已出但 90s 内引擎 HTTP 未应答（TCP 通但 HTTP 冻死/未起）");
             }
-            BootLogFeed.ok("④ 端口 3092 连通（引擎应答正常，attempts=" + attempts + "）");
+            BootLogFeed.ok("④ 引擎 HTTP 探活通过（引擎应答正常，attempts=" + attempts + "）");
             EngineLog.append(ctx, "engine started pid=" + pid + " port=" + ENGINE_PORT
                     + " took=" + (System.currentTimeMillis() - startedAt) + "ms");
             BootLogFeed.ok("⑤ 引擎就绪（总耗时 "

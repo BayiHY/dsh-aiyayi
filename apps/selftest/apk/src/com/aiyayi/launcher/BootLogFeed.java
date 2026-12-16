@@ -49,6 +49,13 @@ public final class BootLogFeed {
     private static volatile File sinkFile;      // 主落点（Download）或替代落点（app-specific）
     private static volatile boolean sinkIsAppSpecific = false;
 
+    /** vc92：文件写锁——log() 追加/resetSession 清空/init 首行全走它，保证清空与追加
+     *  绝不交错（李浩要求：清空要么整文件清、要么不动，不许出现半个 JSON 行）。 */
+    private static final Object WRITE_LOCK = new Object();
+    /** vc92：上次整文件清空时刻（3s 去重——doRelaunch 与 EngineManager.start 连环调用
+     *  resetSession 时只真清一次，避免"cleared"标记连写两行）。 */
+    private static volatile long lastTruncateAt = 0;
+
     public static void init(Context ctx) {
         // ③ 路径自证：Download 先探针（mkdirs+写 probe.txt+删），拒则改道 app-specific
         File dlDir = new File(android.os.Environment
@@ -69,18 +76,26 @@ public final class BootLogFeed {
                             + altDir.getAbsolutePath());
         }
         // ① 首行无条件先写：文件存在=链活只是后续断；不存在=链根本没启动
-        try {
-            if (!sinkFile.exists()) sinkFile.createNewFile();
-            java.io.FileOutputStream o = new java.io.FileOutputStream(sinkFile, true);
-            o.write((Json.write(map("t", "init", "phase", "boot",
-                    "sink", sinkIsAppSpecific ? "app-specific" : "download",
-                    "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
-            o.close();
-        } catch (Throwable t) {
-            // 首行失败=写入链死，打系统日志（Log.e）绝不静默
-            android.util.Log.e("BootLogFeed", "init 首行写入失败 sink="
-                    + sinkFile.getAbsolutePath(), t);
+        synchronized (WRITE_LOCK) {
+            try {
+                if (!sinkFile.exists()) sinkFile.createNewFile();
+                java.io.FileOutputStream o = new java.io.FileOutputStream(sinkFile, true);
+                o.write((Json.write(map("t", "init", "phase", "boot",
+                        "sink", sinkIsAppSpecific ? "app-specific" : "download",
+                        "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
+                o.close();
+            } catch (Throwable t) {
+                // 首行失败=写入链死，打系统日志（Log.e）绝不静默
+                android.util.Log.e("BootLogFeed", "init 首行写入失败 sink="
+                        + sinkFile.getAbsolutePath(), t);
+            }
         }
+    }
+
+    /** vc92：当前主日志落点（toast/取证提示用；init 未跑过返回空串）。 */
+    public static String sinkPath() {
+        File f = sinkFile;
+        return f == null ? "" : f.getAbsolutePath();
     }
 
     /** 路径写权限探针：mkdirs+写 probe.txt 一行+删。 */
@@ -186,10 +201,12 @@ public final class BootLogFeed {
             File sf = sinkFile; // 提到外层：catch 里可引用
             try {
                 if (sf != null) {
-                    java.io.FileOutputStream o = new java.io.FileOutputStream(sf, true);
-                    String rec = Json.write(map("ts", l.ts, "level", l.level, "text", l.text)) + "\n";
-                    o.write(rec.getBytes("UTF-8"));
-                    o.close();
+                    synchronized (WRITE_LOCK) {   // vc92：与 resetSession 清空互斥，绝不半行
+                        java.io.FileOutputStream o = new java.io.FileOutputStream(sf, true);
+                        String rec = Json.write(map("ts", l.ts, "level", l.level, "text", l.text)) + "\n";
+                        o.write(rec.getBytes("UTF-8"));
+                        o.close();
+                    }
                 }
             } catch (Throwable dt) {
                 android.util.Log.e("BootLogFeed", "jsonl 写失败（内存流不受影响）sink="
@@ -315,47 +332,83 @@ public final class BootLogFeed {
         }
     }
 
-    // ===== vc91：拉起环境页「启动日志」区落盘（用户存储 /sdcard，adb 直读）=====
-    // 李浩定调：落盘必须落在用户存储固定路径（app 私有目录 adb 够不着=白落），
-    // 路径固定可预测 → /sdcard/1/dsh/logs/selftest/bootlog-latest.txt（外加
-    // 带时间戳的归档份）。内容=内存流全量渲染行（脱敏已在 log() 出口做过，
-    // token 行只留前 4 后 3；本处不二次加工）。
-    public static final String DUMP_DIR = "/sdcard/1/dsh/logs/selftest";
-    public static final String DUMP_LATEST = DUMP_DIR + "/bootlog-latest.txt";
-
-    /** 落盘当前日志流到固定 /sdcard 路径（覆盖 latest + 留时间戳归档）。
-     *  @return 实际写入的 latest 路径；失败返回 ""（调用方提示兜底路径）。 */
-    public static String dumpToSdcard() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== 娅伊自测 · 拉起环境启动日志 ===\n");
-        sb.append("导出时刻：").append(fmt.format(new Date())).append('\n');
-        sb.append("来源：APP 终端日志流（BootLogFeed，token 已打码）\n");
-        sb.append("======================================================\n");
-        synchronized (LOCK) {
-            for (Line l : LINES) sb.append(l.render()).append('\n');
-        }
-        try {
-            File dir = new File(DUMP_DIR);
-            if (!dir.isDirectory() && !dir.mkdirs()) return "";
-            File latest = new File(DUMP_LATEST);
-            java.io.FileOutputStream o =
-                    new java.io.FileOutputStream(latest, false);
-            try { o.write(sb.toString().getBytes("UTF-8")); } finally { o.close(); }
-            // 时间戳归档份（同目录，adb 通配取）
+    // ===== vc92：拉起/修复链起点整文件清空重写（李浩 12-16 定，替代 vc91 另建目录方案）=====
+    // 清空点定在拉起/修复链起点（doRelaunch / EngineManager.start 全量链开头），
+    // 选链上最早、且此刻确认无并发写者的那一点。清空=truncate 重开写模式（0 长度），
+    // 不走 append；清空本身写一行 "cleared" 标记（人知道这是新的一轮）。
+    // 清空前上一轮若在写：WRITE_LOCK 互斥——要么等写完、要么截断，绝不出现半个 JSON 行。
+    public static void clearSink(String reason) {
+        File sf = sinkFile;
+        if (sf == null) return;
+        synchronized (WRITE_LOCK) {
             try {
-                java.text.SimpleDateFormat df = new java.text.SimpleDateFormat(
-                        "yyyyMMdd-HHmmss", java.util.Locale.US);
-                File arc = new File(DUMP_DIR, "bootlog-"
-                        + df.format(new Date()) + ".txt");
-                java.io.FileOutputStream o2 =
-                        new java.io.FileOutputStream(arc, false);
-                try { o2.write(sb.toString().getBytes("UTF-8")); } finally { o2.close(); }
-            } catch (Throwable ignore) {}
-            return latest.getAbsolutePath();
-        } catch (Throwable t) {
-            android.util.Log.e("BootLogFeed", "dumpToSdcard 失败", t);
-            return "";
+                // 3s 去重：doRelaunch 与 EngineManager.start 连环调 resetSession 只真清一次
+                long now = System.currentTimeMillis();
+                if (now - lastTruncateAt < 3000) return;
+                lastTruncateAt = now;
+                java.io.FileOutputStream o = new java.io.FileOutputStream(sf, false); // truncate
+                o.write((Json.write(map("t", "cleared", "reason",
+                        reason == null ? "" : reason,
+                        "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
+                o.close();
+            } catch (Throwable t) {
+                android.util.Log.e("BootLogFeed", "clearSink 失败（不挡拉起链）", t);
+            }
         }
+    }
+
+    /** vc92：从 jsonl 尾部读最近 N 条（拉起页日志区种子/复制内容用）。只读不写、
+     *  行级 JSON 解析（坏行降级 RAW，绝不抛）。 */
+    public static java.util.List<Line> tailFromSink(int n) {
+        java.util.List<Line> out = new ArrayList<>();
+        File sf = sinkFile;
+        if (sf == null || !sf.isFile()) return out;
+        try {
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(sf, "r");
+            long size = raf.length();
+            long max = 256 * 1024;   // 只读尾 256KB（够 N 条，别啃 16MB）
+            long start = Math.max(0, size - max);
+            raf.seek(start);
+            byte[] buf = new byte[(int) (size - start)];
+            raf.readFully(buf);
+            raf.close();
+            String[] rawLines = new String(buf, "UTF-8").split("\n");
+            java.util.List<String> keep = new ArrayList<>();
+            for (int i = rawLines.length - 1; i >= 0 && keep.size() < n; i--) {
+                String s = rawLines[i].trim();
+                if (!s.isEmpty()) keep.add(0, s);
+            }
+            for (String s : keep) {
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(s);
+                    String ts = o.optString("ts", "?");
+                    String level = o.optString("level", "INFO");
+                    String text = o.optString("text", o.optString("t", s));
+                    out.add(new Line(ts, level, text));
+                } catch (Exception e) {
+                    out.add(new Line("?", "RAW", s.length() > 120 ? s.substring(0, 120) : s));
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.e("BootLogFeed", "tailFromSink 失败", t);
+        }
+        return out;
+    }
+
+    /** 开新一段拉起日志。
+     *  ★vc92（李浩 12-16 定）：清空点=拉起/修复链起点，整文件清空重写（不再 append、
+     *  不轮转归档）。内存视图同步清（保留"本次拉起"阅读焦点）。
+     *  ★旧口径（已作废）：append 式 + "=== session ===" 分隔行，证据链保留。
+     *  现按李浩"每次重启清空重新生成"定案：清空即解决膨胀，不做轮转归档。 */
+    public static void resetSession() {
+        resetSession("resetSession");
+    }
+
+    /** vc92：带原因的 resetSession（清空点留痕）。 */
+    public static void resetSession(String reason) {
+        synchronized (LOCK) { LINES.clear(); }
+        lastEventAt = 0;
+        clearSink(reason == null ? "resetSession" : reason);
     }
 
     /** 引擎 boot 真日志尾部 20 行流入（raw 级混排）。 */
@@ -377,24 +430,6 @@ public final class BootLogFeed {
                 String t = lines[i].trim();
                 if (!t.isEmpty()) raw(t);
             }
-        } catch (Exception ignore) {}
-    }
-
-    /** 开新一段拉起日志。
-     *  r7 取证纪律（lead 裁决 12-01 深夜）：**日志重置一律追加式**——内存视图可清（保
-     *  "本次拉起"阅读焦点），磁盘 sink 不再 delete/截断，改写 "=== session <ts> ==="
-     *  分隔行。证据链是预发线的命根：22:51 换代链证据全毁于旧版这一刀，永不重犯。 */
-    public static void resetSession() {
-        synchronized (LOCK) { LINES.clear(); }
-        lastEventAt = 0;
-        try {
-            if (sinkFile != null) {
-                String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(sinkFile, true); // append=true
-                fo.write(("\n=== session " + ts + " ===\n").getBytes("UTF-8"));
-                fo.close();
-            }
-            init(null);
         } catch (Exception ignore) {}
     }
 
