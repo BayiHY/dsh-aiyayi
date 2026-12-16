@@ -218,6 +218,11 @@ public final class EngineManager {
         pid = prefs(ctx).getLong(K_PID, -1);
         proc = null;
         EngineLog.append(ctx, "orphan takeover (probe): token restored");
+        // ★2026-12-16（agent-5 根因闭环）：还原链重启引擎后，APP 常走"孤儿接管"
+        // 从 prefs 恢复 token，但旧链不重发账本→面板账本留旧 token→进 DSH 401
+        // unauthorized。接管成功后立即重发一次，把账本与内存 token 对齐（15:07
+        // 二次重启+APP 自动 announce 后自愈实证：缺的就是这一步的自动触发）。
+        announceRuntimeUrl(ctx);
         return true;
     }
 
@@ -276,6 +281,16 @@ public final class EngineManager {
             t.setDaemon(true);
             t.start();
         } catch (Throwable ignore) {}
+    }
+
+    /**
+     * ★2026-12-16（agent-5 根因闭环）：还原/导入链完成后显式重发账本。引擎活着
+     * （token 在手）→ 直接 announce 刷新面板账本；死了/无 token → 不动（下次
+     * 拉起链 persistToken→announceRuntimeUrl 天然闭环）。消灭"还原重启→下次手动
+     * 拉起之间"面板持旧 token 窗口（unauthorized 根因）。
+     */
+    public static void refreshAnnounce(Context ctx) {
+        if (running && token != null && !token.isEmpty()) announceRuntimeUrl(ctx);
     }
 
     /**

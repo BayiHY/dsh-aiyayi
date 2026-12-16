@@ -881,48 +881,8 @@ public class PhoneBridgeServer {
      *  保留 v1 自有动词（probe/status/exec/audit.*）并行，老客户端不断。 */
     private static java.util.List<Map<String, Object>> toolList() {
         String[][] defs = {
-            // name, description 摘要, properties JSON
-            {"android_shell", "本机 Android sh 命令（每条原生确认）",
-             "{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}}", "[\"command\"]"},
-            {"apps", "列出本机应用（名称·包名）", "{\"query\":{\"type\":\"string\"}}", "[]"},
-            {"open", "打开应用或链接（app/url 二选一）",
-             "{\"app\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"background\":{\"type\":\"boolean\"}}", "[]"},
-            {"intent", "系统意图事务：alarm/timer/calendar/dial/sms_draft/share/navigate/settings",
-             "{\"kind\":{\"type\":\"string\",\"enum\":[\"alarm\",\"timer\",\"calendar\",\"dial\",\"sms_draft\",\"share\",\"navigate\",\"settings\"]},"
-            +"\"hour\":{\"type\":\"integer\"},\"minute\":{\"type\":\"integer\"},\"days\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},"
-            +"\"seconds\":{\"type\":\"integer\"},\"message\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},"
-            +"\"begin\":{\"type\":\"string\"},\"end\":{\"type\":\"string\"},\"all_day\":{\"type\":\"boolean\"},"
-            +"\"location\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"number\":{\"type\":\"string\"},"
-            +"\"text\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"},"
-            +"\"lat\":{\"type\":\"number\"},\"lng\":{\"type\":\"number\"},\"mode\":{\"type\":\"string\",\"enum\":[\"drive\",\"transit\",\"walk\",\"ride\"]},"
-            +"\"map\":{\"type\":\"string\",\"enum\":[\"amap\",\"baidu\"]},"
-            +"\"page\":{\"type\":\"string\",\"enum\":[\"home\",\"wifi\",\"bluetooth\",\"mobile_network\",\"airplane\",\"display\",\"sound\",\"battery\",\"location\",\"date\",\"language\",\"storage\",\"nfc\",\"app_notifications\"]}}",
-             "[\"kind\"]"},
-            {"notify", "系统通知", "{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}", "[\"title\",\"text\"]"},
-            {"clipboard", "读写剪贴板", "{\"set\":{\"type\":\"string\"},\"get\":{\"type\":\"boolean\"}}", "[]"},
             {"screen", "读当前屏幕（元素行+截图可选）",
              "{\"detail\":{\"type\":\"boolean\"},\"image\":{\"type\":\"boolean\"},\"background\":{\"type\":\"boolean\"}}", "[]"},
-            {"collect", "自动滚动收集列表条目（按文字去重）",
-             "{\"screen\":{\"type\":\"string\"},\"list\":{\"type\":\"integer\"},\"max_pages\":{\"type\":\"integer\"},\"until\":{\"type\":\"string\"}}",
-             "[\"screen\",\"list\"]"},
-            {"tap", "点元素（坐标优先：对快照 bounds 中心真实触点，ACTION_CLICK 兜底；返回 how 字段分诊）",
-             "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"long\":{\"type\":\"boolean\"}}", "[\"screen\",\"id\"]"},
-            {"type", "输入框输入文字（替换原内容）",
-             "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}}",
-             "[\"screen\",\"id\",\"text\"]"},
-            {"scroll", "滚动列表", "{\"screen\":{\"type\":\"string\"},\"id\":{\"type\":\"integer\"},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]}}",
-             "[\"screen\",\"direction\"]"},
-            {"key", "系统键", "{\"key\":{\"type\":\"string\",\"enum\":[\"back\",\"home\",\"recents\",\"notifications\"]},\"screen\":{\"type\":\"string\"}}", "[\"key\"]"},
-            {"tap_xy", "按最近截图坐标操作（元素找不到时用）",
-             "{\"observation\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"long\",\"swipe\"]},"
-            +"\"x2\":{\"type\":\"integer\"},\"y2\":{\"type\":\"integer\"},\"duration_ms\":{\"type\":\"integer\"}}",
-             "[\"observation\",\"x\",\"y\"]"},
-            {"handoff", "把手机交给用户完成敏感步骤",
-             "{\"reason\":{\"type\":\"string\"}}", "[\"reason\"]"},
-            {"diagnostics", "白名单诊断段读取", "{\"section\":{\"type\":\"string\",\"enum\":[\"summary\",\"evidence\",\"appErrors\",\"engine\",\"failure\",\"voice\"]},\"refresh\":{\"type\":\"boolean\"}}", "[]"},
-            {"calendar_list", "读 Android 日历日程（最多31天/50条）", "{\"start_date\":{\"type\":\"string\"},\"end_date\":{\"type\":\"string\"}}", "[\"start_date\",\"end_date\"]"},
-            {"shadow_display", "开关/查询影子屏（overlay_display_devices 模拟辅助显示，MIUI 半透明悬浮小窗）",
-             "{\"mode\":{\"type\":\"string\",\"enum\":[\"on\",\"off\",\"query\"]}}", "[\"mode\"]"},
         };
         java.util.ArrayList<Map<String, Object>> out = new java.util.ArrayList<>();
         for (String[] d : defs) {
@@ -945,27 +905,6 @@ public class PhoneBridgeServer {
                 } catch (Exception ignore) {}
                 t.put("inputSchema", schema);
             } catch (Exception ignore) {}
-            out.add(t);
-        }
-        // 自有动词补充列出（老客户端对表用）。
-        // vc58/59 bridge fix ②延伸：自有动词也必须有合规 inputSchema（object-root），
-        // 否则 mcp-client 注册会整批被 assertSupportedJsonSchema 拒（12-01 02:33 病根②）。
-        // 无参动词 schema = {"type":"object","properties":{}}（exec 带 callerSession 可选参）。
-        Map<String, Object> emptyProps = new LinkedHashMap<>();
-        Map<String, Object> emptyObj = new LinkedHashMap<>();
-        emptyObj.put("type", "object");
-        emptyObj.put("properties", emptyProps);
-        Map<String, Object> execProps = new LinkedHashMap<>();
-        execProps.put("callerSession", java.util.Collections.singletonMap("type", "string"));
-        Map<String, Object> execObj = new LinkedHashMap<>();
-        execObj.put("type", "object");
-        execObj.put("properties", execProps);
-        String[] own = {"probe", "status", "exec", "audit.tail", "audit.query", "audit.stats"};
-        for (String v : own) {
-            Map<String, Object> t = new LinkedHashMap<>();
-            t.put("name", v);
-            t.put("description", "aiyayi panel own verb (v1, trust mode)");
-            t.put("inputSchema", "exec".equals(v) ? execObj : emptyObj);
             out.add(t);
         }
         return out;
