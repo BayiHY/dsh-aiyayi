@@ -347,9 +347,15 @@ public final class BootLogFeed {
                 if (now - lastTruncateAt < 3000) return;
                 lastTruncateAt = now;
                 java.io.FileOutputStream o = new java.io.FileOutputStream(sf, false); // truncate
-                o.write((Json.write(map("t", "cleared", "reason",
-                        reason == null ? "" : reason,
-                        "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
+                // vc92：清空标记行用标准 {ts,level,text} 形状（面板 /api/boot_log 与
+                // tailFromSink 同款渲染；时间戳精确到秒，含原因）
+                String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                        .format(new Date());
+                String note = "boot-log cleared at " + ts
+                        + ", reason=" + (reason == null ? "" : reason)
+                        + "（本轮新日志起点，历史已整文件清空）";
+                o.write((Json.write(map("ts", ts, "level", "INFO", "text", note)) + "\n")
+                        .getBytes("UTF-8"));
                 o.close();
             } catch (Throwable t) {
                 android.util.Log.e("BootLogFeed", "clearSink 失败（不挡拉起链）", t);

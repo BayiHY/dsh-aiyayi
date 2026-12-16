@@ -441,8 +441,8 @@ public class MainActivity extends Activity {
                         t = EngineManager.token();
                     }
                     if (t != null && !t.isEmpty()) {
-                        // vc37：孤儿接管恢复——落 3091 管理页（不再直载 3090 token 页，
-                        // 入口唯一=管理页「进入 DSH」；3091 未起时探测后回落引擎页）。
+                        // vc37：孤儿接管恢复——落 3093 管理页（不再直载 3092 token 页，
+                        // 入口唯一=管理页「进入 DSH」；3093 未起时探测后回落引擎页）。
                         boolean p91 = false;
                         for (int i = 0; i < 8; i++) {
                             if (panelProbe()) { p91 = true; break; }
@@ -469,6 +469,15 @@ public class MainActivity extends Activity {
                         return;
                     }
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
+                }
+                // vc92：端口活但无 token 的死角——onCreate 尾部会 loadUrl(panelUrl())
+                // 预载控制页；此处引擎 HTTP 若不活则不许预载，改停拉起页。
+                if (!canJumpToPanel()) {
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        showEngineDown();
+                        toast("引擎 HTTP 未就绪，已停在拉起页");
+                    } });
+                    return;
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
                 // ===== 案5②（引擎解耦·与生产壳同款，3093 面板口径）=====
