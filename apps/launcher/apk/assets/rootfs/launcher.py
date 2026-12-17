@@ -2245,11 +2245,8 @@ def api_migrate_status():
 # 原 mig_pack.py（MIG_PACK_SCRIPT 指向 /root/workspace/aiyayi-launcher/
 # tools/mig_pack.py）已不存在，/api/migrate/run 通道废弃不动；本段自带
 # 打包/落位实现，proot 内 panel 直接读写 /sdcard（bind 挂载）。
+# 包含凭据（.credentials.yaml / openai-gateway/api-key）——UI 提示勿外传。
 # 旧包轮换：同日只留最新（后缀 -rN 递增绝不覆盖既有包）。
-# 2026-12-16 范围收窄（李浩口径）：备份/还原只含三样——插件本体(node_modules 实体)、
-# 插件配置、dsh 加载配置(cordis.yml/cordis.patch.yml/package.json)；凭据/运行时件
-# (.credentials.yaml/channel-pack/dumate state/openai-gateway/runtime token)一律不进包、
-# 不还原。治还原覆盖凭据→引擎 token 与面板账本错位→unauthorized。
 # ======================================================================
 
 BK_ROOT = "/sdcard/aiyayi/backup/dsh-config"
@@ -2264,11 +2261,11 @@ BK_APPLY_LOCK = threading.Lock()
 _BK_APPLY_LAST = {"state": None}           # 最近一次还原结果（GET 读取）
 _BK_APPLYING = {"on": False}
 
-_BK_ROOT_MEMBERS = [  # root/ 侧收集白名单（三样口径：插件本体+插件配置+dsh 加载配置全在 profiles 树）
-    "profiles",
+_BK_ROOT_MEMBERS = [  # root/ 侧收集白名单（存在的才收；包结构=现役包实勘）
+    "channel-pack", "openai-gateway", "profiles", ".credentials.yaml",
 ]
-_BK_ROOT_EXCLUDES = {"pnpm-workspace.yaml.tmp*", "*.pre-bk-*", "*.tmp",
-                     "*.bak-*"}  # 凭据/运行时件由 _bk_is_credential_path 统一挡；node_modules 实体照收(自带完整包跳 pnpm install)
+_BK_ROOT_EXCLUDES = {"node_modules", "pnpm-workspace.yaml", "pnpm-lock.yaml.tmp*",
+                     "*.pre-bk-*", "*.tmp"}  # 现场重装原则：node_modules 不进包（pnpm-lock.yaml 照现役包收）
 
 
 def _bk_is_credential_path(rel):
@@ -2335,12 +2332,12 @@ def _bootlog_line(text, level="INFO"):
 
 def _bk_build_config_pack(dest_dir):
     """vc42 备份：把当前 DSH 配置导出成迁移包（结构=现役 20261209 包实勘契约）。
-    返回 (tar 路径, 包内成员数, 凭据跳过清单)。2026-12-16 范围收窄：只含三样口径。"""
+    返回 (tar 路径, 包内成员数)。"""
     home = SELF_HOME
     root_exist = [m for m in _BK_ROOT_MEMBERS
                   if os.path.exists(os.path.join(home, m))]
     if not root_exist:
-        raise ApiError("DSH_HOME 无可备份件（%s 下无 profiles 等）" % home)
+        raise ApiError("DSH_HOME 无可备份件（%s 下无 channel-pack/profiles 等）" % home)
     stamp = time.strftime("%Y%m%d")
     stem = "aiyayi-mig-pack-%s-config-%s" % (stamp, _BK_LABEL)
     # vc80：备份正位目录兜底创建（防只走备份路径不经 run() 初始化的调用）
@@ -2354,38 +2351,19 @@ def _bk_build_config_pack(dest_dir):
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(os.path.join(work, "root"), exist_ok=True)
     members = 0
-    cred_skipped = []
     for m in root_exist:
         srcp = os.path.join(home, m)
         dstp = os.path.join(work, "root", m)
         if os.path.isdir(srcp):
-            def _bk_ignore(dirname, names):
-                """copytree ignore 回调：目录名与文件全名双口径挡凭据 + 排备份/临时件。"""
-                keep = []
-                for n in names:
-                    full = os.path.normpath(os.path.join(dirname, n))
-                    rel = os.path.relpath(full, srcp)
-                    if os.path.isdir(os.path.join(dirname, n)) and _bk_is_credential_path(rel):
-                        keep.append(n)
-                        continue
-                    if _bk_is_credential_path(rel):
-                        cred_skipped.append(rel)
-                        keep.append(n)
-                        continue
-                    import fnmatch
-                    if n == "__pycache__" or any(
-                            fnmatch.fnmatch(n, pat) for pat in _BK_ROOT_EXCLUDES):
-                        keep.append(n)
-                        continue
-                return set(keep)
-            shutil.copytree(srcp, dstp, ignore=_bk_ignore, symlinks=True)
+            shutil.copytree(srcp, dstp,
+                            ignore=shutil.ignore_patterns(
+                                "*.bak-*", "*.pre-hotfix-*", "*.pre-mig-bak-*",
+                                "__pycache__", *_BK_ROOT_EXCLUDES),
+                            symlinks=True)
         else:
-            if _bk_is_credential_path(m):
-                cred_skipped.append(m)
-                continue
             shutil.copy2(srcp, dstp)
         members += 1
-    # README（三样口径，无凭据提示；包名/日期/机况入文）
+    # README（含凭据提示；包名/日期/机况入文）
     try:
         with open("/sdcard/1/dsh/runtime-url.json", "r", encoding="utf-8") as _rf:
             _ru = json.load(_rf)
@@ -2395,8 +2373,7 @@ def _bk_build_config_pack(dest_dir):
     with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as _rm:
         _rm.write(
             "# %s — DSH 配置备份包（面板备份，特征=%s）\n\n"
-            "> 范围：插件本体（node_modules 实体）+ 插件配置 + dsh 加载配置；"
-            "不含凭据（.credentials.yaml/channel-pack/dumate state），无需外传顾虑。\n\n"
+            "> ★ 含凭据（.credentials.yaml / openai-gateway/api-key），勿外传此包。\n\n"
             "- 包日期：%s（面板层制作，引擎运行中未触碰）\n"
             "- 引擎：%s\n"
             "- root/ → $DSH_HOME（%s）；结构=vc42 备份契约（同现役迁移包 root/ 段）。\n\n"
@@ -2413,13 +2390,11 @@ def _bk_build_config_pack(dest_dir):
                 fp = os.path.join(root, f)
                 tf.add(fp, arcname=os.path.relpath(fp, _BK_STAGING))
     shutil.rmtree(work, ignore_errors=True)
-    return dest, members, cred_skipped
+    return dest, members
 
 
 def _bk_list_packs():
-    """列备份包（最新优先）：文件名 + mtime + 字节。
-    2026-12-16 范围收窄：三样口径包不含凭据 → has_credentials 恒 False（旧包可能含，
-    实际是否含凭据由还原端 _bk_is_credential_path 拒收双保险兜底）。"""
+    """列备份包（最新优先）：文件名 + mtime + 字节 + 凭据标记。"""
     out = []
     if not os.path.isdir(BK_ROOT):
         return out
@@ -2434,7 +2409,7 @@ def _bk_list_packs():
         out.append({"name": n, "bytes": st.st_size,
                     "mtime": time.strftime("%Y-%m-%d %H:%M",
                                            time.localtime(st.st_mtime)),
-                    "has_credentials": False})
+                    "has_credentials": True})
     out.sort(key=lambda x: x["name"], reverse=True)
     return out
 
@@ -2621,15 +2596,13 @@ def _bk_apply_worker(tarpath):
 def _bk_backup_worker():
     _BK_APPLYING["on"] = True
     try:
-        dest, members, cred_skipped = _bk_build_config_pack(BK_ROOT)
+        dest, members = _bk_build_config_pack(BK_ROOT)
         removed = _bk_rotate(BK_ROOT, os.path.basename(dest))
         _BK_APPLY_LAST["state"] = {
             "ok": True, "mode": "backup", "package": os.path.basename(dest),
             "bytes": os.path.getsize(dest), "members": members,
             "rotated_away": removed,
-            "credentials_skipped": cred_skipped,
-            "note": ("备份完成：%s（三样口径：插件本体+配置+加载配置，不含凭据）。"
-                     "同日旧包已轮换 %d 份。"
+            "note": ("备份完成：%s（含凭据，勿外传）。同日旧包已轮换 %d 份。"
                      % (os.path.basename(dest), len(removed)))}
         _bk_line("backup ok: %s (%d members)" % (os.path.basename(dest), members))
     except Exception as exc:
