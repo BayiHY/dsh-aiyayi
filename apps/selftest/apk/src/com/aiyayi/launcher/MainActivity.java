@@ -2105,6 +2105,10 @@ public class MainActivity extends Activity {
     //  ③流内已脱敏（token 前缀打码），无凭据泄漏；
     //  ④复用现有 refreshTerminal() 500ms ticker 刷新，不开新线程。
     private static final String STAGE_PROGRESS_TAG = "vc99.stageProgress";
+    // vc102：拉起页「启动日志」标题行 / 计时行 tag——buildTerminalIntoPage 每次进来先按 tag 摘旧实例，
+    // 防页重建路径（守卫只认 bootTermScroll）下 hd/bootElapsed 残留叠层（李浩 12-17 实机症状）。
+    private static final String BOOT_LOG_HEADER_TAG = "vc102.bootLogHeader";
+    private static final String BOOT_ELAPSED_TAG = "vc102.bootElapsed";
     /** 阶段定义：name=展示名；matchDone=完成判据（BootLogFeed 行 text 含其一即 DONE）；
      *  matchRun=进行中判据（含其一即 RUN，优先于 pending）。序号对齐 boot-log 实际阶段。 */
     private static final class StageDef {
@@ -2523,16 +2527,26 @@ public class MainActivity extends Activity {
         // vc100：孤儿守卫——bootTerm 还挂在旧插页上（页重建时旧页被摘下但视图对象仍抱引用）
         // 时先从旧父摘下，否则下面「已在」早退会把新页留在无日志区状态=「启动日志中途消失」
         // 的根因（vc99 实机：就绪路径重建页后标题/日志区双双蒸发）。
-        if (bootTerm != null && bootTerm.getParent() != null) {
-            // 已挂在【当前页】→ 已在，无需重建
-            if (bootTerm.getParent() == page) return;
+        // vc102：判据改判 bootTermScroll（bootTerm 恒挂在 ScrollView 下，判 bootTerm.getParent() 永不为 page
+        // = 早退从不生效、每调一次叠一层标题/计时行）。ScrollView 直接挂在 page 上，才是"页已在位"的真判据。
+        if (bootTermScroll != null && bootTermScroll.getParent() != null) {
+            if (bootTermScroll.getParent() == page) return; // 已在当前页 → 早退，杜绝重复叠层
             // 仍挂在【旧页】（页重建时旧页被摘下但视图对象仍抱引用）→ 从旧父摘掉再重建，
             // 否则早退会把新页留在"无日志区"状态 = 「启动日志中途消失」的根因。
-            if (bootTermScroll != null && bootTermScroll.getParent() instanceof android.view.ViewGroup) {
+            if (bootTermScroll.getParent() instanceof android.view.ViewGroup) {
                 ((android.view.ViewGroup) bootTermScroll.getParent()).removeView(bootTermScroll);
             }
         }
+        // vc102：标题行/计时行无"父级判据"可用，按 tag 找旧实例摘掉（同 ready/stages 的 tag 命中范式），
+        // 覆盖旧页重建路径的残留。
+        for (String t : new String[]{BOOT_LOG_HEADER_TAG, BOOT_ELAPSED_TAG}) {
+            View old = findByTag(page, t);
+            if (old != null && old.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) old.getParent()).removeView(old);
+            }
+        }
         bootElapsed = new TextView(this);
+        bootElapsed.setTag(BOOT_ELAPSED_TAG);
         bootElapsed.setTypeface(android.graphics.Typeface.MONOSPACE);
         bootElapsed.setTextSize(11);
         bootElapsed.setTextColor(Color.parseColor("#7FE39B")); // 淡绿（淡色系）
@@ -2546,6 +2560,7 @@ public class MainActivity extends Activity {
         // vc100：先建「启动日志」标题行再建绿框——旧实现标题插 index4、绿框插 index3，
         // 标题落到绿框【下方】（vc99 实机「启动日志」标题位置怪异的根因之一）。
         LinearLayout hd = new LinearLayout(this);
+        hd.setTag(BOOT_LOG_HEADER_TAG); // vc102：按 tag 摘旧实例防叠层
         hd.setOrientation(LinearLayout.HORIZONTAL);
         hd.setGravity(android.view.Gravity.CENTER_VERTICAL);
         TextView hl = new TextView(this);
