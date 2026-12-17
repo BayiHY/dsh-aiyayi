@@ -36,7 +36,7 @@ public final class GuestSetup {
      * 三处消费：writeAiPatch 的 workspace-controller 段、ensureUserWorkspace 双建（APK 侧）、
      * 老数据搬移检测的目标位（launcher.py startup 段同名常量是第二道保底）。
      */
-    static final String USER_WS_ROOT = "/sdcard/aiyayi/dsh-workspace";
+    static final String USER_WS_ROOT = "/sdcard"; // vc116：documentsDirectory=/sdcard（李浩定——默认工作区=/sdcard/deepseek-harness/default-workspace，不再多一层 aiyayi/dsh-workspace）
 
     private GuestSetup() {}
 
@@ -510,7 +510,7 @@ public final class GuestSetup {
             // 在 proot 里读的 DSH_HOME 对应根文件系统 rootfs/root/.dsh-launch。改 rootfs 相对路径
             // （与 writeAiPatch/deployLauncher 同口径），写入失败不再静默（boot-log 落真话）。
             File wsJson = new File(rootfs, "root/.dsh-launch/storages/workspace.json");
-            File defDir = new File(USER_WS_ROOT, "deepseek-harness/default-workspace");
+            File defDir = new File(USER_WS_ROOT, "deepseek-harness/default-workspace"); // vc116：USER_WS_ROOT=/sdcard → 默认工作区=/sdcard/deepseek-harness/default-workspace
             File shortDir = new File("/sdcard/aiyayi/workspace");
             defDir.mkdirs();   // 两目录先在位（path 须为已存在目录的 realpath）
             shortDir.mkdirs();
@@ -554,8 +554,51 @@ public final class GuestSetup {
                 BootLogFeed.fail("[vc104] workspace.json 缺 global，不覆盖退出");
                 return;
             }
-            // 幂等：短路径实体已在登记/顺序里则跳过
-            if (hasWsId(global, WS_SHORT_ID) || hasWsPath(root, shortPath)) {
+            // vc116 修（22:55 取证：0.6.78 时代残局病）——原"短路径已在→静默 return"把
+            // 旧残局当已预置跳过：旧实体 path 可能是 0.6.78 canonicalPath 写的 /storage 形式
+            // （attachSession 校验不过=建不了会话），或缺 defaultWorkspaceId。改残局形态识别：
+            // 逐实体核对 path 是否等于期望字面值，不等就修正+写 boot-log 真话，绝不静默。
+            boolean shortIdIn = hasWsId(global, WS_SHORT_ID);
+            JSONObject shortRec = wsTableRecord(root, WS_SHORT_ID);
+            if (shortIdIn && shortRec != null && shortPath.equals(recPath(shortRec))) {
+                // 真已预置（id 在且 path 对）：核对默认实体 path+defaultWorkspaceId 后收口
+                boolean touched = false;
+                String defIdNow = global.optString("defaultWorkspaceId", "");
+                if (defIdNow.isEmpty()) {
+                    ensureWsEntity(root, global, WS_DEFAULT_ID, defPath, "默认工作区", ts);
+                    global.put("defaultWorkspaceId", WS_DEFAULT_ID);
+                    touched = true;
+                } else if (!defIdNow.equals(WS_DEFAULT_ID)) {
+                    JSONObject defRec = wsTableRecord(root, defIdNow);
+                    if (defRec != null && !defPath.equals(recPath(defRec))) {
+                        // 默认实体 path 是旧口径（/storage 形式等）→ 修正为字面期望值
+                        defRec.put("path", defPath);
+                        touched = true;
+                        BootLogFeed.ok("[vc116] 默认工作区 path 修正 → " + defPath);
+                    }
+                }
+                if (!touched) BootLogFeed.raw("[vc116] 工作区两实体已预置且 path 正确（幂等跳过）");
+                return;
+            }
+            if (shortIdIn || shortRec != null) {
+                // 残局形态：短路径实体在但 path 是旧口径（/storage 形式等）→ 修正为字面期望值
+                if (shortRec != null) {
+                    shortRec.put("path", shortPath);
+                    BootLogFeed.ok("[vc116] 短路径工作区 path 修正（旧口径残局）→ " + shortPath);
+                }
+                if (global.optString("defaultWorkspaceId", "").isEmpty()) {
+                    ensureWsEntity(root, global, WS_DEFAULT_ID, defPath, "默认工作区", ts);
+                    global.put("defaultWorkspaceId", WS_DEFAULT_ID);
+                } else {
+                    String defIdNow = global.optString("defaultWorkspaceId", "");
+                    JSONObject defRec = wsTableRecord(root, defIdNow);
+                    if (defRec != null && !defPath.equals(recPath(defRec))) {
+                        defRec.put("path", defPath);
+                        BootLogFeed.ok("[vc116] 默认工作区 path 修正 → " + defPath);
+                    }
+                }
+                atomicWriteJson(wsJson, root);
+                BootLogFeed.ok("[vc116] 工作区残局修正完成（path 字面口径）→ " + wsJson);
                 return;
             }
             // 老机 defaultWorkspaceId 已有值：只补预制短路径实体，不碰已有登记
@@ -621,6 +664,20 @@ public final class GuestSetup {
         org.json.JSONArray ids = global.optJSONArray("workspaceIds");
         if (ids == null) { ids = new org.json.JSONArray(); global.put("workspaceIds", ids); }
         if (!hasWsId(global, id)) ids.put(id);
+    }
+
+    /** vc116：按 id 取 tables.workspaces 里的记录对象（无则 null）。 */
+    private static JSONObject wsTableRecord(JSONObject root, String id) throws Exception {
+        JSONObject tables = root.optJSONObject("tables");
+        if (tables == null) return null;
+        JSONObject wsTable = tables.optJSONObject("workspaces");
+        if (wsTable == null) return null;
+        return wsTable.optJSONObject(id);
+    }
+
+    /** vc116：取记录 path 字段（null 安全）。 */
+    private static String recPath(JSONObject rec) {
+        return rec == null ? null : rec.optString("path", "");
     }
 
     private static boolean hasWsId(JSONObject global, String id) throws Exception {

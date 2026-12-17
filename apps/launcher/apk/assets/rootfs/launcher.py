@@ -768,6 +768,30 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _token_probe_ledger(timeout=4.5):
+    """vc116：读 APP runtime-url.json 权威账本（RUNTIME_URL_LEDGER）里的 url，
+    带 token 真发一次探，返回 _engine_token_probe 的 "ok"/"stale"/"down"/
+    "no-ledger"。★边界（lead 认可见下）：
+      · 账本不存在/读不动/无 url → 返 "no-ledger"（不是 "down"！）——不能把"账本
+        还没被 APP 刷新"当"引擎死"死等；调用方见 no-ledger 退化为原 probe（端口活即算，
+        老行为兜底，记真话），不阻断重启完成。
+      · 引擎真死 → probe() 本身返回 false，根本不进 token 分支，故这里探不到 http 时
+        _engine_token_probe 返 "down" 只在"端口有人在听但 token 真过期"场景出现；
+        "死"由外层 STATUS_ORACLE.probe() 判，不靠本函数。
+    ★RUNTIME_URL_LEDGER 在本函数之后定义，Python 运行期解析名字，调用时已就绪。"""
+    try:
+        import json as _json
+        if not os.path.isfile(RUNTIME_URL_LEDGER):
+            return "no-ledger"
+        with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as f:
+            rt = _json.load(f)
+        url = rt.get("url") if isinstance(rt, dict) else None
+        if not url:
+            return "no-ledger"
+        return _engine_token_probe(url, timeout=timeout)
+    except Exception:
+        return "no-ledger"
+
 def _engine_token_probe(url, timeout=4.5):
     """账本 token 有效性 HTTP 核验（2026-12-16 agent-5 根因配套）：带 token 的 URL
     真发一次请求看应答——200/3xx=有效；401/403=token 过期（引擎重启后轮换，账本
@@ -1121,14 +1145,27 @@ def _restart_worker():
                 "start 腿失败（三腿均未确认送达 APP：桥/深链/adb）——" + " || ".join(legs)
                 + "。若是浏览器开的控制页：把 APP 切到前台（或进面板页）即可由深链腿接手拉起")
         _restart_set(step="拉起链已触发（" + detail[:60] + "），等引擎探活")
-        # ---- ④ 探活：HTTP 应答恢复（最长 RESTART_ALIVE_TIMEOUT）----
+        # ---- ④ 探活：HTTP 应答恢复 + 新 token 可用（最长 RESTART_ALIVE_TIMEOUT）----
+        # vc116 修（23:06 取证）：原判据只认"任何 HTTP 应答（含 401）=活"——引擎刚起时
+        # 3090 在听但 token 还是旧的（401）就判 alive→重启完成，可面板拿旧 token 访问
+        # 是 401 →"重启完成但进不了 dsh"（李浩实测，停止再启动才正常=走全链现捕 token）。
+        # 修复：probe() 通过后再读 runtime-url.json，用 _engine_token_probe 核验新 token
+        # 有效（ok/3xx），否则继续等（直到 APP start 链 persistToken 刷新账本）。
         deadline = time.time() + RESTART_ALIVE_TIMEOUT
         alive = False
         while time.time() < deadline:
             if STATUS_ORACLE.probe():
-                STATUS_ORACLE.feed('alive', alive=True)
-                alive = True
-                break
+                tp = _token_probe_ledger()
+                if tp == "ok":
+                    STATUS_ORACLE.feed('alive', alive=True)
+                    alive = True
+                    break
+                if tp == "down":
+                    STATUS_ORACLE.feed('alive', alive=False)
+                elif tp == "no-ledger":
+                    # 账本未刷新（APP 还没 persistToken）——端口在听即可，退化原判据，
+                    # 不记死、不写"重启完成"后又不认账（下次迭代账本刷新即判 ok 收口）。
+                    _bootlog_line("[vc116] 重启探活：runtime-url.json 未刷新，退化为端口活判据")
             time.sleep(2.0)
         if not alive:
             raise RuntimeError(
@@ -2255,7 +2292,7 @@ BK_ROOT = "/sdcard/aiyayi/backup/dsh-config"
 # 同值双保险（APK ensureUserWorkspace 每次引擎启动先建；面板 startup 段第二道，容忍已存在）。
 # 工作区默认落此目录由 ai.patch.yml workspace-controller 段声明（拼法经 dump-config-schema
 # 实锤：documentsDirectory 为该插件 config 顶层键）。
-USER_WS_ROOT = "/sdcard/aiyayi/dsh-workspace"
+USER_WS_ROOT = "/sdcard"  # vc116：documentsDirectory=/sdcard（与 APK GuestSetup 同改；默认工作区=/sdcard/deepseek-harness/default-workspace）
 _BK_STAGING = "/tmp/aybk-staging"          # 打包暂存（/tmp，重启即清）
 BK_APPLY_LOCK = threading.Lock()
 _BK_APPLY_LAST = {"state": None}           # 最近一次还原结果（GET 读取）

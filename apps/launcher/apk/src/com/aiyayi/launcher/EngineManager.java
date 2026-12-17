@@ -1354,6 +1354,19 @@ public final class EngineManager {
     }
 
     /**
+     * vc116：npm install 段逐行回调钩子（李浩要"解析段实时滚包名"）。
+     * drain 线程每读一行就调（零开销其他调用：监听器自行过滤非 http fetch 行）。
+     * 监听器需线程安全——drain 是后台线程，触发方用 runOnUiThread 落 UI。
+     */
+    public interface NpmLineHook {
+        void onNpmLine(String line);
+    }
+
+    private static volatile NpmLineHook s_npmLineHook = null;
+    public static void setNpmLineHook(NpmLineHook h) { s_npmLineHook = h; }
+    public static void clearNpmLineHook() { s_npmLineHook = null; }
+
+    /**
      * vc85 ⑦：TTS 桥拉起钩子（PanelWatchdog 副盯 52123 判死后调）。
      * 经一次性 proot 跑 rootfs 内 launcher.py --tts-heal（幂等：桥活零动作、哨兵
      * 2min 防抖、缺包走 vc85 ⑧ pip 兜底——全在脚本内）；后台异步不阻塞看门狗线程。
@@ -1471,6 +1484,12 @@ public final class EngineManager {
                 // vc58 ②：逐行循环内不间断查超时——一旦过 deadline 立即走强杀收尾，
                 // 绝不信 readLine()（管道有数据就永远不返回=vc57 静默挂死的同型竞态）。
                 while ((line = brF.readLine()) != null) {
+                    // vc116：npm install 段逐行回调（实时滚包名）；非 install 调用零开销
+                    // （s_npmLineHook 为空即跳，监听器内部再过滤非 http fetch 行）。
+                    NpmLineHook hookF = s_npmLineHook;
+                    if (hookF != null) {
+                        try { hookF.onNpmLine(line); } catch (Throwable ignore) { }
+                    }
                     synchronized (outF) {
                         if (outF.length() > 16_000) outF.delete(0, outF.length() - 8_000);
                         outF.append(line).append('\n');

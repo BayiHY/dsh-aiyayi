@@ -1775,6 +1775,7 @@ public class MainActivity extends Activity {
         File binJs = new File(rootfs, "opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js");
         if (binJs.isFile()) {
             bootChecklistSkip(0, "引擎已在位（bin.js ✓）"); // 刀C：① 跳过=真话
+            EngineManager.clearNpmLineHook(); // vc106
             BootLogFeed.ok("[案5] 引擎在位（bin.js ✓）——跳过安装段");
             // 案G③（0.4.51 vc84）：引擎在位也要过插件对齐——盘上 dsh-aiyayi 可能
             // 落后（base 钉版旧件/镜像滞后旧版），收尾窗口统一兜（幂等，已是latest跳）。
@@ -1785,6 +1786,7 @@ public class MainActivity extends Activity {
         try { latest = BootstrapHeal.npmLatestVersion(); } catch (Throwable ignore) {}
         if (latest == null || latest.isEmpty()) {
             bootChecklistSkip(0, "npm 源不可达·转守卫链"); // 刀C：① 跳过=真话
+            EngineManager.clearNpmLineHook(); // vc106
             BootLogFeed.fail("[案5] npmmirror 不可达（离线）——落 /opt/dsh 骨架目录，"
                     + "交守卫链现场装（.mig-pending；联网后重试补齐 bin.js）");
             File eng = new File(rootfs, "opt/dsh");
@@ -1805,6 +1807,7 @@ public class MainActivity extends Activity {
         // 刀B/C（0.4.54，生产壳案A 第二段 vc88 心跳机制延伸）：① 段起=命令起、
         // 段止=进程退；当前行"▶ …· Xs"由清单心跳刷新，D 刀兼刷落盘字节
         bootChecklistMark(0, "RUN", "目标 " + latest);
+        installNpmLineHook(); // vc106：解析段实时滚包名+计数
         try {
             EngineManager.upgradeEngineNpm(MainActivity.this, rootfs, latest);
         } catch (Exception e0) {
@@ -1813,6 +1816,7 @@ public class MainActivity extends Activity {
         }
         bootChecklistFinalBytes(0, new File(rootfs, "opt/dsh/node_modules")); // 刀D：终态体积
         bootChecklistDone(0, "版本校验过");
+        EngineManager.clearNpmLineHook(); // vc106
         BootLogFeed.ok("[案5] 引擎安装完成 " + latest + "（版本校验过）");
         // 案G③：引擎定版完成——同收尾窗口过插件对齐（升级链第二段 caseG 失败时兜底）。
         alignDshAiyayiFinalize(rootfs, latest);
@@ -3477,6 +3481,14 @@ public class MainActivity extends Activity {
     private static final String[] CHK_NOTE = {"", "", "", ""};
     private static final String[] CHK_FAIL = {"", "", "", ""};
     private static final long[] CHK_T0 = {0L, 0L, 0L, 0L};
+    // vc106（生产壳 vc116 同刀）：npm install 段实时滚动行缓冲 + 两段进度锚
+    //  （解析段分母 756 实测稳定；落盘段基准 699MB，超按实际 100%）。
+    private static final String[] CHK_NPM_TAIL = {"", "", "", "", ""};
+    private static final int NPMPARSE_TOTAL = 756;
+    private static final long NPMDISK_BASE = 699L * 1024L * 1024L;
+    private static volatile int npmParseCount = 0;
+    private static volatile String npmCurPkg = "";
+    private static volatile long npmDiskBytes = 0L;
 
     private void bootChecklistReset(String[] labels) {
         synchronized (CHK_LOCK) {
@@ -3548,6 +3560,41 @@ public class MainActivity extends Activity {
 
     /** 刀B/C：清单心跳——当前 RUN 行秒表重渲染；watchIdx>=0 时兼刷 D 刀落盘字节
      *  （npm 无下载百分比回调的土法近似）。flag[0]=false 即停（调用链 finally 收）。 */
+    /** vc106：安装 npm 逐行钩子（生产壳 vc116 同款）——--loglevel http 每请求一行，
+     *  抽包名喂滚动行缓冲（tail 5）+ 解析计数；URL token/查询串零进缓冲。 */
+    private void installNpmLineHook() {
+        EngineManager.setNpmLineHook(new EngineManager.NpmLineHook() {
+            @Override public void onNpmLine(String line) {
+                if (line == null || !line.contains("http fetch GET")) return;
+                String pkg = "";
+                int gi = line.indexOf("http fetch GET ");
+                if (gi >= 0) {
+                    String rest = line.substring(gi + "http fetch GET ".length());
+                    try {
+                        java.net.URI u = new java.net.URI(rest.split(" ")[0]);
+                        String path = u.getPath();
+                        if (path != null && path.startsWith("/")) {
+                            path = path.substring(1);
+                            int dash = path.indexOf("/-/");
+                            if (dash > 0) pkg = path.substring(0, dash);
+                            else { int q = path.indexOf('?'); pkg = (q > 0 ? path.substring(0, q) : path); }
+                            pkg = java.net.URLDecoder.decode(pkg, "UTF-8");
+                        }
+                    } catch (Throwable ignore) { pkg = ""; }
+                }
+                if (pkg.isEmpty()) return;
+                npmParseCount++;
+                npmCurPkg = pkg;
+                synchronized (CHK_LOCK) {
+                    for (int i = 0; i < CHK_NPM_TAIL.length - 1; i++) CHK_NPM_TAIL[i] = CHK_NPM_TAIL[i + 1];
+                    CHK_NPM_TAIL[CHK_NPM_TAIL.length - 1] =
+                            "解析 " + pkg + "  (" + Math.min(npmParseCount, NPMPARSE_TOTAL) + "/" + NPMPARSE_TOTAL + ")";
+                }
+                bootChecklistRender();
+            }
+        });
+    }
+
     private void bootChecklistTicker(final long tickMs, final boolean[] flag,
                                      final int watchIdx, final File watchDir) {
         final long t0 = System.currentTimeMillis();
@@ -3564,6 +3611,7 @@ public class MainActivity extends Activity {
                             // vc105：npm 可视化（生产壳 vc114 同刀）——解析依赖段（落盘前）
                             // 显示"解析依赖中·已等 Xs"，首字节落盘切"落盘 X MB"。
                             long bytes = dirSizeQuiet(watchDir);
+                            if (watchIdx == 0) npmDiskBytes = bytes;
                             if (bytes > 0) {
                                 CHK_NOTE[watchIdx] = "落盘 " + fmtMb(bytes);
                             } else {
@@ -3616,8 +3664,24 @@ public class MainActivity extends Activity {
                     else { head = "· "; color = Color.parseColor("#777777"); }
                     String tail;
                     if ("RUN".equals(st)) {
-                        tail = " · " + ((System.currentTimeMillis() - CHK_T0[i]) / 1000) + "s"
-                                + (CHK_NOTE[i].isEmpty() ? "" : " · " + CHK_NOTE[i]);
+                        long sec = (System.currentTimeMillis() - CHK_T0[i]) / 1000;
+                        if (i == 0) {
+                            long diskBytes = npmDiskBytes;
+                            if (diskBytes > 0) {
+                                int pct = (int) Math.min(100, diskBytes * 100L / NPMDISK_BASE);
+                                tail = " · 落盘 " + fmtMb(diskBytes) + " / " + fmtMb(NPMDISK_BASE)
+                                        + "（" + pct + "%）";
+                            } else if (npmParseCount > 0) {
+                                int pct = (int) Math.min(100, npmParseCount * 100L / NPMPARSE_TOTAL);
+                                tail = " · 解析依赖中 " + npmParseCount + " / ~" + NPMPARSE_TOTAL
+                                        + "（" + pct + "%，已等 " + sec + "s）";
+                            } else {
+                                tail = " · 解析依赖中·已等 " + sec + "s";
+                            }
+                        } else {
+                            tail = " · " + sec + "s"
+                                    + (CHK_NOTE[i].isEmpty() ? "" : " · " + CHK_NOTE[i]);
+                        }
                     } else if ("FAIL".equals(st)) {
                         tail = CHK_FAIL[i].isEmpty() ? "" : "（" + CHK_FAIL[i] + "）";
                     } else {
@@ -3631,6 +3695,25 @@ public class MainActivity extends Activity {
                     if ("RUN".equals(st)) {
                         sb.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
                                 from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                }
+                synchronized (CHK_LOCK) {
+                    boolean hasTail = false;
+                    for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { hasTail = true; break; } }
+                    if (hasTail) {
+                        int fromT = sb.length();
+                        sb.append("\n──── 解析日志（实时）────");
+                        sb.setSpan(new android.text.style.ForegroundColorSpan(
+                                Color.parseColor("#888888")), fromT, sb.length(),
+                                android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        for (String ln : CHK_NPM_TAIL) {
+                            if (ln == null || ln.isEmpty()) continue;
+                            int f0 = sb.length();
+                            sb.append("\n  ").append(ln);
+                            sb.setSpan(new android.text.style.ForegroundColorSpan(
+                                    Color.parseColor("#9FB4C7")), f0, sb.length(),
+                                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        }
                     }
                 }
             }

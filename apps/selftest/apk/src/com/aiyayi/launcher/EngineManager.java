@@ -1342,6 +1342,12 @@ public final class EngineManager {
         public boolean timedOut = false;
     }
 
+    /** vc106（生产壳 vc116 同款）：npm install 段逐行回调钩子，实时滚包名。 */
+    public interface NpmLineHook { void onNpmLine(String line); }
+    private static volatile NpmLineHook s_npmLineHook = null;
+    public static void setNpmLineHook(NpmLineHook h) { s_npmLineHook = h; }
+    public static void clearNpmLineHook() { s_npmLineHook = null; }
+
     /**
      * vc85 ⑦：TTS 桥拉起钩子（PanelWatchdog 副盯 52123 判死后调）。
      * 经一次性 proot 跑 rootfs 内 launcher.py --tts-heal（幂等：桥活零动作、哨兵
@@ -1460,6 +1466,8 @@ public final class EngineManager {
                 // vc58 ②：逐行循环内不间断查超时——一旦过 deadline 立即走强杀收尾，
                 // 绝不信 readLine()（管道有数据就永远不返回=vc57 静默挂死的同型竞态）。
                 while ((line = brF.readLine()) != null) {
+                    NpmLineHook hookF = s_npmLineHook;
+                    if (hookF != null) { try { hookF.onNpmLine(line); } catch (Throwable ignore) {} }
                     synchronized (outF) {
                         if (outF.length() > 16_000) outF.delete(0, outF.length() - 8_000);
                         outF.append(line).append('\n');

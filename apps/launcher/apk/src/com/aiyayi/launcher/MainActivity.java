@@ -3085,6 +3085,7 @@ public class MainActivity extends Activity {
     private String postImportFinalize() {
         StringBuilder out = new StringBuilder();
         bootChecklistMark(0, "RUN", "npm 引擎安装/版本核对"); // vc109：清单 ① npm 引擎安装 起
+                installNpmLineHook(); // vc116：解析段实时滚包名+计数（链尾各出口 clear）
         try {
             // ① profile 层关键段补写（幂等）
             String heal = BootstrapHeal.ensureCordisPatchSections(
@@ -3114,6 +3115,7 @@ public class MainActivity extends Activity {
             String latest = BootstrapHeal.npmLatestVersion();
             if (latest == null) {
                 bootChecklistSkip(0, "npm 源不可达·转守卫链"); // vc109：清单 ① 离线跳过=真话
+                EngineManager.clearNpmLineHook(); // vc116
                 BootLogFeed.log("INFO", "[vc84] npmmirror 不可达（离线导入）——跳过版本核对"
                         + "（盘上版本=" + (local == null ? "骨架态" : local) + "；"
                         + "守卫链将按 package.json 区间现场装，面板可后续「检查更新」）");
@@ -3134,6 +3136,7 @@ public class MainActivity extends Activity {
                 bootChecklistFinalBytes(0, new File(EngineManager.rootfsDir(MainActivity.this),
                         "opt/dsh/node_modules")); // vc109 刀D：终态体积
                 bootChecklistDone(0, "定版对齐 → " + latest); // vc109：清单 ① 止
+                EngineManager.clearNpmLineHook(); // vc116
                 BootLogFeed.ok("[案3] 定版对齐完成 → " + latest + "（幸存插件同代装载）");
                 out.append("定版→").append(latest).append("；");
                 return out.toString(); // 已升级到 latest，②后续判断不再需要
@@ -3146,10 +3149,12 @@ public class MainActivity extends Activity {
                 bootChecklistFinalBytes(0, new File(EngineManager.rootfsDir(MainActivity.this),
                         "opt/dsh/node_modules")); // vc109 刀D：终态体积
                 bootChecklistDone(0, "引擎升级 → " + latest); // vc109：清单 ① 止
+                EngineManager.clearNpmLineHook(); // vc116
                 BootLogFeed.ok("[vc84] 引擎自动升级完成 → " + latest);
                 out.append("引擎升级→").append(latest).append("；");
             } else {
                 bootChecklistSkip(0, "引擎已在位（bin.js ✓）"); // vc109：清单 ① 跳过=真话
+                EngineManager.clearNpmLineHook(); // vc116
                 BootLogFeed.ok("[vc84] 引擎版本已是 latest（" + local + "）——无需升级");
                 out.append("引擎已是latest；");
             }
@@ -3756,6 +3761,16 @@ public class MainActivity extends Activity {
     private static final String[] CHK_NOTE = {"", "", "", ""};
     private static final String[] CHK_FAIL = {"", "", "", ""};
     private static final long[] CHK_T0 = {0L, 0L, 0L, 0L};
+    // vc116：npm install 段实时滚动行缓冲（李浩要"像日志一样滚包名"）+ 两段进度锚。
+    //  解析段：--loglevel http 每条元数据请求一行（GET /pkg/-/x.tgz），抽包名计数，
+    //  分母=K20 四轮实测 756（波动±1）→ NPMPARSE_TOTAL；落盘段：node_modules 实测字节
+    //  / 基准 699MB（NPMDISK_BASE），超基准按实际算 100%。行缓冲 tail 5 行上屏。
+    private static final String[] CHK_NPM_TAIL = {"", "", "", "", ""};  // 滚动行（环式）
+    private static final int NPMPARSE_TOTAL = 756;                      // 解析段分母（实测稳定值）
+    private static final long NPMDISK_BASE = 699L * 1024L * 1024L;      // 落盘段基准
+    private static volatile int npmParseCount = 0;                      // 已解析请求行数
+    private static volatile String npmCurPkg = "";                      // 当前正在解析的包名
+    private static volatile long npmDiskBytes = 0L;                     // ticker 现算落盘字节（render 只读，免遍历）
 
     private void bootChecklistReset(String[] labels) {
         synchronized (CHK_LOCK) {
@@ -3827,6 +3842,54 @@ public class MainActivity extends Activity {
 
     /** 刀B/C：清单心跳——当前 RUN 行秒表重渲染；watchIdx>=0 时兼刷 D 刀落盘字节。
      *  flag[0]=false 即停（调用链 finally 收）。 */
+    /** vc116：安装 npm 逐行钩子（install 段调用，链尾 clear）。--loglevel http 每请求一行，
+     *  抽包名喂滚动行缓冲（tail 5）+ 解析计数（分母 756）。非 http fetch 行忽略。
+     *  ★只保留包名（脱敏：URL 里 token/查询串一概不进缓冲）。 */
+    private void installNpmLineHook() {
+        EngineManager.setNpmLineHook(new EngineManager.NpmLineHook() {
+            @Override public void onNpmLine(String line) {
+                if (line == null || !line.contains("http fetch GET")) return;
+                // http fetch GET https://registry.npmmirror.com/<pkg>/-/<x>.tgz
+                String pkg = "";
+                int gi = line.indexOf("http fetch GET ");
+                if (gi >= 0) {
+                    String rest = line.substring(gi + "http fetch GET ".length());
+                    try {
+                        java.net.URI u = new java.net.URI(rest.split(" ")[0]);
+                        String path = u.getPath(); // /<pkg>/-/<file>
+                        if (path != null && path.startsWith("/")) {
+                            path = path.substring(1);
+                            int dash = path.indexOf("/-/");
+                            if (dash > 0) {
+                                pkg = path.substring(0, dash);
+                            } else {
+                                // packument 行：/<pkg> —— 可能在末尾带 /
+                                int q = path.indexOf('?');
+                                pkg = (q > 0 ? path.substring(0, q) : path);
+                            }
+                            // scope 包 @scope%2fname 解码
+                            pkg = java.net.URLDecoder.decode(pkg, "UTF-8");
+                        }
+                    } catch (Throwable ignore) {
+                        pkg = "";
+                    }
+                }
+                if (pkg.isEmpty()) return;
+                npmParseCount++;
+                npmCurPkg = pkg;
+                // 环式滚动行："解析 <pkg>  (N/756)"
+                synchronized (CHK_LOCK) {
+                    for (int i = 0; i < CHK_NPM_TAIL.length - 1; i++) {
+                        CHK_NPM_TAIL[i] = CHK_NPM_TAIL[i + 1];
+                    }
+                    CHK_NPM_TAIL[CHK_NPM_TAIL.length - 1] =
+                            "解析 " + pkg + "  (" + Math.min(npmParseCount, NPMPARSE_TOTAL) + "/" + NPMPARSE_TOTAL + ")";
+                }
+                bootChecklistRender();
+            }
+        });
+    }
+
     private void bootChecklistTicker(final long tickMs, final boolean[] flag,
                                      final int watchIdx, final File watchDir) {
         final long t0 = System.currentTimeMillis();
@@ -3844,6 +3907,7 @@ public class MainActivity extends Activity {
                             // 首字节落盘（watchDir 非空）切"落盘 X MB"。idealTree 96s+unpack 42s
                             // 是 npm 跳不过的两段，可视化把"在动"亮出来（长空窗不再像冻死）。
                             long bytes = dirSizeQuiet(watchDir);
+                            if (watchIdx == 0) npmDiskBytes = bytes; // vc116：render 读此值
                             if (bytes > 0) {
                                 CHK_NOTE[watchIdx] = "落盘 " + fmtMb(bytes);
                             } else {
@@ -3876,8 +3940,27 @@ public class MainActivity extends Activity {
                     else { head = "· "; color = Color.parseColor("#777777"); }
                     String tail;
                     if ("RUN".equals(st)) {
-                        tail = " · " + ((System.currentTimeMillis() - CHK_T0[i]) / 1000) + "s"
-                                + (CHK_NOTE[i].isEmpty() ? "" : " · " + CHK_NOTE[i]);
+                        long sec = (System.currentTimeMillis() - CHK_T0[i]) / 1000;
+                        if (i == 0) {
+                            // vc116：第0行 npm 安装=两段并列各管各段进度（李浩口径）
+                            long diskBytes = npmDiskBytes; // ticker 已算好（免每秒全树遍历）
+                            if (diskBytes > 0) {
+                                // 落盘段：X MB / 699M 百分比（超基准按实际 100%）
+                                int pct = (int) Math.min(100, diskBytes * 100L / NPMDISK_BASE);
+                                tail = " · 落盘 " + fmtMb(diskBytes) + " / " + fmtMb(NPMDISK_BASE)
+                                        + "（" + pct + "%）";
+                            } else if (npmParseCount > 0) {
+                                // 解析段：已解析 N / ~756 百分比 + 已等 Xs
+                                int pct = (int) Math.min(100, npmParseCount * 100L / NPMPARSE_TOTAL);
+                                tail = " · 解析依赖中 " + npmParseCount + " / ~" + NPMPARSE_TOTAL
+                                        + "（" + pct + "%，已等 " + sec + "s）";
+                            } else {
+                                tail = " · 解析依赖中·已等 " + sec + "s";
+                            }
+                        } else {
+                            tail = " · " + sec + "s"
+                                    + (CHK_NOTE[i].isEmpty() ? "" : " · " + CHK_NOTE[i]);
+                        }
                     } else if ("FAIL".equals(st)) {
                         tail = CHK_FAIL[i].isEmpty() ? "" : "（" + CHK_FAIL[i] + "）";
                     } else {
@@ -3891,6 +3974,26 @@ public class MainActivity extends Activity {
                     if ("RUN".equals(st)) {
                         sb.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
                                 from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                }
+                // vc116：解析段实时滚动行（李浩要"像日志一样滚包名"）——tail 5 行
+                synchronized (CHK_LOCK) {
+                    boolean hasTail = false;
+                    for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { hasTail = true; break; } }
+                    if (hasTail) {
+                        int fromT = sb.length();
+                        sb.append("\n──── 解析日志（实时）────");
+                        sb.setSpan(new android.text.style.ForegroundColorSpan(
+                                Color.parseColor("#888888")), fromT, sb.length(),
+                                android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        for (String ln : CHK_NPM_TAIL) {
+                            if (ln == null || ln.isEmpty()) continue;
+                            int f0 = sb.length();
+                            sb.append("\n  ").append(ln);
+                            sb.setSpan(new android.text.style.ForegroundColorSpan(
+                                    Color.parseColor("#9FB4C7")), f0, sb.length(),
+                                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        }
                     }
                 }
             }
