@@ -1775,7 +1775,7 @@ public final class EngineManager {
                     + " / 目标=" + target + "，官方源）");
             ProotResult r = runInProot(ctx,
                     "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@" + target
-                            + " --registry=https://registry.npmjs.org --no-audit --no-fund 2>&1",
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --prefer-offline --timing 2>&1",
                     300_000);
             String got = null;
             try {
@@ -1853,10 +1853,10 @@ public final class EngineManager {
             // 不挡引擎定版（收尾 alignDshAiyayi + 守卫链兜底重试）。
             ProotResult r = runInProot(ctx,
                     "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing 2>&1"
                             + " ; echo '[caseG] profile deps (official registry):' ; "
                             + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
-                            + " --registry=https://registry.npmjs.org --no-audit --no-fund 2>&1"
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --prefer-offline --timing 2>&1"
                             + " || echo '[caseG] dsh-aiyayi npm install 失败（收尾对齐+守卫链兜底重试）'",
                     600_000);
             if (r.timedOut) throw new Exception("npm install 超时（600s）——网络慢/镜像抖动，已中止");

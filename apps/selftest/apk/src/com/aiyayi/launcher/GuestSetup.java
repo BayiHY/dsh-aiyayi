@@ -55,6 +55,7 @@ public final class GuestSetup {
         verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
         ensureUserWorkspace();       // vc83 ②：/sdcard/aiyayi/dsh-workspace 用户存储保底双建（launcher.py startup 段第二道）
         migrateLegacyWorkspace();    // vc83 ③：私有层老工作区数据检测+搬移（检测档；全自动搬移=TODO）
+        seedWorkspaceEntities();     // vc104：工作区两实体预置（默认+短路径，rootfs 解包后引擎拉起前）
     }
 
     /**
@@ -487,6 +488,159 @@ public final class GuestSetup {
     /** 私有层 storages 目录（workspace.json 所在，host 侧绝对路径——APK 是 proot 外的宿主，直读私有层）。 */
     static File storagesDir() {
         return new File(DSH_HOME, "storages");
+    }
+
+    /** vc104：工作区两实体预置（李浩 2026-12-17 定案，生产壳 vc113 同款）——引擎拉起前直写
+     *  私有层 workspace.json，预置两个工作区实体：①默认工作区（defaultWorkspaceId 指向，引擎
+     *  拼的深路径 /sdcard/aiyayi/dsh-workspace/deepseek-harness/default-workspace）②预制短路径
+     *  工作区 /sdcard/aiyayi/workspace/。两目录先 mkdirs（path 须为已存在目录的 realpath）。
+     *  老机 defaultWorkspaceId 已有值时不重写：只补预制短路径实体、不碰已有登记；文件存在但
+     *  解析失败/结构不对→不覆盖，记日志退出（宁缺勿炸）。JSON 结构严格照引擎 dsh-workspace
+     *  registry schema（unit/global/tables.workspaces），过 validateStoredState 闸门
+     *  （order.size==table.size、path/session 唯一、workspaceIds 全在 table）。 */
+    static final String WS_DEFAULT_ID = "8e1f2a3b-1111-4111-8111-000000000001";
+    static final String WS_SHORT_ID  = "8e1f2a3b-2222-4222-8222-000000000002";
+
+    static void seedWorkspaceEntities() {
+        try {
+            File wsJson = new File(storagesDir(), "workspace.json");
+            File defDir = new File(USER_WS_ROOT, "deepseek-harness/default-workspace");
+            File shortDir = new File("/sdcard/aiyayi/workspace");
+            defDir.mkdirs();   // 两目录先在位（path 须为已存在目录的 realpath）
+            shortDir.mkdirs();
+            final String ts = isoNowUtc();
+            String defPath = defDir.getCanonicalPath();
+            String shortPath = shortDir.getCanonicalPath();
+
+            if (!wsJson.isFile()) {
+                // 新装干净态：写全两实体 + defaultWorkspaceId（引擎 initializeDefault 见
+                // defaultWorkspaceId 有值即早返回，不再自行 bootstrap）
+                JSONObject root = new JSONObject();
+                JSONObject unit = new JSONObject();
+                unit.put("name", "workspace");
+                unit.put("version", 2);
+                root.put("unit", unit);
+                root.put("global", freshGlobal(defPath, shortPath, ts));
+                root.put("tables", freshTables(defPath, shortPath, ts));
+                atomicWriteJson(wsJson, root);
+                BootLogFeed.ok("[vc104] 工作区两实体预置完成（默认+短路径）→ " + wsJson);
+                return;
+            }
+
+            // 文件存在：解析失败/结构不对→不覆盖，记日志退出（宁缺勿炸）
+            JSONObject root;
+            try {
+                root = new JSONObject(readSmall(wsJson));
+            } catch (Throwable t) {
+                BootLogFeed.fail("[vc104] workspace.json 解析失败，不覆盖退出: "
+                        + t.getClass().getSimpleName());
+                return;
+            }
+            JSONObject global = root.optJSONObject("global");
+            if (global == null) {
+                BootLogFeed.fail("[vc104] workspace.json 缺 global，不覆盖退出");
+                return;
+            }
+            // 幂等：短路径实体已在登记/顺序里则跳过
+            if (hasWsId(global, WS_SHORT_ID) || hasWsPath(root, shortPath)) {
+                return;
+            }
+            // 老机 defaultWorkspaceId 已有值：只补预制短路径实体，不碰已有登记
+            // （默认实体本机已有；新装无 defaultWorkspaceId 的中间态也在此补默认+短路径）
+            if (global.optString("defaultWorkspaceId", "").isEmpty()) {
+                ensureWsEntity(root, global, WS_DEFAULT_ID, defPath, "default-workspace", ts);
+                global.put("defaultWorkspaceId", WS_DEFAULT_ID);
+            }
+            ensureWsEntity(root, global, WS_SHORT_ID, shortPath, "workspace", ts);
+            atomicWriteJson(wsJson, root);
+            BootLogFeed.ok("[vc104] 工作区预置补全（默认/短路径）→ " + wsJson);
+        } catch (Throwable t) {
+            BootLogFeed.fail("[vc104] 工作区预置异常（不挡拉起）: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** 新装态 global（initialized:true + 默认+短路径顺序 + 空归档/置顶集）。 */
+    private static JSONObject freshGlobal(String defPath, String shortPath, String ts) throws Exception {
+        JSONObject g = new JSONObject();
+        g.put("initialized", true);
+        g.put("defaultWorkspaceId", WS_DEFAULT_ID);
+        org.json.JSONArray ids = new org.json.JSONArray();
+        ids.put(WS_DEFAULT_ID);
+        ids.put(WS_SHORT_ID);
+        g.put("workspaceIds", ids);
+        g.put("archivedSessionIds", new org.json.JSONArray());
+        g.put("pinnedSessionIds", new org.json.JSONArray());
+        return g;
+    }
+
+    /** 新装态 tables.workspaces（两实体各一条记录，sessionIds 空）。 */
+    private static JSONObject freshTables(String defPath, String shortPath, String ts) throws Exception {
+        JSONObject tables = new JSONObject();
+        JSONObject ws = new JSONObject();
+        ws.put(WS_DEFAULT_ID, wsRecord(defPath, "default-workspace", ts));
+        ws.put(WS_SHORT_ID, wsRecord(shortPath, "workspace", ts));
+        tables.put("workspaces", ws);
+        return tables;
+    }
+
+    /** 一条工作区记录（path/title/sessionIds/createdAt/updatedAt，ISO-8601 时间戳）。 */
+    private static JSONObject wsRecord(String path, String title, String ts) throws Exception {
+        JSONObject r = new JSONObject();
+        r.put("path", path);
+        r.put("title", title);
+        r.put("sessionIds", new org.json.JSONArray());
+        r.put("createdAt", ts);
+        r.put("updatedAt", ts);
+        return r;
+    }
+
+    /** 幂等补一条工作区实体：tables.workspaces + workspaceIds 顺序都加（校验闸门两处都要在）。 */
+    private static void ensureWsEntity(JSONObject root, JSONObject global, String id,
+                                      String path, String title, String ts) throws Exception {
+        JSONObject tables = root.optJSONObject("tables");
+        if (tables == null) { tables = new JSONObject(); root.put("tables", tables); }
+        JSONObject wsTable = tables.optJSONObject("workspaces");
+        if (wsTable == null) { wsTable = new JSONObject(); tables.put("workspaces", wsTable); }
+        if (!wsTable.has(id)) wsTable.put(id, wsRecord(path, title, ts));
+        org.json.JSONArray ids = global.optJSONArray("workspaceIds");
+        if (ids == null) { ids = new org.json.JSONArray(); global.put("workspaceIds", ids); }
+        if (!hasWsId(global, id)) ids.put(id);
+    }
+
+    private static boolean hasWsId(JSONObject global, String id) throws Exception {
+        org.json.JSONArray ids = global.optJSONArray("workspaceIds");
+        if (ids == null) return false;
+        for (int i = 0; i < ids.length(); i++) {
+            if (id.equals(ids.optString(i))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasWsPath(JSONObject root, String path) throws Exception {
+        JSONObject tables = root.optJSONObject("tables");
+        if (tables == null) return false;
+        JSONObject wsTable = tables.optJSONObject("workspaces");
+        if (wsTable == null) return false;
+        for (java.util.Iterator<String> it = wsTable.keys(); it.hasNext(); ) {
+            JSONObject rec = wsTable.optJSONObject(it.next());
+            if (rec != null && path.equals(rec.optString("path", ""))) return true;
+        }
+        return false;
+    }
+
+    /** ISO-8601 UTC 时间戳（yyyy-MM-dd'T'HH:mm:ss.SSS'Z'，引擎记录口径）。 */
+    private static String isoNowUtc() {
+        return new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                java.util.Locale.US).format(new java.util.Date());
+    }
+
+    /** 原子写 JSON（先写 .tmp 再 rename，避免半截文件被引擎读到）。 */
+    private static void atomicWriteJson(File f, JSONObject obj) throws Exception {
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        FileOutputStream o = new FileOutputStream(tmp);
+        o.write(obj.toString(2).getBytes("UTF-8"));
+        o.close();
+        tmp.renameTo(f);
     }
 
     // ---- ⑥ 桥件部署：A 批不部署（auth/bridge 源在 DSH-Go 侧，挂载依赖 import map 槽位，

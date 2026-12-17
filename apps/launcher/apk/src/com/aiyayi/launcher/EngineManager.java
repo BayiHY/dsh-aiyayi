@@ -1891,7 +1891,7 @@ public final class EngineManager {
                     "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
                             + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
                             + " --cache /sdcard/aiyayi/npm-cache/"
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1",
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing 2>&1",
                     300_000);
             String got = null;
             try {
@@ -1997,11 +1997,11 @@ public final class EngineManager {
                     "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
                             + "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
                             + " --cache /sdcard/aiyayi/npm-cache/"
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing 2>&1"
                             + " ; echo '[caseG] profile deps:' ; "
                             + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
                             + " --cache /sdcard/aiyayi/npm-cache/"
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing 2>&1"
                             + " || echo '[caseG] dsh-aiyayi npm install 失败（守卫链兜底重试）'",
                     600_000);
             if (r.timedOut) throw new Exception("npm install 超时（600s）——网络慢/镜像抖动，已中止");

@@ -594,6 +594,7 @@ public class MainActivity extends Activity {
         // 不再要求用户关 APP 重开。面板态（bootStatus==null）时 runProbe 自带零动作护栏。
         if (!RuntimeExtractor.isInstalled(getFilesDir())) {
             runProbe();
+            refreshBattExemptCard(); // vc104：授权/回前台复检豁免卡显隐（豁免成功即隐藏）
         }
         // ★vc93 治本配套（dsh-click-enginekill B 条）：stale(401/403) 时面板经桥 open
         // 把 APP 带到前台来"请重报 token"——这条通道的落点就是这里：APP 一回前台就
@@ -1623,6 +1624,10 @@ public class MainActivity extends Activity {
      *  onCreate+onResume 双 probe 第二条在分支入口即被丢弃）。false=既有语义原样。 */
     private void runBaseImport(final BasePackSource src, final boolean statePreset) {
         if (envUpgrading) { toast("导入进行中（boot_log 围观）"); return; }
+        // vc104：导入入口补查——仍未豁免且从未自动弹过→此处弹一次（用户主动点导入=在场
+        // 知情，不算打断自动链）；已在自举页弹过/已豁免→静默。同一 battExemptFired 闸。
+        bootFireBattExemptionOnce();
+        refreshBattExemptCard();
         // vc82 刀②（单链去重闸，BUSY_LOCK 状态机口径）：onCreate+onResume 双 runProbe 会把
         // probeLocalPackAsync 的 fresh 自动链拉两条，双链在 runBaseImport 汇流——第二条在此
         // 丢弃（importing/downloading 都算在跑：下载深链的接力导入同在闸内）。判定+置态同锁
@@ -2206,6 +2211,87 @@ public class MainActivity extends Activity {
                     .show();
         } catch (Throwable t) {
             EngineLog.append(this, "[batt-exempt] 引导失败: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** vc104：电池豁免状态判定（PowerManager.isIgnoringBatteryOptimizations(package)）。 */
+    private boolean battExemptGranted() {
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) return true;
+        } catch (Throwable ignore) {
+        }
+        return false;
+    }
+
+    /** vc103/vc104：电池优化豁免直达弹窗体（启动链 guideBatteryExemption 同款写法复用）——
+     *  「去设置」先试 package: 定向授权弹窗，无对应 Activity 回退列表页
+     *  ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS；「暂不」记拒绝标记。 */
+    private void showBattExemptDialog() {
+        try {
+            final String pkgF = getPackageName();
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("防冻结设置（建议全开）")
+                    .setMessage("启动/修复期间需要后台不被系统冻结，请完成以下几项系统设置：\n"
+                            + "① 自启动授权：允许本应用自启动；\n"
+                            + "② 省电策略：设为「无限制」（本弹窗「去设置」即可直达授权）；\n"
+                            + "③ 最近任务下拉加锁：在最近任务列表中下拉本应用卡片加锁，防一键清理。")
+                    .setPositiveButton("去设置", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            boolean jumped = false;
+                            try {
+                                startActivity(new Intent(
+                                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        android.net.Uri.parse("package:" + pkgF)));
+                                jumped = true;
+                            } catch (Throwable t) {
+                                EngineLog.append(MainActivity.this, "[batt-exempt] 直达授权失败，回退列表页: "
+                                        + t.getClass().getSimpleName());
+                            }
+                            if (!jumped) {
+                                try {
+                                    startActivity(new Intent(
+                                            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                                } catch (Throwable t) {
+                                    EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                        + t.getClass().getSimpleName());
+                                }
+                            }
+                        }
+                    })
+                    .setNegativeButton("暂不", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            getSharedPreferences("test", MODE_PRIVATE)
+                                    .edit().putBoolean("battExemptDeclined", true).apply();
+                        }
+                    })
+                    .show();
+        } catch (Throwable t) {
+            EngineLog.append(this, "[batt-exempt] 引导失败: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** vc104：自举阶段自动弹一次——未豁免、未拒绝、从未自动弹过才弹；已弹过/拒绝过静默。
+     *  自举页出现时与导入入口各调一次；prefs 记 battExemptFired 防骚扰。不阻塞自动链。 */
+    private void bootFireBattExemptionOnce() {
+        try {
+            if (battExemptGranted()) return;
+            android.content.SharedPreferences p = getSharedPreferences("test", MODE_PRIVATE);
+            if (p.getBoolean("battExemptDeclined", false)) return;
+            if (p.getBoolean("battExemptFired", false)) return;
+            p.edit().putBoolean("battExemptFired", true).apply();
+            showBattExemptDialog();
+        } catch (Throwable t) {
+            EngineLog.append(this, "[batt-exempt] 自举自动弹失败: " + t.getClass().getSimpleName());
+        }
+    }
+
+    /** vc104：自举页常驻引导卡刷新——已豁免隐藏，未豁免显示（纯显隐，非阻塞）。 */
+    private void refreshBattExemptCard() {
+        try {
+            if (battExemptCard == null) return;
+            battExemptCard.setVisibility(battExemptGranted() ? View.GONE : View.VISIBLE);
+        } catch (Throwable ignore) {
         }
     }
 
@@ -2828,6 +2914,37 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(10), 0, dp(16));
         page.addView(sub);
 
+        // vc104：自举页常驻电池豁免引导卡（生产壳 vc113 同款）——未豁免时显示（MIUI 三项：
+        // 自启动/省电无限制/最近任务加锁），豁免成功后隐藏；卡上按钮手动再触发直达弹窗。
+        // 纯显隐零阻塞，fresh 自动链照常跑；刷新走 refreshBattExemptCard()。
+        battExemptCard = new LinearLayout(this);
+        battExemptCard.setOrientation(LinearLayout.VERTICAL);
+        battExemptCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+        battExemptCard.setBackgroundColor(Color.parseColor("#2A2A18"));
+        TextView battCap = new TextView(this);
+        battCap.setText("⚠ 防冻结设置（自举期间强烈建议）");
+        battCap.setTextColor(Color.parseColor("#E8B84C"));
+        battCap.setTextSize(13);
+        battCap.setTypeface(Typeface.DEFAULT_BOLD);
+        battExemptCard.addView(battCap);
+        TextView battMsg = new TextView(this);
+        battMsg.setText("自举链（下载/解包/npm 安装）长达十几分钟，后台被系统冻结会中断。"
+                + "请完成：① 自启动授权；② 省电策略=无限制（点下方按钮直达授权）；"
+                + "③ 最近任务下拉本应用卡片加锁。");
+        battMsg.setTextColor(Color.parseColor("#CCCCCC"));
+        battMsg.setTextSize(11);
+        battExemptCard.addView(battMsg);
+        battExemptBtn = new Button(this);
+        battExemptBtn.setText("去授权（电池豁免）");
+        battExemptBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showBattExemptDialog(); }
+        });
+        battExemptCard.addView(battExemptBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        battExemptCard.setVisibility(View.GONE); // 初始隐藏；runProbe 起点刷新显隐
+        page.addView(battExemptCard, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         bootStatus = new TextView(this);
         bootStatus.setTextColor(Color.parseColor("#DDDDDD"));
         bootStatus.setTextSize(12);
@@ -2895,6 +3012,10 @@ public class MainActivity extends Activity {
      *  （已无调用方）/EngineManager.engineAssetInfo（已无调用方）仍引用，另批清理。 */
     private void runProbe() {
         if (bootStatus == null) return; // 已进入面板态，不需要
+        // vc104：自举页出现即刷新豁免引导卡显隐 + 未豁免自动弹一次（prefs 防骚扰）。
+        //  自举页是 fresh 态最长链起点，豁免必须在链开跑前拿到；弹窗/卡片零阻塞自动链。
+        refreshBattExemptCard();
+        bootFireBattExemptionOnce();
         probeLocalPackAsync();          // base 探测+fresh 自动链（唯一主线；DSH-Go 探测段已按刀A 整删）
     }
 
@@ -3556,6 +3677,8 @@ public class MainActivity extends Activity {
     private Button basePackDlBtn;
     private Button basePackRefreshBtn;
     private TextView basePackGuide;
+    private LinearLayout battExemptCard; // vc104：自举页常驻电池豁免引导卡（未豁免显示/豁免后隐藏）
+    private Button battExemptBtn;        // vc104：引导卡上手动再触发直达弹窗钮
     private static final Object BUSY_LOCK = new Object();
     private volatile String busyState = "idle";
 
