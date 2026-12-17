@@ -470,11 +470,13 @@ public class MainActivity extends Activity {
                             return;
                         }
                         PanelWatchdog.notePanelUp(MainActivity.this);
-                        final String u = p91 ? "http://127.0.0.1:3093/"
-                                : "http://127.0.0.1:3092/?token=" + t;
-                        runOnUiThread(new Runnable() {
-                            @Override public void run() { mWebView.loadUrl(u); }
-                        });
+                        // vc98：接管分支也统一走就绪闸——vc97 这里在 3093 判活 12s 全败时
+                        // 直载 3092 token 页，绕过 3093 判活="没起好就窜"的另一处出口。
+                        // 改为 jumpToControlIfReady：双口 HTTP 活才进 3093；未就绪停拉起页轮询；
+                        // 3092 单活而 3093 死也绝不回窜 token 页（继续等控制页起来）。
+                        runOnUiThread(new Runnable() { @Override public void run() {
+                            jumpToControlIfReady(null);
+                        } });
                         return;
                     }
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
@@ -545,7 +547,9 @@ public class MainActivity extends Activity {
         }, "aiyayi-engine-check").start();
 
         if (savedInstanceState != null) mWebView.restoreState(savedInstanceState);
-        else mWebView.loadUrl(panelUrl());
+        else jumpToControlIfReady(null); // vc98：绝不无条件预载控制页——到点就窜。
+        // 严格绑"控制页真就绪"放行：3092+3093 HTTP 双活才进；未就绪持续停拉起页轮询，
+        // 就绪了自动进。不拉起时不建拉起页（由引擎检查链负责点火，避免抢引擎管理权）。
         handleDeepLinkIntent(getIntent()); // vc54 ①：冷启动带 aiyayi:// 深链（浏览器兜底跳转）
     }
 
@@ -790,8 +794,9 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() { @Override public void run() {
             if (engineUp()) { // 已活（幂等）：刷新回面板即可
                 EngineLog.append(MainActivity.this, "[engine-start] 深链触发但引擎已活（幂等直回面板）");
+                // vc98：收口到统一就绪闸——3092+3093 双活才进控制页；面板未起则停拉起页等它起。
                 runOnUiThread(new Runnable() { @Override public void run() {
-                    mWebView.loadUrl(panelUrl());
+                    jumpToControlIfReady(Boolean.TRUE);
                 } });
                 return;
             }
@@ -1949,6 +1954,17 @@ public class MainActivity extends Activity {
         page.addView(st);
         bootStatusView = st; // vc97：登记 st，供 startEngineFlow 解耦取用（不靠按钮/tag）
 
+        // vc98：环境/控制页就绪状态行——李浩"每次开 APP 先进拉起页看控制页起好没"的
+        // 可视化落点。就绪闸 jumpToControlIfReady 每轮刷新本行（启动中…/已就绪）。
+        final TextView ready = new TextView(this);
+        ready.setTextColor(Color.parseColor("#AAAAAA"));
+        ready.setTextSize(13);
+        ready.setGravity(android.view.Gravity.CENTER);
+        ready.setPadding(0, dp(6), 0, 0);
+        ready.setTag(READY_STATUS_TAG);
+        ready.setText("⏳ 正在启动环境，等控制页就绪…");
+        page.addView(ready);
+
         // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
         //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
         //      平时 GONE；失败路径 refreshEngineCause() 填充后可见。（生产壳 L1292-1302 同款移植）
@@ -1993,13 +2009,15 @@ public class MainActivity extends Activity {
                 // vc92：用户点「先回主面板」也过引擎 HTTP 硬闸——HTTP 冻死时绝不允许
                 // 跳控制页（面板 3093 可能活着但引擎死，跳过去是死环境）。不活则留在
                 // 拉起页并 toast 说明。
+                // vc98：改为统一就绪闸——不只探 3092，要求控制页真就绪（3092+3093 HTTP
+                // 双活）才放行；未就绪停拉起页（持续轮询，就绪自动进），绝不回窜。
                 if (!canJumpToPanel()) {
                     setContentView(page);
                     refreshTerminal();
                     toast("引擎 HTTP 未就绪，留在拉起页（不跳控制页）");
                     return;
                 }
-                mWebView.loadUrl(panelUrl());
+                jumpToControlIfReady(null);
             }
         });
         page.addView(back);
@@ -2052,6 +2070,14 @@ public class MainActivity extends Activity {
     private static final long ENGINE_BOOT_GRACE_MS = 60_000L;
     /** 链中二次/三次复查的短宽限（链上已等过前置闸，此处仅防链内秒级抖动）。 */
     private static final long ENGINE_MID_GRACE_MS = 15_000L;
+    /** vc98（李浩 12-17「好了才自动开」）：控制页进入闸的总宽限——3092+3093 HTTP 双活
+     *  才算"控制页真就绪"，双活前持续停拉起页轮询等，绝不提前窜；超本窗仍不活=停错误页。
+     *  只探活等待：绝不 stop/kill/restart 引擎。 */
+    private static final long CONTROL_READY_GRACE_MS = 120_000L;
+    /** vc98：就绪闸轮询单飞标记（防 onCreate 尾 + 引擎检查链 + 启动链多头同时 enterPanel）。 */
+    private static volatile boolean controlPollInFlight = false;
+    /** vc98：拉起页"环境/控制页就绪状态"行（启动中…/已就绪），按 tag 命中防重建后失联。 */
+    private static final String READY_STATUS_TAG = "vc98.readyStatus";
 
     /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
      *  跳系统 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权页，用户点一次即永久豁免；
@@ -2707,11 +2733,9 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() { @Override public void run() {
                 // vc92：重试管理页判活成功进面板前也过引擎 HTTP 硬闸——3092 冻死时
                 // 面板 3093 活着也没用，跳过去是死环境，停在插页让用户修复。
-                if (fup && canJumpToPanel()) {
-                    enterPanel("http://127.0.0.1:3093/", true);
-                } else if (fup) {
-                    toast("引擎 HTTP 未就绪，留在插页（不跳控制页）");
-                    if (go != null) { go.setEnabled(true); go.setText("重试"); }
+                // vc98：收口到统一就绪闸（3092+3093 双活才进，未就绪停拉起页）。
+                if (fup) {
+                    jumpToControlIfReady(Boolean.TRUE);
                 } else {
                     showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3093 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
                 }
@@ -2847,72 +2871,21 @@ public class MainActivity extends Activity {
         return System.currentTimeMillis() - callStartMs;
     }
 
+    /** vc98（李浩 12-17）：原 vc97 的拉起链"等待+判活后进控制页"统一收口到就绪闸。
+     *  历史实现内部已有 3092 引擎 HTTP 硬闸+3093 判活，但入口分散、放行口径不统一
+     *  （onCreate 尾无条件预载、3092 token 页回窜等病根）。现所有"拉起完成"出口一律
+     *  委托 jumpToControlIfReady：双口 HTTP 真活才进 3093，未就绪持续停拉起页轮询，
+     *  好了才自动开。绝不 stop/kill/restart。 */
     void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调
-        // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
-        // vc42 状态机重排：判活中=插页"拉起中（已用时 Ns）"；60s 失败=停插页
-        // 红字+重试钮；成功=正常跳 3093 控制页。
-        // ★vc92：进入本方法即先过引擎 HTTP 硬闸——3092 HTTP 不活立即停拉起页、绝不跳。
-        postBoot("引擎就绪 ✓ 管理页判活中…", 100);
-        new Thread(new Runnable() {
-            @Override public void run() {
-                // ---- 前置硬闸：vc96 宽限期等待+重试探活（引擎启动要 9-30s，不能立即判死）----
-                boolean engOk = waitEngineHttpGrace(ENGINE_BOOT_GRACE_MS);
-                if (!engOk) {
-                    // 宽限期用尽仍不活：报真故障（保留错误提示的必要性），但绝不自动 stop/kill/restart。
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        stayOnBootPage(go, "引擎 3092 HTTP 在 " + (ENGINE_BOOT_GRACE_MS / 1000)
-                                + "s 宽限期内未就绪（不跳控制页；本轮不自动重启引擎）");
-                    } });
-                    return;
-                }
-                String t = EngineManager.token();
-                for (int i = 0; i < 10 && (t == null || t.isEmpty()); i++) {
-                    try { Thread.sleep(500); } catch (InterruptedException e) { return; }
-                    t = EngineManager.token();
-                }
-                // token 预检后二次校验：整条链耗时可能已跨秒，跳之前再确认引擎 HTTP 仍活
-                if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        stayOnBootPage(go, "引擎 HTTP 在跳转前复查未活（宽限期已重试）——停在拉起页，不跳控制页");
-                    } });
-                    return;
-                }
-                boolean p91 = false;
-                long t0 = System.currentTimeMillis();
-                for (int i = 0; i < 40; i++) {   // ≤60s：3093 判活轮询（插页心跳照跳）
-                    if (panelProbe()) { p91 = true; break; }
-                    try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
-                    final long sec = (System.currentTimeMillis() - t0) / 1000;
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        if (bootStatus != null) bootStatus.setText("拉起中…（管理页判活已用时 " + sec + "s）");
-                    } });
-                }
-                if (p91) {
-                    // ★跳之前第三次确认引擎 HTTP 仍活（3093 判活最长 60s，期间 3092 可能冻死）
-                    if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
-                        runOnUiThread(new Runnable() { @Override public void run() {
-                            stayOnBootPage(go, "引擎 HTTP 在管理页判活期间转死（宽限期已重试）——停在拉起页，不跳控制页");
-                        } });
-                        return;
-                    }
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        enterPanel("http://127.0.0.1:3093/", true);
-                    } });
-                } else {
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        showPanelFail(go, "TCP 127.0.0.1:3093 不通（60s 判活超时；python 进程未存活——"
-                                + "取证看⑥通道 launcher.out 尾部）");
-                    } });
-                }
-            }
-        }, "aiyayi-engine-load").start();
+        postBoot("引擎就绪 ✓ 控制页判活中…", 100);
+        jumpToControlIfReady(Boolean.TRUE);
     }
 
     /** vc92：HTTP 未活时停在拉起页——确保插页在位、日志区可见、修复按钮可用，
      *  不触发任何自动跳转。若当前不在插页态（如从深链路径进入），补建插页。 */
     private void stayOnBootPage(Button go, String reason) {
         relaunchTickerOn = false;   // 取消任何倒计时自动跳（autoTapRelaunch 等的后续心跳）
-        BootLogFeed.fail("[vc97] 停在拉起页：" + reason);
+        BootLogFeed.fail("[vc98] 停在拉起页：" + reason);
         View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
         boolean bootPageUp = top instanceof LinearLayout
                 && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;
@@ -2925,7 +2898,123 @@ public class MainActivity extends Activity {
             buildTerminalIntoPage(pg);
             refreshTerminal();
         }
+        setReadyStatus("✗ 控制页在 " + (CONTROL_READY_GRACE_MS / 1000) + "s 宽限内未就绪（停拉起页，不跳）", "#FF5C5C");
         toast("引擎 HTTP 未就绪，已停在拉起页（不跳控制页）");
+    }
+
+    // ==================== vc98：控制页就绪闸（李浩 12-17「好了才自动开」） ====================
+    // 改前病根：开 APP 会「一到点/刚拉起完成」就 loadUrl 控制页（onCreate 尾无条件预载 panelUrl、
+    // vc97 在 3093 判活 12s 全败时回窜 3092 token 页），没等控制页真就绪就窜。
+    // vc98 统一收口到本闸：放行硬条件=引擎 3092 HTTP 活 && 面板 3093 HTTP 活（engineHttpAlive
+    // + panelProbe，均 HTTP 真应答非 TCP 假活）；双活前持续停拉起页每 2s 重轮询，就绪了才
+    // enterPanel("http://127.0.0.1:3093/")。超 CONTROL_READY_GRACE_MS 仍不活=停错误页。
+    // 全程只探活等待，绝不 stop/kill/restart 引擎。单飞标记 controlPollInFlight 防多头并发进。
+
+    /** vc98：控制页真就绪判据（3092 引擎 HTTP 活 && 3093 面板 HTTP 活）。 */
+    private static boolean controlReady() {
+        return EngineManager.engineHttpAlive() && panelProbe();
+    }
+
+    /** vc98：拉起页「环境/控制页就绪状态」行文案（按 tag 命中当前页面，重建后也能刷到）。 */
+    private void setReadyStatus(final String text, final String colorHex) {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+            if (!(top instanceof android.view.ViewGroup)) return;
+            View v = findByTag((android.view.ViewGroup) top, READY_STATUS_TAG);
+            if (v instanceof TextView) {
+                try { ((TextView) v).setTextColor(Color.parseColor(colorHex)); } catch (Throwable ignore) {}
+                ((TextView) v).setText(text);
+            }
+        } });
+    }
+
+    /** vc98：统一控制页进入闸——严格"好了才自动开"。
+     *  放行硬条件=控制页真就绪：引擎 3092 HTTP 活 && 面板 3093 HTTP 活（HTTP 真应答，
+     *  非 TCP 假活）。双活前持续停拉起页轮询（每 2s 重探，刷新"启动中…（已等待 Ns）"状态行），
+     *  就绪了才自动 enterPanel("http://127.0.0.1:3093/")；超 CONTROL_READY_GRACE_MS 仍不活=停错误页。
+     *  所有"自动进控制页"出口（onCreate 尾/孤儿接管/拉起链/深链幂等/重试/先回主面板）一律调本方法。
+     *  单飞标记 controlPollInFlight 保证不丢头——已在轮询则本调用只补建拉起页，由同一闸门收口进页。
+     *  只探活等待：绝不 stop/kill/restart 引擎。 */
+    void jumpToControlIfReady(final Boolean ensureBootPage) {
+        if (isFinishing()) return;
+        if (controlReady()) {
+            if (isFinishing()) return;
+            enterPanel("http://127.0.0.1:3093/", true);
+            return;
+        }
+        // 未就绪：无论哪个出口来的，都保证拉起页在位（状态行可见），再由闸门统一等。
+        ensureBootPage();
+        if (controlPollInFlight) return;   // 闸门已在轮询：不重复起，同闸门收口
+        controlPollInFlight = true;
+        setReadyStatus("⏳ 正在启动环境，等控制页就绪…", "#AAAAAA");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    long t0 = System.currentTimeMillis();
+                    int attempt = 0;
+                    while (!isFinishing()) {
+                        if (controlReady()) {
+                            // 就绪：补一次短 token 等待（沿用 vc97 口径，不挡——等待上限 5s）
+                            String tok = EngineManager.token();
+                            for (int i = 0; i < 10 && (tok == null || tok.isEmpty()); i++) {
+                                try { Thread.sleep(500); } catch (InterruptedException e) { break; }
+                                if (isFinishing()) return;
+                                tok = EngineManager.token();
+                            }
+                            if (isFinishing()) return;
+                            final boolean ok = waitEngineHttpGrace(ENGINE_MID_GRACE_MS);
+                            if (!ok) {
+                                runOnUiThread(new Runnable() { @Override public void run() {
+                                    stayOnBootPage(null, "引擎 HTTP 在控制页就绪后复查未活——停在拉起页，不跳控制页");
+                                } });
+                                return;
+                            }
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                if (!isFinishing()) enterPanel("http://127.0.0.1:3093/", true);
+                            } });
+                            return;
+                        }
+                        long el = System.currentTimeMillis() - t0;
+                        attempt++;
+                        final long sec = el / 1000;
+                        setReadyStatus("⏳ 启动中…等控制页就绪（已等待 " + sec + "s）", "#AAAAAA");
+                        if (attempt == 1 || attempt % 5 == 0) {
+                            BootLogFeed.log("INFO", "[vc98] 控制页未就绪（引擎3092="
+                                    + (EngineManager.engineHttpAlive() ? "活" : "死")
+                                    + " 面板3093=" + (panelProbe() ? "活" : "死") + "），继续等待…（" + sec + "s）");
+                        }
+                        if (el >= CONTROL_READY_GRACE_MS) {
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                stayOnBootPage(null, "引擎/面板 HTTP 在 " + (CONTROL_READY_GRACE_MS / 1000)
+                                        + "s 宽限内未双双就绪（不跳控制页；本轮不自动重启引擎）");
+                            } });
+                            return;
+                        }
+                        try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                        if (isFinishing()) return;
+                    }
+                } finally {
+                    controlPollInFlight = false;
+                }
+            }
+        }, "aiyayi-control-ready-gate").start();
+    }
+
+    /** vc98：确保拉起页在位（bootPage 已在位则只补建日志区；不在位则 showEngineDown 建页）。 */
+    private void ensureBootPage() {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (isFinishing()) return;
+            View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+            boolean bootPageUp = top instanceof LinearLayout
+                    && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;
+            if (bootPageUp) {
+                LinearLayout pg = (LinearLayout) top;
+                buildTerminalIntoPage(pg);
+                refreshTerminal();
+            } else {
+                showEngineDown();
+            }
+        } });
     }
 
     /** 按 tag 深度查找视图（vc92 拉起页形态判定用）。 */
