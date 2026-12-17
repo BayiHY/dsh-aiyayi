@@ -2751,6 +2751,19 @@ public class MainActivity extends Activity {
         toast("已交给 APP：导入解包进行中");
         envUpgrading = true;
         envUpgradingSince = System.currentTimeMillis();
+        // vc111：自举链入口点火 BootGuard——用户点导入、APP 仍前台时起防冻结 FGS 伞。
+        // 自举全程十几分钟（解包+8min npm+插件对齐+引擎启动），默认 300s 兜底远不够；
+        // 传 extended_timeout_ms=900_000 让本次伞与唤醒锁覆盖自举全链。不传则维持 300s。
+        // 必须在用户点导入、APP 仍前台时点火（Android 12+ 后台起 FGS 抛
+        // ForegroundServiceStartNotAllowedException，try/catch 吞）。与 relaunch 写法同构。
+        try {
+            Intent fgs = new Intent(this, BootGuardService.class);
+            fgs.putExtra("extended_timeout_ms", 900_000L);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(fgs);
+            else startService(fgs);
+        } catch (Throwable t) {
+            EngineLog.append(this, "[bootguard] 自举点火失败(不挡导入链): " + t.getClass().getSimpleName());
+        }
         // 八批案E（vc88-r1）：导入/第二段引擎安装全程导入钮灰态——逻辑互斥（envUpgrading
         // 锁）已在，但按钮本身全程可点（点了只 toast）=防并发缺 UI 面提示。禁用+恢复点：
         // 成功切面板态前 / 失败报丧后。刷新钮不动（重扫目录无害且 packScanRunning 已防抖）。

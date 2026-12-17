@@ -20,20 +20,24 @@ public class BootGuardService extends Service {
     private static final String CHANNEL = "boot_guard";
     private static final int NOTIFICATION_ID = 0x4247; // "BG"
     private static final long TIMEOUT_MS = 300_000; // vc103：180s→300s（前置段+token 180s+探活 90s 余量；保留兜底自停，不设永不收）
+    // vc111：extended_timeout_ms Intent extra——调用方可传"本次伞超时"（自举链 900_000），
+    // 不传=默认 300s。启动链/relaunch/BootJob 均不传，维持原 300s 行为不变。
+    private static final String EXTRA_TIMEOUT = "extended_timeout_ms";
+    private volatile long mTimeoutMs = TIMEOUT_MS; // 本次伞超时（onStartCommand 每轮重设）
     private volatile boolean mDone = false;
     private Thread mWatch;
     // vc103：启动期 PARTIAL_WAKE_LOCK——屏幕灭/切后台时 CPU 不 suspend，token 捕获 readLine 才能推进
     private android.os.PowerManager.WakeLock mWakeLock;
 
-    /** vc103：持 PARTIAL 唤醒锁（伞在锁在，收伞统一走 onDestroy release）。 */
-    private void acquireWakeLock() {
+    /** vc103：持 PARTIAL 唤醒锁（伞在锁在，收伞统一走 onDestroy release）。vc111：锁时长=本次伞超时+30s。 */
+    private void acquireWakeLock(long timeoutMs) {
         if (mWakeLock != null) return; // 已持有（重复 start 不叠加）
         try {
             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm == null) return;
             mWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "aiyayi-bootguard:keep");
             mWakeLock.setReferenceCounted(false);
-            mWakeLock.acquire(TIMEOUT_MS + 30_000L); // 带超时 acquire：异常路径漏 release 也有系统兜底
+            mWakeLock.acquire(timeoutMs + 30_000L); // 带超时 acquire：异常路径漏 release 也有系统兜底
         } catch (Throwable ignore) {}
     }
 
@@ -50,23 +54,41 @@ public class BootGuardService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // vc111：本次伞超时——传了 extended_timeout_ms 用它（自举链 900s），否则默认 300s。
+        // 启动链/relaunch/BootJob 的 Intent 不带此 extra，行为与 vc110 完全一致。
+        long requested = TIMEOUT_MS;
+        boolean extended = false;
+        if (intent != null && intent.hasExtra(EXTRA_TIMEOUT)) {
+            try {
+                long v = intent.getLongExtra(EXTRA_TIMEOUT, TIMEOUT_MS);
+                if (v > TIMEOUT_MS) { requested = v; extended = true; }
+            } catch (Throwable ignore) {}
+        }
+        mTimeoutMs = requested;
         startForegroundCompat();
-        acquireWakeLock(); // vc103：伞起锁起
+        acquireWakeLock(mTimeoutMs); // vc111：锁时长随本次伞超时（自举 900s+30s 兜底）
         if (mWatch != null) mWatch.interrupt();   // 重复 start：旧看护让位
         mDone = false;
+        final boolean extendedMode = extended;
         mWatch = new Thread(new Runnable() {
             @Override public void run() {
-                long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+                long deadline = System.currentTimeMillis() + mTimeoutMs;
+                // vc111：自举链入口点火时旧引擎可能还活着（3090/3091 双通），若照旧立即
+                // finish 会把保活伞秒收。扩展模式下先观察到"双端口至少一个不通"（导入链
+                // 早段 EngineManager.stop 会造成），才允许双通收伞；默认模式无此门槛。
+                boolean sawDown = !extendedMode;
                 try {
                     while (System.currentTimeMillis() < deadline) {
                         if (mDone) return;
-                        if (tcpUp(3090) && tcpUp(3091)) {
+                        boolean up = tcpUp(3090) && tcpUp(3091);
+                        if (!up) sawDown = true;
+                        if (up && sawDown) {
                             finish("环境已就绪（3090/3091 双通）");
                             return;
                         }
                         Thread.sleep(3000);
                     }
-                    if (!mDone) finish("启动看护超时（300s）——伞已收回，请回 APP 查看日志");
+                    if (!mDone) finish("启动看护超时（" + (mTimeoutMs / 1000) + "s）——伞已收回，请回 APP 查看日志");
                 } catch (InterruptedException ie) {
                     // 被 onStartCommand 重置或服务停止：直接收场
                     finishQuiet();
