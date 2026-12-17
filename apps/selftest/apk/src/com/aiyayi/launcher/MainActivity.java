@@ -2156,25 +2156,44 @@ public class MainActivity extends Activity {
     }
 
     /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
-     *  跳系统 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权页，用户点一次即永久豁免；
+     *  vc103：直达 ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权弹窗（package: 定向），一键即永久豁免；
+     *  无对应 Activity 时回退列表页 ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS。
      *  已豁免或拒绝后不再打扰（prefs 记忆）。 */
     private void guideBatteryExemption() {
         try {
             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
             String pkg = getPackageName();
+            final String pkgF = pkg; // vc103：匿名类捕获用 final
             if (pm != null && pm.isIgnoringBatteryOptimizations(pkg)) return;   // 已豁免
             android.content.SharedPreferences p = getSharedPreferences("test", MODE_PRIVATE);
             if (p.getBoolean("battExemptDeclined", false)) return;              // 拒绝过不再打扰
             new android.app.AlertDialog.Builder(this)
-                    .setTitle("防冻结设置")
-                    .setMessage("环境修复期间需要后台运行不被系统冻结。\n下一步请在系统页允许「娅伊自测」忽略电池优化（一次设置，长期有效）。")
+                    .setTitle("防冻结设置（建议全开）")
+                    .setMessage("启动/修复期间需要后台不被系统冻结，请完成以下几项系统设置：\n"
+                            + "① 自启动授权：允许「娅伊自测」自启动；\n"
+                            + "② 省电策略：设为「无限制」（本弹窗「去设置」即可直达授权）；\n"
+                            + "③ 最近任务下拉加锁：在最近任务列表中下拉本应用卡片加锁，防一键清理。")
                     .setPositiveButton("去设置", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
+                            // vc103：先试直达授权弹窗（package: 定向），无对应 Activity 回退列表页
+                            boolean jumped = false;
                             try {
-                                startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                                startActivity(new Intent(
+                                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        android.net.Uri.parse("package:" + pkgF)));
+                                jumped = true;
                             } catch (Throwable t) {
-                                EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                EngineLog.append(MainActivity.this, "[batt-exempt] 直达授权失败，回退列表页: "
                                         + t.getClass().getSimpleName());
+                            }
+                            if (!jumped) {
+                                try {
+                                    startActivity(new Intent(
+                                            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                                } catch (Throwable t) {
+                                    EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                            + t.getClass().getSimpleName());
+                                }
                             }
                         }
                     })

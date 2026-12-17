@@ -1,6 +1,8 @@
 package com.aiyayi.launcher;
 
 import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
 
 import org.json.JSONObject;
 
@@ -391,6 +393,15 @@ public final class EngineManager {
             if (portUp) EngineLog.append(ctx, "engine alive on " + ENGINE_PORT
                     + " but no saved token; relaunching");
         }
+        // vc103：全覆盖点火——8 个 start() 调用点一次覆盖（原 MainActivity 2 处前台起点火保留=双保险）。
+        // 放这里=只在真要拉起全链时点火（running/孤儿接管已提前 return，无需伞）。
+        // 后台线程 startForegroundService 在 Android 12+ 可能抛 ForegroundServiceStartNotAllowedException
+        // ——try/catch 吞掉不挡主链；BootGuard onStartCommand 立即 startForeground 满足 5s 限制。
+        try {
+            Intent bootGuard = new Intent(ctx, BootGuardService.class);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(bootGuard);
+            else ctx.startService(bootGuard);
+        } catch (Throwable ignore) {}
         BootLogFeed.resetSession();
         BootLogFeed.stage("① 前置清扫（孤儿 proot / 运行时核对）");
         GuestSetup.prepareAll(ctx, rootfs, null);
