@@ -792,7 +792,12 @@ public class MainActivity extends Activity {
     private void handleEngineStartLink() {
         toast("已交给 APP 拉起引擎");
         new Thread(new Runnable() { @Override public void run() {
-            if (engineUp()) { // 已活（幂等）：刷新回面板即可
+            // vc120 ①（真机证据 03:3x：第一次重启 3090 以旧 token 401 假活→engineUp() 早退
+            // →面板 proot 没被重拉→旧 launcher.py 续命→重启判据仍旧→"完成但进不去"；
+            // 第二次走深链拉起链→startPanel 孤儿清理+重拉→新代码生效→好了）。改判据：
+            // 引擎 HTTP 活之外再核 runtime-url token（stale=重启窗假活）→ 走拉起链重拉面板。
+            boolean tokenOk = "ok".equals(EngineManager.verifyRuntimeTokenProbe());
+            if (engineUp() && tokenOk) { // 双活（幂等）：刷新回面板即可
                 EngineLog.append(MainActivity.this, "[engine-start] 深链触发但引擎已活（幂等直回面板）");
                 // vc98：收口到统一就绪闸——3090+3091 双活才进控制页；面板未起则停拉起页等它起。
                 runOnUiThread(new Runnable() { @Override public void run() {

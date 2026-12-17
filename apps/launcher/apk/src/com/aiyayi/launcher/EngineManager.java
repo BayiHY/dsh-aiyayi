@@ -274,6 +274,27 @@ public final class EngineManager {
         announceRuntimeUrl(ctx); // vc40 ①：自报家门给 3091（账本方案，绕开全部文件权限雷区）
     }
 
+    /** vc120 ①：读 runtime-url.json 的 token 真发一次 HTTP 核验，返回 "ok"/"stale"/"down"。
+     *  读 /sdcard/1/dsh/runtime-url.json（proot 可读主落点）。token 零日志（脱敏闸门兜底）。 */
+    static String verifyRuntimeTokenProbe() {
+        try {
+            File f = new File("/sdcard/1/dsh/runtime-url.json");
+            if (!f.isFile()) return "down";
+            org.json.JSONObject o = new org.json.JSONObject(
+                    new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"));
+            String url = o.optString("url", "");
+            if (url.isEmpty() || !url.contains("token=")) return "down";
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(3500);
+            c.setInstanceFollowRedirects(false);
+            try { int code = c.getResponseCode(); c.disconnect();
+                return code == 200 ? "ok" : (code == 401 || code == 403 ? "stale" : "ok"); }
+            catch (Exception e) { c.disconnect(); return "down"; }
+        } catch (Throwable t) { return "down"; }
+    }
+
     /** vc54 ②：自家 APP 版本名（账本 apk_version 口径；读不到返回空串）。 */
     static String ownVersionName(Context ctx) {
         try {
@@ -721,6 +742,10 @@ public final class EngineManager {
             // v0.5.11：stdout 已实时进流（RAW），成功路径不再重复 feed 尾部 20 行
             stopLogTailer();
             persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
+            // vc120 ① 双保险（李浩 03:3x：重启后 token stale→进 DSH 报"实例获取失败"）：
+            // 拉起链收尾对刚落盘的 runtime-url.json 里的 token 真发一次 HTTP 核验——
+            // ok=引擎+账本就绪收口；stale/down 记 boot-log 真话，供重启链终判用。
+            verifyRuntimeTokenProbe();
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
             startHangObserver(ctx); // vc47 ②③：挂起梯度采样+消失侦测（黑匣子四形态之二三）

@@ -4824,7 +4824,31 @@ async function dshOpenLocal(quiet){
     instRuntimeAlive = true;
     const loc = TABS.find(t => t.id === 'local');
     if (loc) { loc.url = url; loc.same = isSameMachine(url); }
-  }catch(e){ if(!quiet) toast('实例地址获取失败：'+e.message); return false; }
+  }catch(e){
+    // vc120 ③（李浩 03:5x：重启后点进入 DSH 报"实例获取失败"不友好）：账本 token
+    // stale（引擎重启后 APP persistToken 尚未刷新账本）时，api_instance_url 返回
+    // ok:false+token_state=stale——jfetch 抛 Error(中文 error)。识别 stale/down 语义：
+    // 改"等待新令牌"文案+自动重试一次（2s 后），不再直接弹错误。
+    const msg = String(e && e.message || e);
+    if (msg.includes('token 已失效') || msg.includes('无 HTTP 应答')) {
+      if(!quiet) toast('引擎重启中，正在等待新令牌…（自动重试）');
+      await new Promise(r => setTimeout(r, 2000));
+      try {
+        const j2 = await jfetch('/api/instance_url');
+        if (j2.ok && j2.url) {
+          const loc = TABS.find(t => t.id === 'local');
+          if (loc) { loc.url = j2.url; loc.same = isSameMachine(j2.url); }
+          instRuntimeAlive = true;
+          navigate('dsh');
+          if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);
+          return true;
+        }
+      } catch(e2) { /* 重试仍败=真没就绪，落原错误提示 */ }
+      if(!quiet) toast('引擎重启中，令牌未就绪——稍候再点「进入 DSH」');
+      return false;
+    }
+    if(!quiet) toast('实例地址获取失败：'+msg); return false;
+  }
   navigate('dsh');              // SPA 路由：进 DSH 页（iframe 池常驻不销毁）
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
   return true;

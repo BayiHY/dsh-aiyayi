@@ -531,6 +531,20 @@ public final class GuestSetup {
             String defPath = defDir.getPath();
             String shortPath = shortDir.getPath();
 
+            // vc120 ②（李浩 03:3x 取证：首拉那轮 boot-log 无任何 seed 行，无法定位走了哪条）：
+            // 入口快照提到分支之前——不管文件在不在、走哪条分支，先落一行实况。
+            // 双通道：BootLogFeed（UI 流）+ 直接 append boot-log.jsonl（防 UI 通道未就绪）。
+            {
+                String st = "[vc120] seed 入口：wsJson=" + (wsJson.isFile()
+                        ? ("在 " + wsJson.length() + "B") : "不存在")
+                        + ", defDir=" + (defDir.isDirectory() ? "在" : "无")
+                        + ", shortDir=" + (shortDir.isDirectory() ? "在" : "无")
+                        + ", defPath=" + defPath + ", shortPath=" + shortPath
+                        + ", USER_WS_ROOT=" + USER_WS_ROOT;
+                BootLogFeed.raw(st);
+                appendBootLogRaw(rootfs, st);
+            }
+
             if (!wsJson.isFile()) {
                 // 新装干净态：写全两实体 + defaultWorkspaceId（引擎 initializeDefault 见
                 // defaultWorkspaceId 有值即早返回，不再自行 bootstrap）
@@ -544,6 +558,8 @@ public final class GuestSetup {
                 atomicWriteJson(wsJson, root);
                 BootLogFeed.ok("[vc113] 工作区两实体预置完成（默认+短路径，2 entities）→ " + wsJson
                         + "（引擎读取位=rootfs/root/.dsh-launch/storages/）");
+                appendBootLogRaw(rootfs, "[vc120] seed 分支=新装干净态：写入 2 entities（"
+                        + wsJson.length() + "B）defaultWorkspaceId=" + WS_DEFAULT_ID);
                 return;
             }
 
@@ -642,6 +658,24 @@ public final class GuestSetup {
                         ? new File(rootfs, "root/.dsh-launch/storages/workspace.json").getAbsolutePath()
                         : "rootfs=null"));
         }
+    }
+
+
+    /** vc120 ②：直接 append boot-log.jsonl 的落盘兜底（UI 通道未就绪/被清时仍留证）。 */
+    private static void appendBootLogRaw(File rootfs, String text) {
+        try {
+            File f = new File("/sdcard/Download/DSH-Go/boot-log.jsonl");
+            File d = f.getParentFile();
+            if (d != null && !d.isDirectory()) d.mkdirs();
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("ts", new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+                    .format(new java.util.Date()));
+            o.put("level", "RAW");
+            o.put("text", text);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(f, true);
+            fo.write((o.toString() + "\n").getBytes("UTF-8"));
+            fo.close();
+        } catch (Throwable ignore) {}
     }
 
     /** 新装态 global（initialized:true + 默认+短路径顺序 + 空归档/置顶集）。 */

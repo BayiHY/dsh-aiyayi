@@ -258,6 +258,26 @@ public final class EngineManager {
         announceRuntimeUrl(ctx); // vc40 ①：自报家门给 3091（账本方案，绕开全部文件权限雷区）
     }
 
+    /** vc120 ①（生产壳同款）：读 runtime-url.json 真发一次核验，返回 ok/stale/down。 */
+    static String verifyRuntimeTokenProbe() {
+        try {
+            File f = new File("/sdcard/1/dsh/runtime-url.json");
+            if (!f.isFile()) return "down";
+            org.json.JSONObject o = new org.json.JSONObject(
+                    new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8"));
+            String url = o.optString("url", "");
+            if (url.isEmpty() || !url.contains("token=")) return "down";
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(2500);
+            c.setReadTimeout(3500);
+            c.setInstanceFollowRedirects(false);
+            try { int code = c.getResponseCode(); c.disconnect();
+                return code == 200 ? "ok" : (code == 401 || code == 403 ? "stale" : "ok"); }
+            catch (Exception e) { c.disconnect(); return "down"; }
+        } catch (Throwable t) { return "down"; }
+    }
+
     /** vc54 ②：自家 APP 版本名（账本 apk_version 口径；读不到返回空串）。 */
     static String ownVersionName(Context ctx) {
         try {
@@ -691,6 +711,7 @@ public final class EngineManager {
             // v0.5.11：stdout 已实时进流（RAW），成功路径不再重复 feed 尾部 20 行
             stopLogTailer();
             persistToken(ctx); // v0.5.5：token 落盘（进程死后孤儿接管用）
+            verifyRuntimeTokenProbe(); // vc120 ①：拉起收尾真发核验新 token（自测壳同刀）
             // 转写给面板：instance.pid（面板状态/进入 DSH）+ instance.log（instance_url 日志解析）
             writeInstanceBookkeeping(ctx, logTail.toString());
             startHangObserver(ctx); // vc47 ②③：挂起梯度采样+消失侦测（黑匣子四形态之二三）
