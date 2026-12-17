@@ -49,6 +49,18 @@ public final class BootLogFeed {
     private static volatile File sinkFile;      // 主落点（Download）或替代落点（app-specific）
     private static volatile boolean sinkIsAppSpecific = false;
 
+    /** vc92：文件写锁——log() 追加/resetSession 清空/init 首行全走它，保证清空与追加
+     *  绝不交错（李浩要求：清空要么整文件清、要么不动，不许出现半个 JSON 行）。 */
+    private static final Object WRITE_LOCK = new Object();
+    /** vc92：上次整文件清空时刻（3s 去重——doRelaunch 与 EngineManager.start 连环调用
+     *  resetSession 时只真清一次，避免"cleared"标记连写两行）。 */
+    private static volatile long lastTruncateAt = 0;
+
+    /** vc97：init 首行本进程只写一次——Activity 重建/onResume 重入不再写 "t=init phase=boot"
+     *  刷屏（vc96 现场日志里该行反复出现、被误读为「宽限计数重置回 0s」）。计时已由
+     *  MainActivity.markEngineLaunchStart 锚点接管，这里只管日志不刷屏。 */
+    private static volatile boolean initFirstLineWritten = false;
+
     public static void init(Context ctx) {
         // ③ 路径自证：Download 先探针（mkdirs+写 probe.txt+删），拒则改道 app-specific
         File dlDir = new File(android.os.Environment
@@ -69,17 +81,21 @@ public final class BootLogFeed {
                             + altDir.getAbsolutePath());
         }
         // ① 首行无条件先写：文件存在=链活只是后续断；不存在=链根本没启动
-        try {
-            if (!sinkFile.exists()) sinkFile.createNewFile();
-            java.io.FileOutputStream o = new java.io.FileOutputStream(sinkFile, true);
-            o.write((Json.write(map("t", "init", "phase", "boot",
-                    "sink", sinkIsAppSpecific ? "app-specific" : "download",
-                    "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
-            o.close();
-        } catch (Throwable t) {
-            // 首行失败=写入链死，打系统日志（Log.e）绝不静默
-            android.util.Log.e("BootLogFeed", "init 首行写入失败 sink="
-                    + sinkFile.getAbsolutePath(), t);
+        if (initFirstLineWritten) return; // vc97：同进程内重入不重复写 init 首行
+        synchronized (WRITE_LOCK) {
+            try {
+                if (!sinkFile.exists()) sinkFile.createNewFile();
+                java.io.FileOutputStream o = new java.io.FileOutputStream(sinkFile, true);
+                o.write((Json.write(map("t", "init", "phase", "boot",
+                        "sink", sinkIsAppSpecific ? "app-specific" : "download",
+                        "ts", fmt.format(new Date()))) + "\n").getBytes("UTF-8"));
+                o.close();
+                initFirstLineWritten = true;
+            } catch (Throwable t) {
+                // 首行失败=写入链死，打系统日志（Log.e）绝不静默
+                android.util.Log.e("BootLogFeed", "init 首行写入失败 sink="
+                        + sinkFile.getAbsolutePath(), t);
+            }
         }
     }
 
@@ -186,10 +202,12 @@ public final class BootLogFeed {
             File sf = sinkFile; // 提到外层：catch 里可引用
             try {
                 if (sf != null) {
-                    java.io.FileOutputStream o = new java.io.FileOutputStream(sf, true);
-                    String rec = Json.write(map("ts", l.ts, "level", l.level, "text", l.text)) + "\n";
-                    o.write(rec.getBytes("UTF-8"));
-                    o.close();
+                    synchronized (WRITE_LOCK) {   // vc92：与 resetSession 清空互斥，绝不半行
+                        java.io.FileOutputStream o = new java.io.FileOutputStream(sf, true);
+                        String rec = Json.write(map("ts", l.ts, "level", l.level, "text", l.text)) + "\n";
+                        o.write(rec.getBytes("UTF-8"));
+                        o.close();
+                    }
                 }
             } catch (Throwable dt) {
                 android.util.Log.e("BootLogFeed", "jsonl 写失败（内存流不受影响）sink="
@@ -285,15 +303,6 @@ public final class BootLogFeed {
         }
     }
 
-    /** 全量快照（渲染行）。 */
-    public static List<String> snapshot() {
-        synchronized (LOCK) {
-            List<String> out = new ArrayList<>(LINES.size());
-            for (Line l : LINES) out.add(l.render());
-            return out;
-        }
-    }
-
     /** 结构化快照（RAW 分色用）。 */
     public static java.util.List<Line> snapshotLines() {
         synchronized (LOCK) {
@@ -315,6 +324,53 @@ public final class BootLogFeed {
         }
     }
 
+    // ===== vc92：拉起/修复链起点整文件清空重写（李浩 12-16 定，替代 vc91 另建目录方案）=====
+    // 清空点定在拉起/修复链起点（doRelaunch / EngineManager.start 全量链开头），
+    // 选链上最早、且此刻确认无并发写者的那一点。清空=truncate 重开写模式（0 长度），
+    // 不走 append；清空本身写一行 "cleared" 标记（人知道这是新的一轮）。
+    // 清空前上一轮若在写：WRITE_LOCK 互斥——要么等写完、要么截断，绝不出现半个 JSON 行。
+    public static void clearSink(String reason) {
+        File sf = sinkFile;
+        if (sf == null) return;
+        synchronized (WRITE_LOCK) {
+            try {
+                // 3s 去重：doRelaunch 与 EngineManager.start 连环调 resetSession 只真清一次
+                long now = System.currentTimeMillis();
+                if (now - lastTruncateAt < 3000) return;
+                lastTruncateAt = now;
+                java.io.FileOutputStream o = new java.io.FileOutputStream(sf, false); // truncate
+                // vc92：清空标记行用标准 {ts,level,text} 形状（面板 /api/boot_log 与
+                // 内存流同款渲染；时间戳精确到秒，含原因）
+                String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                        .format(new Date());
+                String note = "boot-log cleared at " + ts
+                        + ", reason=" + (reason == null ? "" : reason)
+                        + "（本轮新日志起点，历史已整文件清空）";
+                o.write((Json.write(map("ts", ts, "level", "INFO", "text", note)) + "\n")
+                        .getBytes("UTF-8"));
+                o.close();
+            } catch (Throwable t) {
+                android.util.Log.e("BootLogFeed", "clearSink 失败（不挡拉起链）", t);
+            }
+        }
+    }
+
+    /** 开新一段拉起日志。
+     *  ★vc92（李浩 12-16 定）：清空点=拉起/修复链起点，整文件清空重写（不再 append、
+     *  不轮转归档）。内存视图同步清（保留"本次拉起"阅读焦点）。
+     *  ★旧口径（已作废）：append 式 + "=== session ===" 分隔行，证据链保留。
+     *  现按李浩"每次重启清空重新生成"定案：清空即解决膨胀，不做轮转归档。 */
+    public static void resetSession() {
+        resetSession("resetSession");
+    }
+
+    /** vc92：带原因的 resetSession（清空点留痕）。 */
+    public static void resetSession(String reason) {
+        synchronized (LOCK) { LINES.clear(); }
+        lastEventAt = 0;
+        clearSink(reason == null ? "resetSession" : reason);
+    }
+
     /** 引擎 boot 真日志尾部 20 行流入（raw 级混排）。 */
     public static void feedFromEngineLog(Context ctx) {
         try {
@@ -334,24 +390,6 @@ public final class BootLogFeed {
                 String t = lines[i].trim();
                 if (!t.isEmpty()) raw(t);
             }
-        } catch (Exception ignore) {}
-    }
-
-    /** 开新一段拉起日志。
-     *  r7 取证纪律（lead 裁决 12-01 深夜）：**日志重置一律追加式**——内存视图可清（保
-     *  "本次拉起"阅读焦点），磁盘 sink 不再 delete/截断，改写 "=== session <ts> ==="
-     *  分隔行。证据链是预发线的命根：22:51 换代链证据全毁于旧版这一刀，永不重犯。 */
-    public static void resetSession() {
-        synchronized (LOCK) { LINES.clear(); }
-        lastEventAt = 0;
-        try {
-            if (sinkFile != null) {
-                String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
-                java.io.FileOutputStream fo = new java.io.FileOutputStream(sinkFile, true); // append=true
-                fo.write(("\n=== session " + ts + " ===\n").getBytes("UTF-8"));
-                fo.close();
-            }
-            init(null);
         } catch (Exception ignore) {}
     }
 

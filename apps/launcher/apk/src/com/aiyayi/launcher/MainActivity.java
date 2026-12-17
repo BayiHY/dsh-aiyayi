@@ -30,7 +30,7 @@ public class MainActivity extends Activity {
     static final String BASE_PACK_DIR = "/sdcard/aiyayi/base";
     // vc42 ④（李浩拍板：APP 全面切断 308x 兜底）：面板地址=自家 3091（旧世界 3081 只在
     // Chrome；APP 壳可达页面零 308x 引用）。
-    private static final String PANEL_PREFERRED_PORT = String.valueOf(PortRegistry.SELF_PANEL_FALLBACK);   // selftest 变体（统一口径）
+    private static final String PANEL_PREFERRED_PORT = String.valueOf(PortRegistry.SELF_PANEL_FALLBACK);   // 生产壳 panel 变体（统一口径）
     // 面板端口动态化适配：先试首选 3091，失败读 panel-port.json 拿实际端口（launcher 随机回退时写入）。
     private static String panelUrl() {
         // v0.5.1 修（诊断 §3①）：launcher 重启竞态窗口读不到 panel-port.json——原实现
@@ -452,15 +452,51 @@ public class MainActivity extends Activity {
                         // vc53 c)：接管路径挂看门狗——APP 重启+引擎接管后，面板 proot 可能是
                         // vc52 冻结案残留的孤儿（startPanel 不会跑=看门狗没挂靠点）。挂上后
                         // 冻结面板（TCP 通但 HTTP 零应答的 lost-wakeup 形态）90s 内被判定重启。
+                        // vc92：冷启动接管加载控制页前再验一次引擎 HTTP——panelProbe 循环
+                        // 最长 12s，期间 3090 可能冻死；HTTP 不活则停拉起页，绝不 loadUrl 控制页
+                        // vc97 修断点（vc96 回归）：引擎 HTTP 不活=引擎没起，此时绝不「停拉起页等死」，
+                        // 必须自动点火——否则引擎永远不会被拉起（vc96 的死锁根：等引擎活但没人启动它）。
+                        // vc101（李浩 12-17）：去掉 15s 短宽限——引擎真活=秒活走接管；引擎 HTTP
+                        // 判死即点火，不再空等十几秒（原 waitEngineHttpGrace 空等既多余又曾卡死不返回）。
+                        if (EngineManager.engineHttpAlive()) {
+                            // 秒活，正常走接管分支
+                        } else {
+                            // 引擎判死：直接自动点火（必须自己拉起，不等宽限）
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                showEngineDown();
+                            } });
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                startEngineFlow();
+                            } });
+                            return;
+                        }
                         PanelWatchdog.notePanelUp(MainActivity.this);
-                        final String u = p91 ? "http://127.0.0.1:3091/"
-                                : "http://127.0.0.1:3090/?token=" + t;
-                        runOnUiThread(new Runnable() {
-                            @Override public void run() { mWebView.loadUrl(u); }
-                        });
+                        // vc98：接管分支也统一走就绪闸——vc97 这里在 3091 判活 12s 全败时
+                        // 直载 3090 token 页，绕过 3091 判活="没起好就窜"的另一处出口。
+                        // 改为 jumpToControlIfReady：双口 HTTP 活才进 3091；未就绪停拉起页轮询；
+                        // 3090 单活而 3091 死也绝不回窜 token 页（继续等控制页起来）。
+                        runOnUiThread(new Runnable() { @Override public void run() {
+                            jumpToControlIfReady(null);
+                        } });
                         return;
                     }
                     return; // 端口活但无 token：交给用户在插页/面板处理，别瞎跳
+                }
+                // vc92：端口活但无 token 的死角——onCreate 尾部会 loadUrl(panelUrl())
+                // 预载控制页；此处引擎 HTTP 若不活则不许预载，改停拉起页。
+                // vc97 修断点（vc96 回归·主死分支）：引擎 HTTP 不活=引擎没起，必须自己点火
+                // （vc96 曾在此空转后 return，点火链被整段跳过=鸡生蛋死锁）。
+                // vc101（李浩 12-17）：去掉 15s 短宽限——引擎 HTTP 判死即点火，不等；
+                // 引擎真活则落到下面既有链（isRunning/案5/autoGo），由 start() 前后的 60s 长宽限兜。
+                if (!EngineManager.engineHttpAlive()) {
+                    if (EngineManager.isRunning()) return; // 正在拉：不打扰
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (!isFinishing()) showEngineDown();
+                    } });
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (!isFinishing()) startEngineFlow();
+                    } });
+                    return;
                 }
                 if (EngineManager.isRunning()) return; // 正在拉：不打扰
                 // ===== 案5②（引擎解耦·启动与引擎脱钩，李浩 07:33 定调）=====
@@ -517,7 +553,9 @@ public class MainActivity extends Activity {
         }, "aiyayi-engine-check").start();
 
         if (savedInstanceState != null) mWebView.restoreState(savedInstanceState);
-        else mWebView.loadUrl(panelUrl());
+        else jumpToControlIfReady(null); // vc98：绝不无条件预载控制页——到点就窜。
+        // 严格绑"控制页真就绪"放行：3090+3091 HTTP 双活才进；未就绪持续停拉起页轮询，
+        // 就绪了自动进。不拉起时不建拉起页（由引擎检查链负责点火，避免抢引擎管理权）。
         handleDeepLinkIntent(getIntent()); // vc54 ①：冷启动带 aiyayi:// 深链（浏览器兜底跳转）
     }
 
@@ -612,7 +650,7 @@ public class MainActivity extends Activity {
             if (manageDialog != null && manageDialog.isShowing()) return; // 已在显：不叠框
             manageDialog = new android.app.AlertDialog.Builder(this)
                     .setTitle("需要「所有文件访问」权限")
-                    .setMessage("娅伊自测需要「所有文件访问」权限：工作区迁移、读原生 /proc、"
+                    .setMessage("娅伊面板需要「所有文件访问」权限：工作区迁移、读原生 /proc、"
                             + "访问 /sdcard 记忆目录都依赖它。点下方按钮去系统设置授权。")
                     .setPositiveButton("去授权", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
@@ -646,7 +684,7 @@ public class MainActivity extends Activity {
         try {
             org.json.JSONObject j = new org.json.JSONObject(new String(
                     java.nio.file.Files.readAllBytes(
-                            new java.io.File("/sdcard/1/dsh/engine-npm-upgrade-selftest.json").toPath()),
+                            new java.io.File("/sdcard/1/dsh/engine-npm-upgrade.json").toPath()),
                     "UTF-8"));
             String ts = j.optString("ts", null);
             return (ts == null || ts.isEmpty()) ? null : ts;
@@ -755,8 +793,9 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() { @Override public void run() {
             if (engineUp()) { // 已活（幂等）：刷新回面板即可
                 EngineLog.append(MainActivity.this, "[engine-start] 深链触发但引擎已活（幂等直回面板）");
+                // vc98：收口到统一就绪闸——3090+3091 双活才进控制页；面板未起则停拉起页等它起。
                 runOnUiThread(new Runnable() { @Override public void run() {
-                    mWebView.loadUrl(panelUrl());
+                    jumpToControlIfReady(Boolean.TRUE);
                 } });
                 return;
             }
@@ -1132,7 +1171,7 @@ public class MainActivity extends Activity {
                 o.put("ts", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
                         .format(new java.util.Date()));
             } catch (Exception ignore) {}
-            writeLedger(ctx, "env-version-selftest.json", o);
+            writeLedger(ctx, "env-version.json", o);
         }
 
         /** 上游口径账本（env-upgrade.json：换代执行后写，upstream_* 字段）。 */
@@ -1144,7 +1183,7 @@ public class MainActivity extends Activity {
                 o.put("ts", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
                         .format(new java.util.Date()));
             } catch (Exception ignore) {}
-            writeLedger(ctx, "env-upgrade-selftest.json", o);
+            writeLedger(ctx, "env-upgrade.json", o);
         }
 
         private static void writeLedger(android.content.Context ctx, String name, org.json.JSONObject o) {
@@ -1267,16 +1306,21 @@ public class MainActivity extends Activity {
         page.addView(title);
 
         TextView msg = new TextView(this);
-        msg.setText("正在自动进入（vc69 启动改制：环境未运行，正在替你拉起，约 30-60 秒）。\n若下方报错再点「环境修复」；运行时已就位（流量 0）。");
+        msg.setText("正在自动进入（环境未运行时会自动替你拉起，约 30-60 秒）。请稍候，无需操作。"); // vc96：去「点修复环境」引导（李浩 12-16：开 APP 全自动，不甩给用户）
         msg.setTextColor(Color.parseColor("#AAAAAA"));
         msg.setTextSize(13);
         msg.setGravity(android.view.Gravity.CENTER);
         msg.setPadding(0, dp(10), 0, dp(16));
         page.addView(msg);
 
+        // vc96（李浩 12-16）：去掉「修复环境」按钮——开 APP 全自动拉起+自动进 DSH，不甩给用户点。
+        // 保留一个 GONE 的占位 Button 作自动点火载体（autoTapRelaunch 按 AUTO_TAP_TAG 命中
+        // performClick），doRelaunch 逻辑零改动。正常态用户看不到任何按钮；真故障时错误行
+        // （realCause）与日志区照常可见。
         final Button go = new Button(this);
-        go.setText("环境修复");   // vc69：失败兜底钮（自动拉失败时才需要手点；正常路径用户见不到）
-        go.setTag(AUTO_TAP_TAG);  // vc70：点火器按 tag 命中（文案解耦——69 回炉案根因）
+        go.setText("重试");
+        go.setTag(AUTO_TAP_TAG);  // vc47：点火器按 tag 命中（文案解耦）
+        go.setVisibility(View.GONE); // vc96：去「修复环境」按钮（正常态隐藏）
         go.setTextColor(Color.WHITE);
         go.setTextSize(15);
         go.setPadding(0, dp(12), 0, dp(12));
@@ -1289,6 +1333,37 @@ public class MainActivity extends Activity {
         st.setGravity(android.view.Gravity.CENTER);
         st.setPadding(0, dp(10), 0, 0);
         page.addView(st);
+        bootStatusView = st; // vc97：登记 st，供 startEngineFlow 解耦取用（不靠按钮/tag）
+
+        // vc98：环境/控制页就绪状态行——李浩"每次开 APP 先进拉起页看控制页起好没"的
+        // 可视化落点。就绪闸 jumpToControlIfReady 每轮刷新本行（启动中…/已就绪）。
+        final TextView ready = new TextView(this);
+        ready.setTextColor(Color.parseColor("#AAAAAA"));
+        ready.setTextSize(13);
+        ready.setGravity(android.view.Gravity.CENTER);
+        ready.setPadding(0, dp(6), 0, 0);
+        ready.setTag(READY_STATUS_TAG);
+        ready.setText("⏳ 正在启动环境，等控制页就绪…");
+        page.addView(ready);
+
+        // ---- vc99：阶段进度清单（计时行下方；每步三态 ⏳待办/▶进行中/✓完成）----
+        // 数据源=BootLogFeed 本轮内存流（resetSession 已在链开头清空，天然只看本轮）；
+        // 渲染走 renderStageProgress()，由 refreshTerminal() 的现有 ticker 驱动，零新线程。
+        // vc100（治「空白」，李浩 12-17）：进页即刻按 STAGE_DEFS 铺 5 行全 ⏳待办（灰）——
+        //   不依赖日志流有内容，绝不出现「有标题没清单」的空白区。此前首次 refreshTerminal
+        //   由 500ms ticker 驱动、且流为空时 renderStageProgress 渲染成空串=大白块。
+        //   另：本 TextView 高度改【显式 WRAP_CONTENT】——vc99 用默认布局在垂直 LinearLayout 里
+        //   有概率被拉伸（android:text 空时占一大块），正是那段空白的物理源之一。
+        final TextView stages = new TextView(this);
+        stages.setTag(STAGE_PROGRESS_TAG);
+        stages.setTypeface(Typeface.MONOSPACE);
+        stages.setTextSize(12);
+        stages.setGravity(android.view.Gravity.START);
+        stages.setPadding(dp(8), dp(6), dp(8), dp(2));
+        stages.setTextColor(Color.parseColor("#AAAAAA"));
+        stages.setText(buildPendingStageText()); // vc100：一进来就 5 行全 ⏳（非空）
+        page.addView(stages, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
         //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
@@ -1343,7 +1418,18 @@ public class MainActivity extends Activity {
                 root.addView(mWebView);
                 root.addView(mErrorView);
                 setContentView(root);
-                mWebView.loadUrl(panelUrl());
+                // vc92：用户点「先回主面板」也过引擎 HTTP 硬闸——HTTP 冻死时绝不允许
+                // 跳控制页（面板 3091 可能活着但引擎死，跳过去是死环境）。不活则留在
+                // 拉起页并 toast 说明。
+                // vc98：改为统一就绪闸——不只探 3090，要求控制页真就绪（3090+3091 HTTP
+                // 双活）才放行；未就绪停拉起页（持续轮询，就绪自动进），绝不回窜。
+                if (!canJumpToPanel()) {
+                    setContentView(page);
+                    refreshTerminal();
+                    toast("引擎 HTTP 未就绪，留在拉起页（不跳控制页）");
+                    return;
+                }
+                jumpToControlIfReady(null);
             }
         });
         page.addView(back);
@@ -1356,21 +1442,21 @@ public class MainActivity extends Activity {
 
     /** v0.5.6 案2：安装后首启自动重拉入口（插页就位后替用户点一次，链路同一份）。 */
     private void autoTapRelaunch() {
-        // 找到插页上的点火钮直接触发（showEngineDown 刚 setContentView，控件已就绪）。
-        // vc70 回炉（李浩 16:42 实测 69 停在修复页案）：按文案"拉起环境"找钮——69 把文案
-        // 改成「环境修复」后此处永远 miss → 自动点火静默失灵。修法=View.setTag(AUTO_TAP_TAG)
-        // 解耦文案（设置钮时打 tag，此处按 tag 命中），文案再改也不伤点火链。
-        try {
-            android.view.ViewGroup content = findViewById(android.R.id.content);
-            android.view.View top = content.getChildAt(0);
-            if (top instanceof LinearLayout) {
-                LinearLayout pg = (LinearLayout) top;
-                for (int i = 0; i < pg.getChildCount(); i++) {
-                    android.view.View c = pg.getChildAt(i);
-                    if (AUTO_TAP_TAG.equals(c.getTag())) { c.performClick(); return; }
-                }
-            }
-        } catch (Exception ignore) {}
+        // vc97（李浩 12-16 解耦令）：启动不再经由任何 UI 按钮 performClick 触发——直接调
+        // 纯逻辑入口 startEngineFlow()。此前「启动钩在按钮可见性/可点击性/文案上」是 vc96
+        // 断链病根（按钮 GONE 后点火哑火）。现在按钮只是另一个调用者，删掉它也照样能启动。
+        startEngineFlow();
+    }
+
+    /** vc97（李浩 12-16）：启动引擎的纯逻辑入口——不依赖任何 View 的 visibility/enabled/text/tag。
+     *  自动点火（autoTapRelaunch）与「重试」按钮都调它；按钮不参与任何流程判断。
+     *  内部从当前 ContentView 顶层取 st（日志区父容器）传给 doRelaunch 刷新用——取不到时传 null
+     *  （doRelaunch 已做 null 安全）。 */
+    private void startEngineFlow() {
+        if (isFinishing()) return;
+        // st（拉起页红字进度行）由 showEngineDown 建页时登记到 bootStatusView，这里直接取；
+        // 取不到（如面板态）就传 null——doRelaunch 内 st/go 均已 null 安全，启动不依赖 UI。
+        doRelaunch(null, bootStatusView);
     }
 
     /** v0.5.6 案4：拉起链逐级状态文案（三行滚动+耗时标注+超时提示），案1 同链统一入口。 */
@@ -1378,29 +1464,125 @@ public class MainActivity extends Activity {
     private TextView bootTerm;          // 终端风日志区
     private android.widget.ScrollView bootTermScroll;
     private TextView bootElapsed;       // v0.5.10：顶部常驻读秒行
+    private TextView bootStatusView;    // vc97：拉起页红字进度行 st（startEngineFlow 取它传给 doRelaunch 刷新用）
     private long relaunchT0 = 0;        // 读秒起点
     private volatile boolean relaunchTickerOn = false;
     // 顺手项（李浩 2026-11-29 拍板）：手点拉起 120s 异常线自动取证，一次拉起最多触发一次
     private static final int FORENSICS_LINE_MS = 120_000;
     private volatile boolean forensicsDone = false;
 
+    // ---- vc96（李浩 12-16）：开 APP 自动拉起自动进 DSH——宽限期等待+重试探活 ----
+    /** 引擎启动窗口宽限期（启动本来要 9-30s，开 APP 瞬间 HTTP 常未就绪，不立即判死）。 */
+    private static final long ENGINE_BOOT_GRACE_MS = 60_000L;
+    /** vc101：开 APP 两处「判死等 15s 再点火」已去掉；本常量仅供 vc98 双活闸就绪后
+     *  进控制页前的引擎 HTTP 复查用（controlReady 已证双活，几乎秒过）。 */
+    private static final long ENGINE_MID_GRACE_MS = 15_000L;
+    /** vc98（李浩 12-17「好了才自动开」）：控制页进入闸的总宽限——3090+3091 HTTP 双活
+     *  才算"控制页真就绪"，双活前持续停拉起页轮询等，绝不提前窜；超本窗仍不活=停错误页。
+     *  只探活等待：绝不 stop/kill/restart 引擎。 */
+    private static final long CONTROL_READY_GRACE_MS = 120_000L;
+    /** vc98：就绪闸轮询单飞标记（防 onCreate 尾 + 引擎检查链 + 启动链多头同时 enterPanel）。 */
+    private static volatile boolean controlPollInFlight = false;
+    /** vc98：拉起页"环境/控制页就绪状态"行（启动中…/已就绪），按 tag 命中防重建后失联。 */
+    private static final String READY_STATUS_TAG = "vc98.readyStatus";
+
+    // ==================== vc99：拉起页"阶段进度清单"（数据源=BootLogFeed 本轮内存流） ====================
+    // 李浩 12-17：拉起页只有干巴巴计时，看不到"进行到哪一步"。新增 5 步三态清单。
+    // 数据源选型：BootLogFeed.snapshotLines()（本轮内存流），不新接 EngineManager 回调——
+    //  ①所有 stage()/ok()/fail() 都汇入 BootLogFeed，关键词齐备，无需新增回调管道；
+    //  ②resetSession("relaunch") 在拉起链开头清空内存流，"只看本轮"天然成立，绝不播种旧 FAIL 行（vc95 教训）；
+    //  ③流内已脱敏（token 前缀打码），无凭据泄漏；
+    //  ④复用现有 refreshTerminal() 500ms ticker 刷新，不开新线程。
+    private static final String STAGE_PROGRESS_TAG = "vc99.stageProgress";
+    // vc102：拉起页「启动日志」标题行 / 计时行 tag——buildTerminalIntoPage 每次进来先按 tag 摘旧实例，
+    // 防页重建路径（守卫只认 bootTermScroll）下 hd/bootElapsed 残留叠层（李浩 12-17 实机症状）。
+    private static final String BOOT_LOG_HEADER_TAG = "vc102.bootLogHeader";
+    private static final String BOOT_ELAPSED_TAG = "vc102.bootElapsed";
+    /** 阶段定义：name=展示名；matchDone=完成判据（BootLogFeed 行 text 含其一即 DONE）；
+     *  matchRun=进行中判据（含其一即 RUN，优先于 pending）。序号对齐 boot-log 实际阶段。 */
+    private static final class StageDef {
+        final String name;
+        final String[] doneKeys;
+        final String[] runKeys;
+        StageDef(String name, String[] doneKeys, String[] runKeys) {
+            this.name = name; this.doneKeys = doneKeys; this.runKeys = runKeys;
+        }
+    }
+    private static final StageDef[] STAGE_DEFS = {
+        new StageDef("清理旧环境", new String[]{"① 前置清扫完成"}, new String[]{"① 前置清扫"}),
+        new StageDef("启动面板（3091）", new String[]{"②b 管理页 3091 已就绪", "[panel] 独立面板 proot 已拉起"},
+                new String[]{"② proot 拉起", "②b 管理页 3091 未起", "[panel] 独立面板 proot"}),
+        new StageDef("获取访问凭证", new String[]{"③ token 捕获完成"}, new String[]{"③ token"}),
+        new StageDef("启动引擎（3090）", new String[]{"④ 引擎 HTTP 探活通过"}, new String[]{"④ 引擎 HTTP 探活失败", "引擎 HTTP 未应答"}),
+        new StageDef("环境就绪", new String[]{"⑤ 引擎就绪"}, new String[]{}),
+    };
+
+    // ==================== vc100：阶段「渐进揭示」状态（治"闪现"） ====================
+    // 方案乙（不动 EngineManager、不加回调管道）：日志链常在数秒内把 5 步一次写完，
+    // 旧 renderStageProgress 一帧读全部 → 5 步瞬间全绿。改为"揭示游标"追随真相：
+    //   真相=按日志判出的连续 DONE 数（stageTrueDone）；显示=stageRevealCount 每 DWELL_MS
+    //   只前进一格（0→5），未揭示的行保持 ⏳，正在揭示的那一行显 ▶。
+    // 复用 refreshTerminal 的 500ms ticker 推进（ticker 在拉起结束后仍续跑到揭示追平），
+    //   zero 新线程、zero 等待轮询引擎。DWELL=420ms → 5 步≈2.1s，人眼可见先后。
+    private int stageRevealCount = 0;      // 已揭示（允许显真实态）的行数，单调不减
+    private int stageTrueDone = 0;         // 本轮由日志判出的连续 DONE 行数（真相进度）
+    private long stageLastAdvanceMs = 0;    // 上次揭示推进时刻（节流锚）
+    private boolean stageChainActive = false; // 本次会话是否真跑了全量拉起链（短路由/已就绪时不加停留）
+    private static final long STAGE_DWELL_MS = 420L; // 每步最小可见间隔（5 步≈2.1s，人眼可辨）
+    private final Handler stageUiHandler = new Handler(Looper.getMainLooper()); // 停留用（纯展示）
+
+    /** vc100：进页即渲染的 5 行全 ⏳待办文案（灰），不依赖日志流——治"空白"。 */
+    private CharSequence buildPendingStageText() {
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+        for (int i = 0; i < STAGE_DEFS.length; i++) {
+            if (i > 0) sb.append("\n");
+            int from = sb.length();
+            sb.append("⏳ ").append(STAGE_DEFS[i].name);
+            sb.setSpan(new android.text.style.ForegroundColorSpan(Color.parseColor("#777777")),
+                    from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return sb;
+    }
+
+    /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
+     *  vc103：直达 ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权弹窗（package: 定向），一键即永久豁免；
+     *  无对应 Activity 时回退列表页 ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS。
+     *  已豁免或拒绝后不再打扰（prefs 记忆）。 */
     private void guideBatteryExemption() {
         try {
             android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
             String pkg = getPackageName();
+            final String pkgF = pkg; // vc103：匿名类捕获用 final
             if (pm != null && pm.isIgnoringBatteryOptimizations(pkg)) return;   // 已豁免
             android.content.SharedPreferences p = getSharedPreferences("test", MODE_PRIVATE);
             if (p.getBoolean("battExemptDeclined", false)) return;              // 拒绝过不再打扰
             new android.app.AlertDialog.Builder(this)
-                    .setTitle("防冻结设置")
-                    .setMessage("环境修复期间需要后台运行不被系统冻结。\n下一步请在系统页允许「娅伊自测」忽略电池优化（一次设置，长期有效）。")
+                    .setTitle("防冻结设置（建议全开）")
+                    .setMessage("启动/修复期间需要后台不被系统冻结，请完成以下几项系统设置：\n"
+                            + "① 自启动授权：允许「娅伊面板」自启动；\n"
+                            + "② 省电策略：设为「无限制」（本弹窗「去设置」即可直达授权）；\n"
+                            + "③ 最近任务下拉加锁：在最近任务列表中下拉本应用卡片加锁，防一键清理。")
                     .setPositiveButton("去设置", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int w) {
+                            // vc103：先试直达授权弹窗（package: 定向），无对应 Activity 回退列表页
+                            boolean jumped = false;
                             try {
-                                startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                                startActivity(new Intent(
+                                        android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        android.net.Uri.parse("package:" + pkgF)));
+                                jumped = true;
                             } catch (Throwable t) {
-                                EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                EngineLog.append(MainActivity.this, "[batt-exempt] 直达授权失败，回退列表页: "
                                         + t.getClass().getSimpleName());
+                            }
+                            if (!jumped) {
+                                try {
+                                    startActivity(new Intent(
+                                            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                                } catch (Throwable t) {
+                                    EngineLog.append(MainActivity.this, "[batt-exempt] 跳转失败: "
+                                            + t.getClass().getSimpleName());
+                                }
                             }
                         }
                     })
@@ -1417,7 +1599,52 @@ public class MainActivity extends Activity {
     }
 
     private void doRelaunch(final Button go, final TextView st) {
-        // vc32 回补：修复语义探活+防冻伞+电池豁免（对齐 selftest vc21/32；端口生产 3090/3091）
+        // vc21 ①/vc23 ②：修复语义——先双口探活（3090 引擎 + 3091 面板），环境其实活着
+        //（竞态恢复/误判）就不重跑启动链直接进面板。vc22 后 JS 活了，"活"的口径必须
+        // 两个口都通——只查 3090 会漏"引擎活但面板死"的半死形态（vc19/20 两病形态）。
+        boolean engUp = engineUp();
+        boolean panUp = panelProbe();
+        // vc91：按钮执行时把判活结果+走哪条链写进日志区（用户一眼看出按钮有没有真在修）
+        EngineLog.append(this, "[relaunch] 修复探活: engine3090(HTTP)=" + engUp + " panel3091(HTTP)=" + panUp);
+        BootLogFeed.log("INFO", "[relaunch] 判活：引擎3090(HTTP)=" + (engUp ? "活" : "死")
+                + " / 面板3091(HTTP)=" + (panUp ? "活" : "死"));
+        if (engUp && panUp) {
+            // vc91：双 HTTP 探皆活才走「直接进面板」短路——TCP 假活（LISTEN 在但 HTTP 冻死）
+            // 已被面板探/引擎探挡在门外，不会硬跳控制页。
+            BootLogFeed.ok("[relaunch] 双口 HTTP 均活——直接进面板（不重跑链）");
+            toast("环境已在运行，直接进面板");
+            switchToPanelAfterBoot(go);
+            return;
+        }
+        if (engUp && !panUp) {
+            // 引擎活、面板死：不重跑引擎启动链（免 30-60s），只重铺+重启面板（startPanel
+            // 全链含孤儿清场+部署件重写——幂等，vc53 c 注释坐实）。
+            BootLogFeed.stage("[relaunch] 引擎 3090 HTTP 活、面板 3091 HTTP 死——走「面板单修」链（startPanel 全链）");
+            toast("引擎在跑，修复面板中…");
+            new Thread(new Runnable() { @Override public void run() {
+                try {
+                    boolean ok = EngineManager.startPanelForWatchdog(MainActivity.this,
+                            EngineManager.rootfsDir(MainActivity.this));
+                    EngineLog.append(MainActivity.this, "[relaunch] 面板单修: " + (ok ? "ok" : "fail"));
+                    final boolean fok = ok;
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        if (fok) switchToPanelAfterBoot(go);
+                        else { toast("面板修复未就绪，稍后重试"); if (go != null) go.setEnabled(true); }
+                    } });
+                } catch (final Exception e) {
+                    EngineLog.append(MainActivity.this, "[relaunch] 面板单修 FAILED: " + e.getMessage());
+                    runOnUiThread(new Runnable() { @Override public void run() {
+                        toast("面板修复失败：" + e.getMessage());
+                        if (go != null) go.setEnabled(true);
+                    } });
+                }
+            } }, "aiyayi-panel-fix").start();
+            return;
+        }
+        EngineLog.append(this, "[relaunch] 引擎未活（HTTP 无应答），走全量修复链（清孤儿+重铺 assets+重拉+announce）");
+        BootLogFeed.fail("[relaunch] 引擎 3090 HTTP 无应答（" + (panUp ? "面板活但引擎冻死/未起" : "引擎面板皆死")
+                + "）——走全量重拉链：清孤儿 proot → 重拉引擎 → 捕获 token → announce 重报账本");
+        // vc21 ②：启动期防冻结 FGS——修复/拉起链全程顶伞，双探活通过自收（180s 兜底）
         try {
             Intent fgs = new Intent(this, BootGuardService.class);
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(fgs);
@@ -1425,15 +1652,22 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             EngineLog.append(this, "[bootguard] 点火失败(不挡修复链): " + t.getClass().getSimpleName());
         }
-        guideBatteryExemption();
-        go.setEnabled(false);
-        st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
-        BootLogFeed.resetSession();
-        BootLogFeed.stage("拉起流程开始（用户点击「拉起环境」）");
+        guideBatteryExemption();   // vc21 ②：HyperOS 冻结豁免引导（一次即可）
+        if (go != null) go.setEnabled(false); // vc97：go 可空（自动点火无按钮），null 安全
+        if (st != null) st.setVisibility(View.GONE); // 轮播文案退役：终端日志区接管
+        // vc92：清空点=全量修复链起点（链上最早、确认无并发写者）；resetSession 内部
+        // 走 write lock 整文件 truncate（不产生半行）+ 写 "cleared" 标记；3s 去重。
+        BootLogFeed.resetSession("relaunch");
+        BootLogFeed.stage("拉起流程开始（自动拉起，无需操作）");
         BootLogFeed.feedFromEngineLog(this); // 上一段真日志尾部 20 行打底
-        buildTerminalIntoPage((LinearLayout) st.getParent());
+        buildTerminalIntoPage(st != null ? (LinearLayout) st.getParent() : null);
         relaunchT0 = System.currentTimeMillis();
         relaunchTickerOn = true;
+        // vc100：本次会话真的跑了全量拉起链——揭示完成后加"正在进入控制页…"停留
+        stageChainActive = true;
+        stageRevealCount = 0;
+        stageTrueDone = 0;
+        stageLastAdvanceMs = 0;
         forensicsDone = false; // 每次拉起重置（一次拉起最多取证一次）
         final Runnable ticker = new Runnable() {
             @Override public void run() {
@@ -1470,7 +1704,8 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    BootLogFeed.openDeathCauseCatch(); // vc84 ④：开死亡证据捕获窗（本轮专属）
+                    BootLogFeed.openDeathCauseCatch(); // vc84 ④：开死亡证据捕获窗（本轮专属；生产壳 L1473 同款）
+                    markEngineLaunchStart(); // vc97：以本次拉起尝试为锚（宽限计时不被重入重置）
                     EngineManager.start(MainActivity.this,
                             EngineManager.rootfsDir(MainActivity.this), getFilesDir());
                     EngineLog.append(MainActivity.this, "relaunch ok (engine-down page)");
@@ -1492,7 +1727,7 @@ public class MainActivity extends Activity {
                     if (EngineEnsure.versionGateHealEligible(deathText)) {
                         runOnUiThread(new Runnable() { @Override public void run() {
                             refreshTerminal();
-                            View pg2 = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            View pg2 = st != null && st.getParent() instanceof View ? (View) st.getParent() : null;
                             TextView rc2 = findRealCauseView(pg2);
                             if (rc2 != null) {
                                 rc2.setText("版本闸拦截（插件与引擎代次错位）——自动定版对齐中（案4，"
@@ -1507,8 +1742,8 @@ public class MainActivity extends Activity {
                         @Override public void run() {
                             refreshTerminal(); // 失败行已由 fail() 写入流（红色置顶复述）
                             // vc84 ④：真实死因行上屏（exitCode+引擎最后一行错误）——
-                            // 替代"笼统 adb 文案"（K20 误导案：真死因=llm 版本闸，APP 却引导用户查 adb）
-                            View pg = st.getParent() instanceof View ? (View) st.getParent() : null;
+                            // 替代"笼统 adb 文案"（生产壳 L1510-1527 同款移植）
+                            View pg = st != null && st.getParent() instanceof View ? (View) st.getParent() : null;
                             TextView rc = findRealCauseView(pg);
                             if (rc != null) {
                                 String msg = e.getMessage() == null ? "" : e.getMessage();
@@ -1520,7 +1755,7 @@ public class MainActivity extends Activity {
                                     rc.setVisibility(View.VISIBLE);
                                 }
                             }
-                            go.setEnabled(true);
+                            if (go != null) go.setEnabled(true);
                         }
                     });
                 }
@@ -1679,8 +1914,35 @@ public class MainActivity extends Activity {
 
     /** v0.5.7：把终端风日志区插进插页（st 位置），深底/等宽/绿字，可上滑自动滚底。 */
     private void buildTerminalIntoPage(LinearLayout page) {
-        if (bootTerm != null && bootTerm.getParent() != null) return; // 已在
+        if (page == null) { // vc97：自动点火无拉起页 st 时，取当前 ContentView 顶层兜底
+            android.view.View tv = ((android.view.ViewGroup)
+                    findViewById(android.R.id.content)).getChildAt(0);
+            page = (tv instanceof LinearLayout) ? (LinearLayout) tv : null;
+        }
+        if (page == null) return; // 无可挂载容器：不建终端区，启动链本身不依赖它
+        // vc100：孤儿守卫——bootTerm 还挂在旧插页上（页重建时旧页被摘下但视图对象仍抱引用）
+        // 时先从旧父摘下，否则下面「已在」早退会把新页留在无日志区状态=「启动日志中途消失」
+        // 的根因（vc99 实机：就绪路径重建页后标题/日志区双双蒸发）。
+        // vc102：判据改判 bootTermScroll（bootTerm 恒挂在 ScrollView 下，判 bootTerm.getParent() 永不为 page
+        // = 早退从不生效、每调一次叠一层标题/计时行）。ScrollView 直接挂在 page 上，才是"页已在位"的真判据。
+        if (bootTermScroll != null && bootTermScroll.getParent() != null) {
+            if (bootTermScroll.getParent() == page) return; // 已在当前页 → 早退，杜绝重复叠层
+            // 仍挂在【旧页】（页重建时旧页被摘下但视图对象仍抱引用）→ 从旧父摘掉再重建，
+            // 否则早退会把新页留在"无日志区"状态 = 「启动日志中途消失」的根因。
+            if (bootTermScroll.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) bootTermScroll.getParent()).removeView(bootTermScroll);
+            }
+        }
+        // vc102：标题行/计时行无"父级判据"可用，按 tag 找旧实例摘掉（同 ready/stages 的 tag 命中范式），
+        // 覆盖旧页重建路径的残留。
+        for (String t : new String[]{BOOT_LOG_HEADER_TAG, BOOT_ELAPSED_TAG}) {
+            View old = findByTag(page, t);
+            if (old != null && old.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) old.getParent()).removeView(old);
+            }
+        }
         bootElapsed = new TextView(this);
+        bootElapsed.setTag(BOOT_ELAPSED_TAG);
         bootElapsed.setTypeface(android.graphics.Typeface.MONOSPACE);
         bootElapsed.setTextSize(11);
         bootElapsed.setTextColor(Color.parseColor("#7FE39B")); // 淡绿（淡色系）
@@ -1691,6 +1953,23 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         ep.bottomMargin = 0;
         page.addView(bootElapsed, page.getChildCount() - 1, ep); // 终端区上方
+        // vc100：先建「启动日志」标题行再建绿框——旧实现标题插 index4、绿框插 index3，
+        // 标题落到绿框【下方】（vc99 实机「启动日志」标题位置怪异的根因之一）。
+        LinearLayout hd = new LinearLayout(this);
+        hd.setTag(BOOT_LOG_HEADER_TAG); // vc102：按 tag 摘旧实例防叠层
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView hl = new TextView(this);
+        hl.setText("启动日志");
+        hl.setTextColor(Color.parseColor("#7FE39B"));
+        hl.setTextSize(12);
+        hl.setTypeface(Typeface.DEFAULT_BOLD);
+        hl.setPadding(dp(2), dp(4), dp(4), dp(2));
+        hd.addView(hl);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hlp.bottomMargin = dp(2);
+        page.addView(hd, page.getChildCount() - 1, hlp); // 终端区标题（绿框上方）
         bootTermScroll = new android.widget.ScrollView(this);
         bootTermScroll.setVerticalScrollBarEnabled(true);
         bootTerm = new TextView(this);
@@ -1700,16 +1979,20 @@ public class MainActivity extends Activity {
         bootTerm.setBackgroundColor(Color.parseColor("#0A0F0A"));
         int p = dp(8);
         bootTerm.setPadding(p, p, p, p);
+        // vc100：空态占位——绿框绝不裸空（李浩"空白段"观感的另一半来源）
+        bootTerm.setText("（等待启动事件…）");
         bootTermScroll.addView(bootTerm);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(180));
         lp.topMargin = dp(8);
-        page.addView(bootTermScroll, 3, lp); // 插在状态行原位置附近（go 之后）
+        page.addView(bootTermScroll, page.getChildCount() - 1, lp); // 绿框（标题下方、回主页按钮上方）
         refreshTerminal();
     }
 
     /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
     private void refreshTerminal() {
+        // vc99：阶段进度清单同批刷新（复用本 ticker，零新线程）
+        renderStageProgress();
         if (bootTerm == null) return;
         // v0.5.15 修【李浩目击颜色漂移】：旧实现用 plain.indexOf("\n", idx) 搜行界——
         // 行 text 内部含换行（pty 多行拼接必然出现）时一个逻辑行吃多个物理 \n，
@@ -1776,6 +2059,118 @@ public class MainActivity extends Activity {
         bootTermScroll.post(new Runnable() {
             @Override public void run() { bootTermScroll.fullScroll(android.view.View.FOCUS_DOWN); }
         });
+    }
+
+    /** vc99/vc100：阶段进度清单渲染（李浩 12-17"拉起页要有阶段进度"）。
+     *  vc100 改"渐进揭示"（治"闪现"）：先按日志判真相（连续 DONE 数），再让显示游标
+     *  stageRevealCount 每 STAGE_DWELL_MS 只前进一格，未揭示的行保持 ⏳，正在揭示那行显 ▶。
+     *  三态：✓完成（淡绿）/ ▶进行中（亮黄加粗）/ ⏳待办（灰）；真失败才对最深行标红（vc95 口径）。
+     *  由 refreshTerminal() 现有 ticker 驱动（每 500ms），零新线程；拉起页不在位时零动作。
+     *  "只看本轮"天然成立：resetSession("relaunch") 在链开头清空内存流，快照里没有旧轮行。 */
+    private void renderStageProgress() {
+        View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+        if (!(top instanceof android.view.ViewGroup)) return;
+        View v = findByTag((android.view.ViewGroup) top, STAGE_PROGRESS_TAG);
+        if (!(v instanceof TextView)) return;
+        java.util.List<BootLogFeed.Line> lines = BootLogFeed.snapshotLines();
+        // ---- 先按日志判"真相态"：done 命中即 DONE（不降级）；run 命中且前一步已完成即 RUN。
+        int[] truth = new int[STAGE_DEFS.length]; // 0=pending 1=run 2=done
+        int deepestRun = -1;
+        for (int i = 0; i < STAGE_DEFS.length; i++) {
+            StageDef d = STAGE_DEFS[i];
+            boolean done = false, run = false;
+            for (BootLogFeed.Line l : lines) {
+                String t = l.text == null ? "" : l.text;
+                if (!done && containsAny(t, d.doneKeys)) done = true;
+                if (!run && containsAny(t, d.runKeys)) run = true;
+            }
+            if (done) { truth[i] = 2; deepestRun = i; }
+            else if (run && (i == 0 || truth[i - 1] == 2)) { truth[i] = 1; deepestRun = i; }
+        }
+        // 真失败：本轮流出现"拉起失败"→最深已 RUN 行标失败（其余不动），并立即揭示到底。
+        boolean failed = false;
+        for (BootLogFeed.Line l : lines) {
+            if (l.text != null && l.text.contains("拉起失败")) failed = true;
+        }
+        // 连续 DONE 前缀长度=真相完成进度
+        int trueDone = 0;
+        for (int k = 0; k < truth.length; k++) { if (truth[k] == 2) trueDone = k + 1; else break; }
+        stageTrueDone = trueDone;
+        // ---- 显示游标推进（节流）：每次 tick 最多前进一格，且不超过真相完成数（失败时直接追平）。
+        long now = System.currentTimeMillis();
+        if (failed) {
+            stageRevealCount = STAGE_DEFS.length; // 失败：一次揭示到最深（失败行红），不拖节奏
+            stageLastAdvanceMs = now;
+        } else if (stageRevealCount < trueDone
+                && (stageLastAdvanceMs == 0 || now - stageLastAdvanceMs >= STAGE_DWELL_MS)) {
+            stageRevealCount = Math.min(stageRevealCount + 1, trueDone);
+            stageLastAdvanceMs = now;
+        }
+        // ---- 逐行渲染：row < revealCount 显真相；row == revealCount（下一条待揭示）显"进行中"；其余 ⏳
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+        int doneCnt = 0;
+        for (int i = 0; i < STAGE_DEFS.length; i++) {
+            if (i > 0) sb.append("\n");
+            int disp; // 该行显示态 0/1/2/3
+            if (failed && i == deepestRun && deepestRun >= 0) {
+                disp = 3; // 失败行红
+            } else if (i < stageRevealCount) {
+                disp = truth[i]; // 已揭示：真态（done=2 / run=1）
+            } else if (i == stageRevealCount && stageRevealCount < STAGE_DEFS.length) {
+                // 下一条即将/正在揭示：显 ▶ 进行中（黄），让人看到"正在做这一步"
+                disp = 1;
+            } else {
+                disp = 0; // 待办 ⏳
+            }
+            String head; int color;
+            switch (disp) {
+                case 2:  head = "✓ "; color = Color.parseColor("#7FE39B"); doneCnt++; break; // 完成=淡绿
+                case 1:  head = "▶ "; color = Color.parseColor("#E8B84C"); break;            // 进行中=亮黄
+                case 3:  head = "✗ "; color = Color.parseColor("#FF5C5C"); break;            // 真失败=红
+                default: head = "⏳ "; color = Color.parseColor("#777777"); break;            // 待办=灰
+            }
+            String line = head + STAGE_DEFS[i].name;
+            if (disp == 3) line += "（失败，详情见日志）";
+            int from = sb.length();
+            sb.append(line);
+            sb.setSpan(new android.text.style.ForegroundColorSpan(color), from, sb.length(),
+                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (disp == 1) sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+                    from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        // 全完成（揭示追平全部真实 DONE）：尾部追加就绪标记（淡绿），与 ready 状态行呼应
+        if (doneCnt == STAGE_DEFS.length) {
+            sb.append("\n");
+            int from = sb.length();
+            sb.append("✓ 环境就绪，正在进入控制页…");
+            sb.setSpan(new android.text.style.ForegroundColorSpan(Color.parseColor("#7FE39B")),
+                    from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        ((TextView) v).setText(sb);
+        // vc100：拉起链已结束（relaunchTickerOn=false）但揭示还没追平真相 → 续跑 ticker 到追平，
+        //   让最后几步也能逐个可见地亮起来（不是"链结束即定格"）。纯 UI 重绘，不涉引擎。
+        if (!relaunchTickerOn && !failed && stageRevealCount < stageTrueDone
+                && bootTerm != null && !isFinishing()) {
+            bootTerm.removeCallbacks(stageRevealTick);
+            bootTerm.postDelayed(stageRevealTick, STAGE_DWELL_MS);
+        }
+    }
+
+    /** vc100：链已结束但揭示未追平时，靠它续跑一次重绘（只调 refreshTerminal 推进游标）。 */
+    private final Runnable stageRevealTick = new Runnable() {
+        @Override public void run() {
+            if (isFinishing()) return;
+            refreshTerminal();
+        }
+    };
+
+    /** vc99：text 是否含 keys 任一子串（空 keys=永不命中）。 */
+    private static boolean containsAny(String text, String[] keys) {
+        if (keys == null) return false;
+        for (String k : keys) {
+            if (k != null && !k.isEmpty() && text.contains(k)) return true;
+        }
+        return false;
     }
 
     /** 自举引导页（v0.5.0）：检测 DSH-Go → 展示状态 → 用户主动点「拉起环境」才开跑（绝不静默自动）。 */
@@ -2716,8 +3111,14 @@ public class MainActivity extends Activity {
             }
             final boolean fup = up;
             runOnUiThread(new Runnable() { @Override public void run() {
-                if (fup) enterPanel("http://127.0.0.1:3091/", true);
-                else showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3091 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+                // vc92：重试管理页判活成功进面板前也过引擎 HTTP 硬闸——3090 冻死时
+                // 面板 3091 活着也没用，跳过去是死环境，停在插页让用户修复。
+                // vc98：收口到统一就绪闸（3090+3091 双活才进，未就绪停拉起页）。
+                if (fup) {
+                    jumpToControlIfReady(Boolean.TRUE);
+                } else {
+                    showPanelFail(go, "重试仍失败：TCP 127.0.0.1:3091 不通（管理页 python 进程未存活，取证见 ⑥ 通道）");
+                }
             } });
         } }, "aiyayi-panel-retry").start();
     }
@@ -2864,46 +3265,264 @@ public class MainActivity extends Activity {
         BootLogFeed.ok("引擎已就绪（3090），「进入 DSH」不受影响——管理页问题单独修，不挡用");
     }
 
-    void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调（原 private）
-        // v0.5.5 案1 同修：安全换层（WebView 可能挂在插页/旧层下，先摘后挂）
-        // vc42 状态机重排（李浩拍板）：判活中=插页"拉起中（已用时 Ns）"；60s 失败=停插页
-        // 红字+重试钮（不静默回落——原回落 3090 方案作废）；成功=正常跳 3091 控制页。
-        // 引擎与管理页生命周期分开汇报、失败显式化。
-        postBoot("引擎就绪 ✓ 管理页判活中…", 100);
-        new Thread(new Runnable() {
-            @Override public void run() {
-                String t = EngineManager.token();
-                for (int i = 0; i < 10 && (t == null || t.isEmpty()); i++) {
-                    try { Thread.sleep(500); } catch (InterruptedException e) { return; }
-                    t = EngineManager.token();
-                }
-                final String engineUrl = (t == null || t.isEmpty())
-                        ? "http://127.0.0.1:3091/" : "http://127.0.0.1:3090/?token=" + t;
-                boolean p91 = false;
-                long t0 = System.currentTimeMillis();
-                for (int i = 0; i < 40; i++) {   // ≤60s：3091 判活轮询（插页心跳照跳）
-                    if (panelProbe()) { p91 = true; break; }
-                    try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
-                    final long sec = (System.currentTimeMillis() - t0) / 1000;
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        if (bootStatus != null) bootStatus.setText("拉起中…（管理页判活已用时 " + sec + "s）");
-                    } });
-                }
-                if (p91) {
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        enterPanel("http://127.0.0.1:3091/", true);
-                    } });
-                } else {
-                    runOnUiThread(new Runnable() { @Override public void run() {
-                        showPanelFail(go, "TCP 127.0.0.1:3091 不通（60s 判活超时；python 进程未存活——"
-                                + "取证看⑥通道 launcher.out 尾部）");
-                    } });
-                }
-            }
-        }, "aiyayi-engine-load").start();
+    /** vc92 核心闸（vc96 收窄）：引擎 3090 HTTP 真活着才允许跳控制页；未活时只留 INFO 取证行
+     *  （不甩红字/不催修复）——等待与重试统一走 waitEngineHttpGrace 宽限期。 */
+    private static boolean engineHttpAlive() { return EngineManager.engineHttpAlive(); }
+
+    /** vc92：所有"跳控制页"路径的统一收口。★跳转前置硬闸＝3090 引擎 HTTP 真活；
+     *  HTTP 冻死时绝不跳，停在拉起页显示日志+修复按钮（李浩 12-16 实机反馈治本）。
+     *  vc91 只探 3091 面板 HTTP——面板 proot 与引擎独立，3090 冻死但 3091 活时照样硬跳，
+     *  这就是"修复后还是往控制页冲、没机会看日志"的根因。本闸补上引擎侧 HTTP 校验。
+     *  engineHttpAlive 为 static，包内 EngineEnsure 也能直调（见其调用点）。 */
+    static boolean canJumpToPanel() {
+        boolean eng = EngineManager.engineHttpAlive();
+        if (!eng) {
+            // vc96：默认态不再甩「请点修复环境」红字——引擎启动窗口内 HTTP 未就绪是正常现象，
+            // 真正的等待/重试交给 waitEngineHttpGrace；此处只留一条 INFO 取证行（无红字）。
+            BootLogFeed.log("INFO", "[vc97] 引擎 3090 HTTP 暂未就绪（可能在启动窗口内）——重试探活中");
+            try { EngineLog.append(AppCtx.get(), "[vc97] engine 3090 HTTP not alive yet (grace-retry pending)"); }
+            catch (Throwable ignore) {}
+        }
+        return eng;
     }
 
-    /** 3091 自家面板可达性（2s 探测）。 */
+    /** vc96（李浩 12-16）：开 APP 自动拉起自动进 DSH——宽限期等待+重试探活。
+     *  引擎启动本来要 9-30s，硬闸立即判死会甩红字停在拉起页（每次开 APP 都误报）。
+     *  本方法在 {@code graceMs} 内每 2.5s 重试 engineHttpAlive()，任一次活了立即返回 true
+     *  放行进 DSH；全程只写 INFO 进度行、不写 FAIL 红字、不甩「请点修复」。
+     *  ★只探活等待：绝不调用任何 stop/kill/restart 引擎动作（本轮红线）。 */
+    static boolean waitEngineHttpGrace(final long graceMs) {
+        if (EngineManager.engineHttpAlive()) return true;   // 秒活直接过（不刷进度）
+        final long t0 = System.currentTimeMillis();
+        int attempt = 0;
+        while (graceElapsedMs(t0) < graceMs) {
+            if (EngineManager.engineHttpAlive()) return true;
+            attempt++;
+            if (attempt == 1 || attempt % 4 == 0) {   // ≤每 10s 一条 INFO 进度，不刷屏
+                final long sec = graceElapsedMs(t0) / 1000;
+                BootLogFeed.log("INFO", "[vc97] 引擎启动中，等待 HTTP 就绪…（已等待 " + sec + "s / 宽限 "
+                        + (graceMs / 1000) + "s）");
+            }
+            try { Thread.sleep(2500); } catch (InterruptedException e) { return EngineManager.engineHttpAlive(); }
+        }
+        return EngineManager.engineHttpAlive();   // 宽限期最后一探
+    }
+
+    /** vc97：本次拉起尝试的锚点时刻（EngineManager.start 前打点）。宽限期以它为基准计时，
+     *  Activity 重建/onResume 重入/BootLogFeed.init 重入都只续写日志、不重置计时
+     *  （vc96 现场症状：已等待 40s → 重置 0s → 永远走不完、也永不报 FAIL）。 */
+    private static volatile long engineLaunchAnchorMs = 0;
+
+    /** vc97：拉起尝试打点（start 之前调用）。 */
+    static void markEngineLaunchStart() {
+        engineLaunchAnchorMs = System.currentTimeMillis();
+    }
+
+    /** vc97：宽限期计时锚——有拉起锚点就用锚点（本次拉起已过去的时长），否则用本次调用起点。 */
+    private static long graceElapsedMs(long callStartMs) {
+        long anchor = engineLaunchAnchorMs;
+        if (anchor > 0 && anchor <= callStartMs) {
+            long d = System.currentTimeMillis() - anchor;
+            if (d >= 0) return d;   // 以拉起尝试为锚，重入不重置
+        }
+        return System.currentTimeMillis() - callStartMs;
+    }
+
+    /** vc98（李浩 12-17）：原 vc97 的拉起链"等待+判活后进控制页"统一收口到就绪闸。
+     *  历史实现内部已有 3090 引擎 HTTP 硬闸+3091 判活，但入口分散、放行口径不统一
+     *  （onCreate 尾无条件预载、3090 token 页回窜等病根）。现所有"拉起完成"出口一律
+     *  委托 jumpToControlIfReady：双口 HTTP 真活才进 3091，未就绪持续停拉起页轮询，
+     *  好了才自动开。绝不 stop/kill/restart。 */
+    void switchToPanelAfterBoot(final Button go) { // 案5：EngineEnsure 同包调
+        postBoot("引擎就绪 ✓ 控制页判活中…", 100);
+        jumpToControlIfReady(Boolean.TRUE);
+    }
+
+    /** vc92：HTTP 未活时停在拉起页——确保插页在位、日志区可见、修复按钮可用，
+     *  不触发任何自动跳转。若当前不在插页态（如从深链路径进入），补建插页。 */
+    private void stayOnBootPage(Button go, String reason) {
+        relaunchTickerOn = false;   // 取消任何倒计时自动跳（autoTapRelaunch 等的后续心跳）
+        BootLogFeed.fail("[vc98] 停在拉起页：" + reason);
+        View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+        boolean bootPageUp = top instanceof LinearLayout
+                && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;
+        if (!bootPageUp) {
+            showEngineDown();       // 补建拉起页（内含日志区+修复按钮）
+        } else {
+            // 已在拉起页：确保日志区已建、刷新一次、显示原因
+            LinearLayout pg = (LinearLayout) ((android.view.ViewGroup)
+                    findViewById(android.R.id.content)).getChildAt(0);
+            buildTerminalIntoPage(pg);
+            refreshTerminal();
+        }
+        setReadyStatus("✗ 控制页在 " + (CONTROL_READY_GRACE_MS / 1000) + "s 宽限内未就绪（停拉起页，不跳）", "#FF5C5C");
+        toast("引擎 HTTP 未就绪，已停在拉起页（不跳控制页）");
+    }
+
+    // ==================== vc98：控制页就绪闸（李浩 12-17「好了才自动开」） ====================
+    // 改前病根：开 APP 会「一到点/刚拉起完成」就 loadUrl 控制页（onCreate 尾无条件预载 panelUrl、
+    // vc97 在 3091 判活 12s 全败时回窜 3090 token 页），没等控制页真就绪就窜。
+    // vc98 统一收口到本闸：放行硬条件=引擎 3090 HTTP 活 && 面板 3091 HTTP 活（engineHttpAlive
+    // + panelProbe，均 HTTP 真应答非 TCP 假活）；双活前持续停拉起页每 2s 重轮询，就绪了才
+    // enterPanel("http://127.0.0.1:3091/")。超 CONTROL_READY_GRACE_MS 仍不活=停错误页。
+    // 全程只探活等待，绝不 stop/kill/restart 引擎。单飞标记 controlPollInFlight 防多头并发进。
+
+    /** vc98：控制页真就绪判据（3090 引擎 HTTP 活 && 3091 面板 HTTP 活）。 */
+    private static boolean controlReady() {
+        return EngineManager.engineHttpAlive() && panelProbe();
+    }
+
+    /** vc98：拉起页「环境/控制页就绪状态」行文案（按 tag 命中当前页面，重建后也能刷到）。 */
+    private void setReadyStatus(final String text, final String colorHex) {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+            if (!(top instanceof android.view.ViewGroup)) return;
+            View v = findByTag((android.view.ViewGroup) top, READY_STATUS_TAG);
+            if (v instanceof TextView) {
+                try { ((TextView) v).setTextColor(Color.parseColor(colorHex)); } catch (Throwable ignore) {}
+                ((TextView) v).setText(text);
+            }
+        } });
+    }
+
+    /** vc98：统一控制页进入闸——严格"好了才自动开"。
+     *  放行硬条件=控制页真就绪：引擎 3090 HTTP 活 && 面板 3091 HTTP 活（HTTP 真应答，
+     *  非 TCP 假活）。双活前持续停拉起页轮询（每 2s 重探，刷新"启动中…（已等待 Ns）"状态行），
+     *  就绪了才自动 enterPanel("http://127.0.0.1:3091/")；超 CONTROL_READY_GRACE_MS 仍不活=停错误页。
+     *  所有"自动进控制页"出口（onCreate 尾/孤儿接管/拉起链/深链幂等/重试/先回主面板）一律调本方法。
+     *  单飞标记 controlPollInFlight 保证不丢头——已在轮询则本调用只补建拉起页，由同一闸门收口进页。
+     *  只探活等待：绝不 stop/kill/restart 引擎。 */
+    void jumpToControlIfReady(final Boolean ensureBootPage) {
+        if (isFinishing()) return;
+        if (controlReady()) {
+            if (isFinishing()) return;
+            enterPanelDelayedForReveal(); // vc100：全绿后留 1.2s 可见停留再进（纯展示，不碰闸）
+            return;
+        }
+        // 未就绪：无论哪个出口来的，都保证拉起页在位（状态行可见），再由闸门统一等。
+        ensureBootPage();
+        if (controlPollInFlight) return;   // 闸门已在轮询：不重复起，同闸门收口
+        controlPollInFlight = true;
+        setReadyStatus("⏳ 正在启动环境，等控制页就绪…", "#AAAAAA");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    long t0 = System.currentTimeMillis();
+                    int attempt = 0;
+                    while (!isFinishing()) {
+                        if (controlReady()) {
+                            // 就绪：补一次短 token 等待（沿用 vc97 口径，不挡——等待上限 5s）
+                            String tok = EngineManager.token();
+                            for (int i = 0; i < 10 && (tok == null || tok.isEmpty()); i++) {
+                                try { Thread.sleep(500); } catch (InterruptedException e) { break; }
+                                if (isFinishing()) return;
+                                tok = EngineManager.token();
+                            }
+                            if (isFinishing()) return;
+                            final boolean ok = waitEngineHttpGrace(ENGINE_MID_GRACE_MS);
+                            if (!ok) {
+                                runOnUiThread(new Runnable() { @Override public void run() {
+                                    stayOnBootPage(null, "引擎 HTTP 在控制页就绪后复查未活——停在拉起页，不跳控制页");
+                                } });
+                                return;
+                            }
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                if (!isFinishing()) enterPanelDelayedForReveal();
+                            } });
+                            return;
+                        }
+                        long el = System.currentTimeMillis() - t0;
+                        attempt++;
+                        final long sec = el / 1000;
+                        setReadyStatus("⏳ 启动中…等控制页就绪（已等待 " + sec + "s）", "#AAAAAA");
+                        if (attempt == 1 || attempt % 5 == 0) {
+                            BootLogFeed.log("INFO", "[vc98] 控制页未就绪（引擎3090="
+                                    + (EngineManager.engineHttpAlive() ? "活" : "死")
+                                    + " 面板3091=" + (panelProbe() ? "活" : "死") + "），继续等待…（" + sec + "s）");
+                        }
+                        if (el >= CONTROL_READY_GRACE_MS) {
+                            runOnUiThread(new Runnable() { @Override public void run() {
+                                stayOnBootPage(null, "引擎/面板 HTTP 在 " + (CONTROL_READY_GRACE_MS / 1000)
+                                        + "s 宽限内未双双就绪（不跳控制页；本轮不自动重启引擎）");
+                            } });
+                            return;
+                        }
+                        try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+                        if (isFinishing()) return;
+                    }
+                } finally {
+                    controlPollInFlight = false;
+                }
+            }
+        }, "aiyayi-control-ready-gate").start();
+    }
+
+    /** vc100（李浩 12-17）：5 步全绿 → 进控制页之间留 1.2s 可见停留——让李浩看清
+     *  "全绿了/✓ 环境就绪，正在进入控制页…"这个终态，不再一绿就闪进。
+     *  ★纯展示停留：只 Handler.postDelayed 延后进页，不动双活闸判据、不阻塞、不新增长轮询、
+     *  绝不 stop/kill/restart 引擎。短路由/环境本就活着（未跑全量链）时直接进、不加等待。
+     *  全绿揭示未追平时先等揭示追平再留停留，避免"没看清就进"。 */
+    private void enterPanelDelayedForReveal() {
+        if (isFinishing()) return;
+        if (!stageChainActive) { // 没跑全量链（短路由/已就绪）：保持原行为，直接进
+            enterPanel("http://127.0.0.1:3091/", true);
+            return;
+        }
+        // 揭示追赶等待：全绿真相已到位但展示游标未追平时，最多再给 STAGE_DWELL_MS * 步数 的短窗
+        long pending = (long) (STAGE_DEFS.length - stageRevealCount) * STAGE_DWELL_MS;
+        final long delay = Math.max(1200L, Math.min(pending + 1200L, 3200L)); // 1.2s 起，最多 3.2s
+        // 停留期间持续刷新清单（让最后一步也逐个可见地亮起），用一次性 runner 而非新 ticker
+        final Runnable revealRunner = new Runnable() {
+            int ticks = 0;
+            final int maxTicks = (int) (delay / STAGE_DWELL_MS) + 1;
+            @Override public void run() {
+                if (isFinishing()) return;
+                refreshTerminal(); // 推进揭示游标 + 重绘"正在进入控制页…"
+                if (++ticks < maxTicks) {
+                    stageUiHandler.postDelayed(this, STAGE_DWELL_MS);
+                } else {
+                    enterPanel("http://127.0.0.1:3091/", true);
+                }
+            }
+        };
+        stageUiHandler.postDelayed(revealRunner, STAGE_DWELL_MS);
+    }
+
+    /** vc98：确保拉起页在位（bootPage 已在位则只补建日志区；不在位则 showEngineDown 建页）。 */
+    private void ensureBootPage() {
+        runOnUiThread(new Runnable() { @Override public void run() {
+            if (isFinishing()) return;
+            View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+            boolean bootPageUp = top instanceof LinearLayout
+                    && findByTag((android.view.ViewGroup) top, AUTO_TAP_TAG) != null;
+            if (bootPageUp) {
+                LinearLayout pg = (LinearLayout) top;
+                buildTerminalIntoPage(pg);
+                refreshTerminal();
+            } else {
+                showEngineDown();
+            }
+        } });
+    }
+
+    /** 按 tag 深度查找视图（vc92 拉起页形态判定用）。 */
+    private static android.view.View findByTag(android.view.ViewGroup root, Object tag) {
+        if (root == null) return null;
+        for (int i = 0; i < root.getChildCount(); i++) {
+            android.view.View c = root.getChildAt(i);
+            if (tag.equals(c.getTag())) return c;
+            if (c instanceof android.view.ViewGroup) {
+                android.view.View r = findByTag((android.view.ViewGroup) c, tag);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    /** 3091 自家面板可达性（vc91：TCP+HTTP 双探，短超时不卡死）。
+     *  vc91 前=纯 TCP：面板 proot 冻死时 LISTEN 在但 HTTP 零应答，TCP 通=假活，
+     *  修复按钮被假阳性骗成"直接跳控制页"。改=先 TCP connect 短超时，再 HTTP
+     *  GET /api/status 期望 200；任一环节不通即判死，触发重拉链。 */
     private static boolean panelProbe() {
         try {
             java.net.Socket s = new java.net.Socket();
@@ -3078,7 +3697,7 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 全局崩溃兜底：崩溃摘要写 /sdcard/Download/DSH-Go/aiyayi-selftest-crash.log（proot/用户可读），
+     * 全局崩溃兜底：崩溃摘要写 /sdcard/Download/DSH-Go/aiyayi-crash.log（proot/用户可读），
      * 外部存储不可写则退 App filesDir。写完仍走系统默认处理（照常弹窗/崩溃上报）。
      */
     private void installCrashGuard() {
@@ -3100,8 +3719,8 @@ public class MainActivity extends Activity {
                         new java.io.File(android.os.Environment
                                 .getExternalStoragePublicDirectory(
                                     android.os.Environment.DIRECTORY_DOWNLOADS)
-                                + "/DSH-Go/aiyayi-selftest-crash.log"),
-                        new java.io.File(getFilesDir(), "aiyayi-selftest-crash.log"),
+                                + "/DSH-Go/aiyayi-crash.log"),
+                        new java.io.File(getFilesDir(), "aiyayi-crash.log"),
                     };
                     for (java.io.File f : candidates) {
                         try {
@@ -3372,7 +3991,7 @@ public class MainActivity extends Activity {
                         // /?token=…（303→种 dsh-auth cookie），300ms 后再开 /（cookie 已在
                         // →200 直出）。用户视角只见最后一屏。无 token URL 直开不走两步。
                         String plain = furl.split("\\?", 2)[0];   // 去 query 的面板首页
-                        if (fcode == 303 && plain.startsWith("http://127.0.0.1:3092")) {
+                        if (fcode == 303 && plain.startsWith("http://127.0.0.1:3090")) {
                             openExternally(MainActivity.this, furl);   // 第一步：种 cookie
                             new Thread(new Runnable() { @Override public void run() {
                                 try { Thread.sleep(300); } catch (InterruptedException ie) { return; }

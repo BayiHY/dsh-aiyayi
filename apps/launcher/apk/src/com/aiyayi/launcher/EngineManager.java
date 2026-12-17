@@ -1,6 +1,8 @@
 package com.aiyayi.launcher;
 
 import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
 
 import org.json.JSONObject;
 
@@ -211,20 +213,29 @@ public final class EngineManager {
         return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    /** vc91：引擎 HTTP 层判活（接管门/重拉判定共用）。任何 HTTP 应答（含 401 门）=活；
+     *  TCP 拒连/HTTP 超时=死。口径对齐 launcher.py _engine_http_alive 与 vc49 ②
+     *  （TCP connect 在挂起态会被内核 backlog 代答=假活）。短超时 connect 1.2s/
+     *  read 1.2s，探活自身不卡死。 */
+    static boolean engineHttpAlive() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + ENGINE_PORT + "/").openConnection();
+            c.setConnectTimeout(1200);
+            c.setReadTimeout(1200);
+            int code = c.getResponseCode();   // 401/200/303/任何应答=HTTP 栈活
+            c.disconnect();
+            return code > 0;
+        } catch (Exception e) { return false; }
+    }
+
     /** v0.5.5：探测式接管（不拉起、不阻塞）——引擎活着且盘里有 token 就恢复内存态。
      *  @return 恢复成功（token 已在手）true；否则 false（未拉起/无盘 token）。 */
     public static synchronized boolean tryOrphanTakeover(Context ctx) {
         if (running && token != null && !token.isEmpty()) return true;
         String saved = prefs(ctx).getString(K_TOKEN, "");
         if (saved.isEmpty()) return false;
-        boolean portUp = false;
-        try {
-            java.net.Socket s = new java.net.Socket();
-            s.connect(new java.net.InetSocketAddress("127.0.0.1", ENGINE_PORT), 1200);
-            s.close();
-            portUp = true;
-        } catch (Exception ignore) {}
-        if (!portUp) return false;
+        if (!engineHttpAlive()) return false;   // vc91：HTTP 冻死=不接管，走重拉链
         token = saved;
         baseUrl = "http://127.0.0.1:" + ENGINE_PORT + "/";
         running = true;
@@ -232,7 +243,18 @@ public final class EngineManager {
         pid = prefs(ctx).getLong(K_PID, -1);
         proc = null;
         EngineLog.append(ctx, "orphan takeover (probe): token restored");
+        // 2026-12-16（agent-5 根因闭环）：还原链重启引擎后 APP 走孤儿接管恢复 token，
+        // 旧链不重发账本→面板账本留旧 token→401 unauthorized。接管成功后立即重发一次。
+        announceRuntimeUrl(ctx);
         return true;
+    }
+
+    /** 2026-12-16（agent-5 根因闭环）：还原/导入链完成后显式重发账本。引擎活着
+     *  （token 在手）→ 直接 announce 刷新面板账本；死了/无 token → 不动（下次
+     *  拉起链 persistToken→announceRuntimeUrl 天然闭环）。消灭"还原重启→下次手动
+     *  拉起之间"面板持旧 token 窗口（unauthorized 根因）。 */
+    public static void refreshAnnounce(Context ctx) {
+        if (running && token != null && !token.isEmpty()) announceRuntimeUrl(ctx);
     }
 
     private static void persistToken(Context ctx) {
@@ -395,6 +417,15 @@ public final class EngineManager {
             if (portUp) EngineLog.append(ctx, "engine alive on " + ENGINE_PORT
                     + " but no saved token; relaunching");
         }
+        // vc103：全覆盖点火——8 个 start() 调用点一次覆盖（原 MainActivity 2 处前台起点火保留=双保险）。
+        // 放这里=只在真要拉起全链时点火（running/孤儿接管已提前 return，无需伞）。
+        // 后台线程 startForegroundService 在 Android 12+ 可能抛 ForegroundServiceStartNotAllowedException
+        // ——try/catch 吞掉不挡主链；BootGuard onStartCommand 立即 startForeground 满足 5s 限制。
+        try {
+            Intent bootGuard = new Intent(ctx, BootGuardService.class);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(bootGuard);
+            else ctx.startService(bootGuard);
+        } catch (Throwable ignore) {}
         BootLogFeed.resetSession();
         BootLogFeed.stage("① 前置清扫（孤儿 proot / 运行时核对）");
         GuestSetup.prepareAll(ctx, rootfs, null);

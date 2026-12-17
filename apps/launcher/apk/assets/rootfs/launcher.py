@@ -759,6 +759,52 @@ def _engine_http_alive(port=SELF_ENGINE_PORT, timeout=2.0, retries=0):
     return False
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """vc94：禁自动重定向的 opener 组件——urllib 默认跟随 3xx Location（且不带
+    cookie），`/?token=T` 首跳 303+set-cookie 正确，但跟随后的裸 `/` 无 cookie
+    撞 401，token 被误判 stale（2026-12-16 vc94 根因）。禁用后只看首跳。
+    redirect_request 返回 None = urllib 不跟随、原响应以 HTTPError 抛出。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _engine_token_probe(url, timeout=4.5):
+    """账本 token 有效性 HTTP 核验（2026-12-16 agent-5 根因配套）：带 token 的 URL
+    真发一次请求看应答——200/3xx=有效；401/403=token 过期（引擎重启后轮换，账本
+    留旧值）；无 HTTP 应答=down（引擎没起来，另走引导）。返回 "ok"|"stale"|"down"。
+    只看状态码不看正文，token 值零落日志。★vc94：禁自动重定向只看首跳——
+    `/?token=T` 首跳 303(种 cookie)/200=token 有效；裸 urlopen 自动跟随 Location
+    再 GET `/`（不带 cookie）撞 401 是 vc93 误判 stale 的真根因（同日实证坐实）。
+    urllib 细节：禁跟随下 303/401/403/500 全以 HTTPError 抛出，判定全走 code。
+    区别于 _tcp_alive/_engine_http_alive：
+    后两者只证"引擎在听"，401 门内 token 是否仍有效管不着——面板"自认知有效
+    实际 401"（unauthorized 进不去 DSH）的根治即在此。
+    ★vc93 治本：超时 2.5s→4.5s 放宽——慢一拍的引擎别被误判成 down（down 会进自动重拉链）。401/stale 与 down 在此严格分流：
+    stale 只代表 token 过期≠引擎死，绝不喂自动重拉。"""
+    import urllib.error
+    op = urllib.request.build_opener(_NoRedirect)
+    try:
+        op.open(url, timeout=timeout)
+        return "ok"
+    except Exception as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (401, 403):
+                return "stale"
+            return "ok"  # 含 303 首跳（种 cookie）在内的一切其它 HTTP 应答=门在听且没拒
+        return "down"
+
+
+def _mask_url_token(url):
+    """vc94 留痕脱敏：把 url 里 `token=<val>` 的 val 打码成前4***后3（≤7 位全 ***），
+    零明文。BootLogFeed.log 侧脱敏闸门兜底，此处先打一道双保险。"""
+    def _sub(m):
+        val = m.group(2)
+        if len(val) <= 7:
+            return m.group(1) + "***"
+        return m.group(1) + val[:4] + "***" + val[-3:]
+    return re.sub(r"([?&]token=)([A-Za-z0-9_.\-]+)", _sub, str(url))
+
+
 # ======================================================================
 # 案W（vc100）StatusOracle：引擎生命周期状态机——单一事实源（第一期 py 后端）
 # 设计稿=workspace/20261214-案W状态机设计稿.md（lead 批准版，范围=引擎生命周期 6 态+ERROR）。
@@ -788,8 +834,10 @@ class _StatusOracle(object):
             self._detail = str(detail)[:200]
 
     def probe(self, retries=0):
-        """唯一探活入口：retries=0 三腿/探死快失败；retries=1 读端口径消抖（案N）。"""
-        return _engine_http_alive(timeout=1.5, retries=retries)
+        """唯一探活入口：retries=0 三腿/探死快失败；retries=1 读端口径消抖（案N）。
+        ★vc93 治本：超时 1.5s→3.0s 放宽（重启负载/慢机窗不够时误判"拉起中"的
+        假阴性根因之一）——读端口径 retries=1 消抖保留，慢一拍不再误判死。"""
+        return _engine_http_alive(timeout=3.0, retries=retries)
 
     def feed(self, event, alive=None, detail=""):
         """唯一写者：transition(event)。事件=start/stop/restart/install/alive/done/timeout。
@@ -1111,7 +1159,7 @@ def api_engine_restart():
     运行中重复触发→ApiError(409, "restart in progress ...")；不排队不重入。
     引擎本来就不在=不拒绝，走"启动"语义（幂等）。"""
     if not SELF_MODE:
-        return {"ok": False, "error": "restart 仅自家环境模式（3091）支持"}
+        return {"ok": False, "error": "restart 仅自家环境模式（%d）支持" % SELF_PANEL_PORT}
     # 幂等保护①：非阻塞抢锁，抢不到=有重启在途（worker 全程持锁）
     if not RESTART_LOCK.acquire(blocking=False):
         cur = dict(RESTART_STATE)
@@ -1701,9 +1749,28 @@ def api_instance_url(target=None):
                 if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
                     break
         if rt and rt.get("alive") and rt.get("running") and rt.get("token"):
+            # ★2026-12-16（agent-5 根因）：账本 token 可能已过期——引擎每次重启都
+            # 轮换 token，账本留旧值时面板"自认知有效"实际 401（进 DSH unauthorized）。
+            # 真发一次带 token 的请求核验：stale=账本过期；down=引擎没应答。
+            _tp = _engine_token_probe(rt["url"])
+            try:
+                _bootlog_line("[vc94][token-probe] branch=default rt_url=%s tp=%s" %
+                              (_mask_url_token(rt.get("url", "")), _tp))
+            except Exception:
+                pass
+            if _tp == "stale":
+                return {"ok": False, "runtime_alive": "stale", "port": rt.get("port", SELF_ENGINE_PORT),
+                        "token_state": "stale", "self_mode": True,
+                        "error": ("账本里的引擎 token 已失效（引擎重启后 token 轮换，账本留的是旧值）"
+                                  "——在 APP 点「拉起环境」让 APP 重新自报门牌，或等还原链完成后自动刷新")}
+            if _tp == "down":
+                return {"ok": False, "runtime_alive": False, "port": rt.get("port", SELF_ENGINE_PORT),
+                        "token_state": "down", "self_mode": True,
+                        "error": "自家引擎 %d 无 HTTP 应答（账本在但引擎没起）——在 APP 点「拉起环境」"
+                                 % SELF_ENGINE_PORT}
             return {"ok": True, "url": rt["url"], "token": rt["token"],
                     "source": "runtime-preferred", "runtime_alive": True,
-                    "port": rt.get("port", 3090)}
+                    "port": rt.get("port", SELF_ENGINE_PORT)}
         if rt is None and _tcp_alive(3090, 1.2):
             # vc40 ①：账本空+引擎端口活=3091 重启后账本丢失（等 APP 重报/用户重拉）
             return {"ok": False, "runtime_alive": "unknown", "port": 3090,
@@ -1726,13 +1793,30 @@ def api_instance_url(target=None):
         _rt = _mig_runtime_url()
         if _rt and _rt.get("token"):
             if _rt.get("alive"):
+                # ★2026-12-16（agent-5 根因）：账本 token 可能已过期（引擎重启轮换，
+                # 账本留旧值→401 unauthorized）。真发一次带 token 请求核验。
+                _tp = _engine_token_probe(_rt["url"])
+                try:
+                    _bootlog_line("[vc94][token-probe] branch=runtime rt_url=%s tp=%s" %
+                                  (_mask_url_token(_rt.get("url", "")), _tp))
+                except Exception:
+                    pass
+                if _tp == "stale":
+                    return {"ok": False, "target": "runtime", "runtime_alive": "stale",
+                            "token_state": "stale", "port": _rt.get("port", SELF_ENGINE_PORT),
+                            "error": ("账本引擎 token 已失效（引擎重启后轮换，账本留旧值）"
+                                      "——在 APP 点「拉起环境」重新自报门牌，或等还原链完成后自动刷新")}
+                if _tp == "down":
+                    return {"ok": False, "target": "runtime", "runtime_alive": False,
+                            "token_state": "down", "port": _rt.get("port", SELF_ENGINE_PORT),
+                            "error": "runtime-url.json 有账本但 %d 无 HTTP 应答（引擎未拉起）——在 APP 点「拉起环境」" % SELF_ENGINE_PORT}
                 return {"ok": True, "target": "runtime",
                         "url": _rt["url"], "token": _rt["token"],
                         "source": "runtime-url", "runtime_alive": True,
-                        "port": _rt.get("port", 3090)}
+                        "port": _rt.get("port", SELF_ENGINE_PORT)}
             return {"ok": False, "target": "runtime", "runtime_alive": False,
-                    "port": _rt.get("port", 3090),
-                    "error": "runtime-url.json 有账本但 3090 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」"}
+                    "port": _rt.get("port", SELF_ENGINE_PORT),
+                    "error": "runtime-url.json 有账本但 %d 无监听（引擎未拉起或已退出）——在 APP 点「拉起环境」" % SELF_ENGINE_PORT}
         # 账本缺失/无 token→先看 3090 实活（vc67 诚实文案：面板重启窗口账本未就绪是
         # 常态真空，如实报"在运行但账本未就绪"，不再误导用户去点「拉起环境」）。
         if _tcp_alive(3090, 1.2):
@@ -2161,8 +2245,11 @@ def api_migrate_status():
 # 原 mig_pack.py（MIG_PACK_SCRIPT 指向 /root/workspace/aiyayi-launcher/
 # tools/mig_pack.py）已不存在，/api/migrate/run 通道废弃不动；本段自带
 # 打包/落位实现，proot 内 panel 直接读写 /sdcard（bind 挂载）。
-# 包含凭据（.credentials.yaml / openai-gateway/api-key）——UI 提示勿外传。
 # 旧包轮换：同日只留最新（后缀 -rN 递增绝不覆盖既有包）。
+# 2026-12-16 范围收窄（李浩口径）：备份/还原只含三样——插件本体(node_modules 实体)、
+# 插件配置、dsh 加载配置(cordis.yml/cordis.patch.yml/package.json)；凭据/运行时件
+# (.credentials.yaml/channel-pack/dumate state/openai-gateway/runtime token)一律不进包、
+# 不还原。治还原覆盖凭据→引擎 token 与面板账本错位→unauthorized。
 # ======================================================================
 
 BK_ROOT = "/sdcard/aiyayi/backup/dsh-config"
@@ -2177,11 +2264,24 @@ BK_APPLY_LOCK = threading.Lock()
 _BK_APPLY_LAST = {"state": None}           # 最近一次还原结果（GET 读取）
 _BK_APPLYING = {"on": False}
 
-_BK_ROOT_MEMBERS = [  # root/ 侧收集白名单（存在的才收；包结构=现役包实勘）
-    "channel-pack", "openai-gateway", "profiles", ".credentials.yaml",
+_BK_ROOT_MEMBERS = [  # root/ 侧收集白名单（三样口径：插件本体+插件配置+dsh 加载配置全在 profiles 树）
+    "profiles",
 ]
-_BK_ROOT_EXCLUDES = {"node_modules", "pnpm-workspace.yaml", "pnpm-lock.yaml.tmp*",
-                     "*.pre-bk-*", "*.tmp"}  # 现场重装原则：node_modules 不进包（pnpm-lock.yaml 照现役包收）
+_BK_ROOT_EXCLUDES = {"pnpm-workspace.yaml.tmp*", "*.pre-bk-*", "*.tmp",
+                     "*.bak-*"}  # 凭据/运行时件由 _bk_is_credential_path 统一挡；node_modules 实体照收(自带完整包跳 pnpm install)
+
+
+def _bk_is_credential_path(rel):
+    """备份/还原共用判据：相对 DSH_HOME 的路径是否命中凭据/运行时敏感件。
+    三样口径之外的凭据一律不进包、不还原（老包含凭据时还原端同样拒收，保现场原样）。
+    命中=顶层目录/文件为凭据正本宿主，或路径内带 credentials 段。"""
+    r = rel.replace("\\", "/").lstrip("./")
+    base = r.split("/")[0]
+    # 只看首段（凭据正本相对 DSH_HOME 恒在顶层）。★不能用 "credentials" in r 子串——
+    # 插件本体里有 node_modules/dsh-aiyayi-model/src/credentials.js 等合法源码文件，
+    # 子串判据会误杀插件本体、破坏三样还原。
+    return base in (".credentials.yaml", "channel-pack", "dumate-provider",
+                    "openai-gateway", "credentials", ".mig-pending")
 # vc66 宽名（2026-12-09 李浩定案：文件名带实例特征段，防不同 DSH 导出重名混淆）：
 # aiyayi-mig-pack-YYYYMMDD-config[-特征[-rN]].tar.gz；特征=panel/selftest（两壳自报）
 # 或 hostname/端口等外部 DSH 自报段；-rN=同日同特征防覆盖递增。
@@ -2235,12 +2335,12 @@ def _bootlog_line(text, level="INFO"):
 
 def _bk_build_config_pack(dest_dir):
     """vc42 备份：把当前 DSH 配置导出成迁移包（结构=现役 20261209 包实勘契约）。
-    返回 (tar 路径, 包内成员数)。"""
+    返回 (tar 路径, 包内成员数, 凭据跳过清单)。2026-12-16 范围收窄：只含三样口径。"""
     home = SELF_HOME
     root_exist = [m for m in _BK_ROOT_MEMBERS
                   if os.path.exists(os.path.join(home, m))]
     if not root_exist:
-        raise ApiError("DSH_HOME 无可备份件（%s 下无 channel-pack/profiles 等）" % home)
+        raise ApiError("DSH_HOME 无可备份件（%s 下无 profiles 等）" % home)
     stamp = time.strftime("%Y%m%d")
     stem = "aiyayi-mig-pack-%s-config-%s" % (stamp, _BK_LABEL)
     # vc80：备份正位目录兜底创建（防只走备份路径不经 run() 初始化的调用）
@@ -2254,19 +2354,38 @@ def _bk_build_config_pack(dest_dir):
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(os.path.join(work, "root"), exist_ok=True)
     members = 0
+    cred_skipped = []
     for m in root_exist:
         srcp = os.path.join(home, m)
         dstp = os.path.join(work, "root", m)
         if os.path.isdir(srcp):
-            shutil.copytree(srcp, dstp,
-                            ignore=shutil.ignore_patterns(
-                                "*.bak-*", "*.pre-hotfix-*", "*.pre-mig-bak-*",
-                                "__pycache__", *_BK_ROOT_EXCLUDES),
-                            symlinks=True)
+            def _bk_ignore(dirname, names):
+                """copytree ignore 回调：目录名与文件全名双口径挡凭据 + 排备份/临时件。"""
+                keep = []
+                for n in names:
+                    full = os.path.normpath(os.path.join(dirname, n))
+                    rel = os.path.relpath(full, srcp)
+                    if os.path.isdir(os.path.join(dirname, n)) and _bk_is_credential_path(rel):
+                        keep.append(n)
+                        continue
+                    if _bk_is_credential_path(rel):
+                        cred_skipped.append(rel)
+                        keep.append(n)
+                        continue
+                    import fnmatch
+                    if n == "__pycache__" or any(
+                            fnmatch.fnmatch(n, pat) for pat in _BK_ROOT_EXCLUDES):
+                        keep.append(n)
+                        continue
+                return set(keep)
+            shutil.copytree(srcp, dstp, ignore=_bk_ignore, symlinks=True)
         else:
+            if _bk_is_credential_path(m):
+                cred_skipped.append(m)
+                continue
             shutil.copy2(srcp, dstp)
         members += 1
-    # README（含凭据提示；包名/日期/机况入文）
+    # README（三样口径，无凭据提示；包名/日期/机况入文）
     try:
         with open("/sdcard/1/dsh/runtime-url.json", "r", encoding="utf-8") as _rf:
             _ru = json.load(_rf)
@@ -2276,7 +2395,8 @@ def _bk_build_config_pack(dest_dir):
     with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as _rm:
         _rm.write(
             "# %s — DSH 配置备份包（面板备份，特征=%s）\n\n"
-            "> ★ 含凭据（.credentials.yaml / openai-gateway/api-key），勿外传此包。\n\n"
+            "> 范围：插件本体（node_modules 实体）+ 插件配置 + dsh 加载配置；"
+            "不含凭据（.credentials.yaml/channel-pack/dumate state），无需外传顾虑。\n\n"
             "- 包日期：%s（面板层制作，引擎运行中未触碰）\n"
             "- 引擎：%s\n"
             "- root/ → $DSH_HOME（%s）；结构=vc42 备份契约（同现役迁移包 root/ 段）。\n\n"
@@ -2293,11 +2413,13 @@ def _bk_build_config_pack(dest_dir):
                 fp = os.path.join(root, f)
                 tf.add(fp, arcname=os.path.relpath(fp, _BK_STAGING))
     shutil.rmtree(work, ignore_errors=True)
-    return dest, members
+    return dest, members, cred_skipped
 
 
 def _bk_list_packs():
-    """列备份包（最新优先）：文件名 + mtime + 字节 + 凭据标记。"""
+    """列备份包（最新优先）：文件名 + mtime + 字节。
+    2026-12-16 范围收窄：三样口径包不含凭据 → has_credentials 恒 False（旧包可能含，
+    实际是否含凭据由还原端 _bk_is_credential_path 拒收双保险兜底）。"""
     out = []
     if not os.path.isdir(BK_ROOT):
         return out
@@ -2312,7 +2434,7 @@ def _bk_list_packs():
         out.append({"name": n, "bytes": st.st_size,
                     "mtime": time.strftime("%Y-%m-%d %H:%M",
                                            time.localtime(st.st_mtime)),
-                    "has_credentials": True})
+                    "has_credentials": False})
     out.sort(key=lambda x: x["name"], reverse=True)
     return out
 
@@ -2356,14 +2478,38 @@ def _bk_verify_pack(tarpath):
     return top
 
 
+def _bk_nm_bundled_complete(nm_members):
+    """还原包内是否自带完整 node_modules 实体（决定是否跳过 pnpm install）。
+
+    nm_members: 包内 root/profiles/web/node_modules/ 下的相对路径集合。
+
+    根因（2026-12-16 现场实证）：还原包含完整 node_modules（dsh-free-model 3.4.4
+    等实体文件）时，旧逻辑无条件落 .mig-pending → 守卫下次拉起跑 pnpm install →
+    ①stdin/网络阻塞卡死（进程活着、3090 LISTEN、HTTP 全 CLOSE_WAIT）；
+    ②按 pnpm-lock.yaml 把 dsh-free-model 3.4.4 打回旧版 3.3.2。
+    此时 install 完全多余且有害——不写标志、跳过 install 才是根治。
+
+    判据（两个判据文件全在才算完整，缺任一即不完整→照旧走 install 自愈）：
+      · dsh-aiyayi/package.json —— 框架核心（软链重放会指回 /sdcard src）；
+      · dsh-free-model/package.json —— 本次事故主角、防被打回的锚点。
+    """
+    return ("dsh-aiyayi/package.json" in nm_members
+            and "dsh-free-model/package.json" in nm_members)
+
+
 def _bk_apply_pack(tarpath):
     """vc42 还原：解包 → root/ 落位 DSH_HOME（逐件备份 .pre-bk-<ts>）→
     软链重放（dsh-aiyayi/dsh-aiyayi-model 指回 /sdcard/1/dsh/src/）→
-    同日旧包轮换。Bash 侧进程跑，需重启引擎才完全生效。"""
+    同日旧包轮换。Bash 侧进程跑，需重启引擎才完全生效。
+    2026-12-16 范围收窄（李浩口径）：只还原三样——插件本体+插件配置+dsh 加载配置。
+    ★ 凭据/运行时件一律不写、不覆盖、不删除（_bk_is_credential_path 命中即拒收，
+    现场凭据保持原样）；旧包含凭据件时同款拒收，绝不倒灌凭据。"""
     top = _bk_verify_pack(tarpath)
     ts = time.strftime("%Y%m%d-%H%M%S")
     bak_log, apply_log, skip_log, err_log = [], [], [], []
     home = SELF_HOME
+    nm_members = set()  # 2026-12-16：记录包内自带 node_modules 的判据文件（skip 依据）
+    cred_rejected = []  # 2026-12-16：包内凭据/运行时件被拒清单（审计可见）
     with tarfile.open(tarpath, "r:gz") as tf:
         for m in tf.getmembers():
             if not m.isfile():
@@ -2371,7 +2517,15 @@ def _bk_apply_pack(tarpath):
             rel = m.name
             if not rel.startswith(top + "/root/"):
                 continue  # README/src 段跳过（src 真仓以 /sdcard 为准）
-            dst = os.path.join(home, rel[len(top + "/root/"):])
+            rel_in_root = rel[len(top + "/root/"):]
+            if _bk_is_credential_path(rel_in_root):
+                cred_rejected.append(rel_in_root)
+                _bk_line("restore REJECT credentials member (keep on-disk): " + rel_in_root)
+                continue
+            _nm_prefix = top + "/root/profiles/web/node_modules/"
+            if rel.startswith(_nm_prefix):
+                nm_members.add(rel[len(_nm_prefix):])
+            dst = os.path.join(home, rel_in_root)
             if dst.endswith("/"):
                 continue
             if not os.path.abspath(dst).startswith(home + os.sep):
@@ -2389,7 +2543,7 @@ def _bk_apply_pack(tarpath):
             with open(dst, "wb") as f:
                 f.write(data)
             os.chmod(dst, m.mode & 0o777 or 0o600)
-            apply_log.append(rel[len(top + "/root/"):])
+            apply_log.append(rel_in_root)
     # 软链重放：pnpm file: 声明要真链（结构=12-09 恢复四步的软链步）
     for link, target in (
             ("dsh-aiyayi", "/sdcard/1/dsh/src/dsh-aiyayi"),
@@ -2408,25 +2562,31 @@ def _bk_apply_pack(tarpath):
         except OSError as exc:
             err_log.append("symlink %s: %s" % (link, exc))
     removed = _bk_rotate(BK_ROOT, os.path.basename(tarpath))
-    # 2026-12-13 自举配套（口径订正：守卫脚本只认 .mig-pending 标志作触发闸，
-    # .mig-guard-status.json 只是执行状态记录——只清 status 守卫不会跑）：
-    # 还原后落 .mig-pending（守卫下次拉起必真跑一次 pnpm install，重铺
-    # node_modules——还原包不含 node_modules，_BK_ROOT_EXCLUDES 排除）+
-    # 清 .mig-guard-status.json（旧状态清场，守卫执行后覆盖写新状态）。
-    # 失败不阻断还原结果，只进 aybk 日志。
-    try:
-        with open(os.path.join(home, ".mig-pending"), "w") as _h:
-            _h.write(str(int(time.time())))
-        _bk_line("restore guard: .mig-pending dropped (守卫将重装依赖)")
-    except OSError as exc:
-        _bk_line("restore guard WARN: .mig-pending 未落地: %s" % exc)
+    # 2026-12-16 还原链死锁根治：包自带完整 node_modules 实体 → 跳过 pnpm install。
+    # 旧逻辑无条件落 .mig-pending（守卫下次拉起跑 pnpm install）；但还原包含完整
+    # node_modules 时 install 既卡死（HTTP CLOSE_WAIT）又按 pnpm-lock 把 dsh-free-model
+    # 3.4.4 打回 3.3.2——完全多余且有害。判据见 _bk_nm_bundled_complete。
+    nm_complete = _bk_nm_bundled_complete(nm_members)
+    if nm_complete:
+        _bk_line("restore guard SKIP: bundled node_modules complete, no .mig-pending "
+                 "(avoid pnpm install deadlock/downgrade)")
+    if not nm_complete:
+        # 包不含完整 node_modules 才落标志，守卫下次拉起真跑一次 pnpm install 重铺依赖。
+        try:
+            with open(os.path.join(home, ".mig-pending"), "w") as _h:
+                _h.write(str(int(time.time())))
+            _bk_line("restore guard: .mig-pending dropped (守卫将重装依赖)")
+        except OSError as exc:
+            _bk_line("restore guard WARN: .mig-pending 未落地: %s" % exc)
     try:
         os.remove(os.path.join(home, ".mig-guard-status.json"))
         _bk_line("restore guard: .mig-guard-status.json cleared")
     except OSError:
         pass
     return {"applied": len(apply_log), "backed_up": len(bak_log),
+            "guard_install_skipped": nm_complete,
             "skipped": len(skip_log), "errors": err_log,
+            "credentials_rejected": cred_rejected,
             "applied_list": apply_log[:12], "backed_up_list": bak_log[:8],
             "rotated_away": removed, "tar": os.path.basename(tarpath)}
 
@@ -2436,13 +2596,18 @@ def _bk_apply_worker(tarpath):
     try:
         r = _bk_apply_pack(tarpath)
         r["ok"] = True
-        r["note"] = ("还原完成，重启引擎后生效（credentials/profiles 已换新）。"
-                     "⚠ 包含凭据，备份目录勿外传。")
+        _ncred = len(r.get("credentials_rejected", []))
+        r["note"] = ("还原完成，重启引擎后生效（profiles 已换新）。"
+                     "三样口径：插件本体+配置+加载配置，不含/不碰凭据。"
+                     + ("包内 %d 个凭据/运行时件已拒收（现场原样保留）。" % _ncred
+                        if _ncred else ""))
         _BK_APPLY_LAST["state"] = r
         _bk_line("restore ok: %s applied=%s rotated=%s"
                  % (r["tar"], r["applied"], len(r["rotated_away"])))
-        _bootlog_line("[mig-restore] 还原完成 %s（%d 件）；重启引擎生效，守卫将重装依赖"
-                      % (r["tar"], r["applied"]))
+        _tail = ("包自带完整 node_modules，已跳过 pnpm install"
+                 if r.get("guard_install_skipped") else "守卫将重装依赖")
+        _bootlog_line("[mig-restore] 还原完成 %s（%d 件）；重启引擎生效，%s"
+                      % (r["tar"], r["applied"], _tail))
     except Exception as exc:
         _BK_APPLY_LAST["state"] = {
             "ok": False, "error": "%s: %s" % (exc.__class__.__name__, exc)[:300],
@@ -2456,13 +2621,15 @@ def _bk_apply_worker(tarpath):
 def _bk_backup_worker():
     _BK_APPLYING["on"] = True
     try:
-        dest, members = _bk_build_config_pack(BK_ROOT)
+        dest, members, cred_skipped = _bk_build_config_pack(BK_ROOT)
         removed = _bk_rotate(BK_ROOT, os.path.basename(dest))
         _BK_APPLY_LAST["state"] = {
             "ok": True, "mode": "backup", "package": os.path.basename(dest),
             "bytes": os.path.getsize(dest), "members": members,
             "rotated_away": removed,
-            "note": ("备份完成：%s（含凭据，勿外传）。同日旧包已轮换 %d 份。"
+            "credentials_skipped": cred_skipped,
+            "note": ("备份完成：%s（三样口径：插件本体+配置+加载配置，不含凭据）。"
+                     "同日旧包已轮换 %d 份。"
                      % (os.path.basename(dest), len(removed)))}
         _bk_line("backup ok: %s (%d members)" % (os.path.basename(dest), members))
     except Exception as exc:

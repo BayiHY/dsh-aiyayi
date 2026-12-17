@@ -102,6 +102,30 @@ public final class MigImporter {
         public String hotfixSha256 = "";       // 本轮落位的 panel/launcher.py sha256（前 64 字符）
         public String triggerSource = "other"; // vc40 A2 触发源留痕：deep-link/UI/boot/other
         public String gateDecision = "";       // vc41：startPanel 闸门判定回填（热修路径时非空）
+        // ---- 2026-12-16 备份还原范围收窄：包内凭据/运行时件被拒清单（不覆盖现场凭据）----
+        public long membersCredRejected;       // 本轮被拒的凭据/运行时件数
+        public String credRejectedDetail = ""; // 被拒清单（前 6 条，供黑匣子）
+    }
+
+    /** 2026-12-16 备份还原范围收窄（李浩口径）：还原只含三样——插件本体+插件配置+dsh
+     *  加载配置。凭据/运行时件一律不还原、不覆盖现场（治还原覆盖凭据→引擎 token 与面板
+     *  账本错位→unauthorized）。判据=相对客位 DSH_HOME 的路径：顶层为凭据正本宿主
+     *  (.credentials.yaml / channel-pack / dumate-provider / openai-gateway / credentials)
+     *  或路径内带 credentials 段，命中即拒收（staging 已解出的也跳过、绝不触发 apply）。
+     *  与 launcher.py 侧 _bk_is_credential_path 同口径双保险（APP 层 + 面板层各一道）。 */
+    static boolean isCredentialPath(String rel) {
+        if (rel == null) return false;
+        String r = rel.replace('\\', '/');
+        while (r.startsWith("./")) r = r.substring(2);
+        if (r.startsWith("dsh-home/")) r = r.substring("dsh-home/".length());
+        int slash = r.indexOf('/');
+        String base = slash < 0 ? r : r.substring(0, slash);
+        // ★只看首段（凭据正本相对 DSH_HOME 恒在顶层）：不能用 contains("credentials")——
+        // 插件本体里 node_modules/dsh-aiyayi-model/src/credentials.js 等是合法源码，
+        // 子串判据会误杀插件本体、破坏三样还原。
+        return base.equals(".credentials.yaml") || base.equals("channel-pack")
+                || base.equals("dumate-provider") || base.equals("openai-gateway")
+                || base.equals("credentials") || base.equals(".mig-pending");
     }
 
     private MigImporter() {}
@@ -372,9 +396,17 @@ public final class MigImporter {
             if (harnessNote != null && errsAll != null) errsAll.add("[harness] " + harnessNote);
 
             java.util.List<String> mtimeLines = new java.util.ArrayList<>();
+            java.util.List<String> credRejectedLines = new java.util.ArrayList<>();
             long ts = System.currentTimeMillis();
             int done = 0;
             for (String name : new java.util.TreeSet<>(expect.keySet())) {
+                // 2026-12-16 范围收窄：凭据/运行时件拒收——解包已在 staging，但绝不落位、
+                // 不覆盖现场凭据（治还原覆盖 .credentials.yaml → token 错位 unauthorized）。
+                if (isCredentialPath(name)) {
+                    r.membersCredRejected++;
+                    if (credRejectedLines.size() < 6) credRejectedLines.add(name);
+                    continue;
+                }
                 JSONObject ef = expect.get(name);
                 File src = new File(staging, name);
                 File dst = mapTarget(filesDir, name);
@@ -446,6 +478,7 @@ public final class MigImporter {
             r.conflictsDetail = join(conflicts);
             r.firstOverwriteDetail = join(firstOver);
             r.errorFiles = join(errs);
+            r.credRejectedDetail = join(credRejectedLines);
 
             // ---- vc36 结果落盘（APP external dir；失败静默不影响导入）----
             // vc40 ④ 对齐：热修标记写盘挪到 writeResultFile 之前——黑匣子必须携带 flag
@@ -529,6 +562,11 @@ public final class MigImporter {
             }
             if (cb != null) cb.on("done", "导入完成", 100);
             r.ok = true;
+            // 2026-12-16（agent-5 根因闭环）：导入完成后若引擎已在运行（token 在手），
+            // 立即重发账本刷新面板 runtime-url——治"还原/导入链自行重启引擎→token 轮换
+            // →账本留旧值→进 DSH unauthorized"。引擎未起则不动（下次拉起链 start 成功
+            // 路径 persistToken→announceRuntimeUrl 天然闭环）。
+            try { EngineManager.refreshAnnounce(ctx); } catch (Throwable ignore) {}
             return r;
         } catch (Exception e) {
             r.error = e.getClass().getSimpleName() + ": " + (e.getMessage() == null ? "" : e.getMessage());
