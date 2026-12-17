@@ -1885,8 +1885,12 @@ public final class EngineManager {
             if (!need) return "已是latest(" + local + ")";
             BootLogFeed.stage("[案G] dsh-aiyayi 落后即升（盘上=" + (local == null ? "缺" : local)
                     + " / latest=" + latest + "）");
+            // vc112：缓存落用户存储 /sdcard/aiyayi/npm-cache/（清数据/重装后仍在，重装不再重下）。
+            // mkdir 用分号不阻断主链；目录首次用前确保存在（npm 不自动建 --cache 父目录）。
             ProotResult r = runInProot(ctx,
-                    "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                    "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
+                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            + " --cache /sdcard/aiyayi/npm-cache/"
                             + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1",
                     300_000);
             String got = null;
@@ -1956,17 +1960,47 @@ public final class EngineManager {
             } else {
                 upgradeInPlace(ctx, nm, backup, "升级备份", true, true);
             }
+            // vc112：tgz 显式种子落用户存储 /sdcard/aiyayi/engine-pkgs/（跨设备可传、可保底）。
+            // npm pack --pack-destination 直接出包到目标目录（npm 7+ 支持、自动建父目录，
+            // 默认包名 deepseek-ai-dsh-<target>.tgz 自带版本号便于识别）。种子是保底非主链：
+            // 单独 proot 跑、mkdir 用 && 串联、失败只记日志绝不阻断主安装（主链 npm install 照常）。
+            String seedDir = "/sdcard/aiyayi/engine-pkgs";
+            String seedFile = "deepseek-ai-dsh-" + target + ".tgz";
+            BootLogFeed.stage("下载 tgz 种子 @deepseek-ai/dsh@" + target + " → " + seedDir);
+            try {
+                ProotResult sr = runInProot(ctx,
+                        "mkdir -p " + seedDir
+                                + " && cd /opt/dsh && npm pack @deepseek-ai/dsh@" + target
+                                + " --pack-destination " + seedDir
+                                + " --cache /sdcard/aiyayi/npm-cache/"
+                                + " --registry=https://registry.npmmirror.com 2>&1"
+                                + " ; ls -l " + seedDir + "/" + seedFile + " 2>&1",
+                        300_000);
+                EngineLog.append(ctx, "[vc112] tgz 种子下载 exitCode=" + sr.exitCode + " "
+                        + "file=" + seedDir + "/" + seedFile + " out=" + tail(sr.output, 300));
+                BootLogFeed.ok("[vc112] tgz 种子就位 " + seedDir + "/" + seedFile);
+            } catch (Throwable t) {
+                // 种子是保底，主链照跑；失败只记日志，绝不阻断引擎安装。
+                EngineLog.append(ctx, "[vc112] tgz 种子下载失败（不阻断主安装）：" + t.getMessage());
+                BootLogFeed.fail("[vc112] tgz 种子下载失败（不阻断主安装，主链 npm install 照常）");
+            }
             // ③ 一次性 proot 跑 npm install（定版，npmmirror 源——手机直连国内镜像）
             BootLogFeed.stage("npm install @deepseek-ai/dsh@" + target + "（一次性 proot）");
+            // vc112：两条 npm install 共用同一缓存 /sdcard/aiyayi/npm-cache/（@deepseek-ai/dsh
+            // 与 dsh-aiyayi 依赖链内容寻址共用同一缓存省空间，且重装/清数据后缓存仍在）。
+            // 目录首次用前 mkdir 确保存在（npm 不自动建 --cache 父目录）。
             // 案G②（vc88-r1，李浩 13:27 定调"插件跟引擎一样实时拉取最新"）：同一 npm
             // 会话串行第二段——profiles/web 装/升 dsh-aiyayi@latest（插件与引擎同 latest
             // 同时机一次带出，新机不再吃 base 钉版旧件）。第二段失败不挡引擎定版
             // （守卫链 pnpm install 兜底重试）。
             ProotResult r = runInProot(ctx,
-                    "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
+                    "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
+                            + "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
+                            + " --cache /sdcard/aiyayi/npm-cache/"
                             + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
                             + " ; echo '[caseG] profile deps:' ; "
                             + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            + " --cache /sdcard/aiyayi/npm-cache/"
                             + " --registry=https://registry.npmmirror.com --no-audit --no-fund 2>&1"
                             + " || echo '[caseG] dsh-aiyayi npm install 失败（守卫链兜底重试）'",
                     600_000);
