@@ -3595,12 +3595,70 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** vc118（生产壳同刀）：解析段进度改读 npm debug log——真机实证 --loglevel http 行
+     *  全走 stderr/文件不进 stdout，stdout 钩子恒 0。取 _logs 最新 debug log 统计 http fetch
+     *  行数+抽包名。两处 install 串行，最新 mtime 即当前那条。 */
+    private static final File NPM_LOG_DIR = new File("/sdcard/aiyayi/npm-cache/_logs");
+    private static void pollNpmParseLog() {
+        try {
+            if (!NPM_LOG_DIR.isDirectory()) return;
+            File[] logs = NPM_LOG_DIR.listFiles((d, n) -> n.endsWith("-debug-0.log"));
+            if (logs == null || logs.length == 0) return;
+            File latest = null;
+            for (File f : logs) {
+                if (latest == null || f.lastModified() > latest.lastModified()) latest = f;
+            }
+            if (latest == null) return;
+            java.util.List<String> pkgs = new java.util.ArrayList<>();
+            int cnt = 0;
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(latest))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.contains("http fetch")) {
+                        cnt++;
+                        String pkg = extractPkgFromUrl(line);
+                        if (!pkg.isEmpty()) pkgs.add(pkg);
+                    }
+                }
+            }
+            npmParseCount = cnt;
+            npmCurPkg = pkgs.isEmpty() ? "" : pkgs.get(pkgs.size() - 1);
+            synchronized (CHK_LOCK) {
+                int n = Math.min(pkgs.size(), 5);
+                for (int i = 0; i < CHK_NPM_TAIL.length; i++) {
+                    int src = pkgs.size() - 1 - i;
+                    CHK_NPM_TAIL[i] = (src >= 0 ? "解析 " + pkgs.get(src)
+                            + "  (" + Math.min(cnt, NPMPARSE_TOTAL) + "/" + NPMPARSE_TOTAL + ")" : "");
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static String extractPkgFromUrl(String line) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("https?://[^\\s]+").matcher(line);
+        if (!m.find()) return "";
+        try {
+            java.net.URI u = new java.net.URI(m.group(0));
+            String path = u.getPath();
+            if (path == null || !path.startsWith("/")) return "";
+            path = path.substring(1);
+            int dash = path.indexOf("/-/");
+            if (dash > 0) return java.net.URLDecoder.decode(path.substring(0, dash), "UTF-8");
+            int q = path.indexOf('?');
+            return java.net.URLDecoder.decode((q > 0 ? path.substring(0, q) : path), "UTF-8");
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
     private void bootChecklistTicker(final long tickMs, final boolean[] flag,
                                      final int watchIdx, final File watchDir) {
         final long t0 = System.currentTimeMillis();
         new Thread(new Runnable() { @Override public void run() {
             while (!Thread.currentThread().isInterrupted() && flag[0]) {
                 try { Thread.sleep(tickMs); } catch (InterruptedException ie) { return; }
+                if (watchIdx == 0) pollNpmParseLog();
                 if (watchIdx >= 0 && watchDir != null) {
                     // vc115 修：原 isDirectory() 门槛自锁——fresh 态 npm 落盘前 node_modules
                     // 目录不存在→整块跳过→"解析依赖中·已等 Xs"永远写不进（李浩 0.6.78 实测

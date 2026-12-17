@@ -561,6 +561,25 @@ public final class GuestSetup {
                 BootLogFeed.fail("[vc113] workspace.json 缺 global，不覆盖退出");
                 return;
             }
+            // vc118：残局判定前快照（李浩复现取证用）——读到什么就报什么，零猜测
+            try {
+                String dw = global.optString("defaultWorkspaceId", "(空)");
+                java.util.Iterator<String> it = root.optJSONObject("tables") == null ? null
+                        : (root.optJSONObject("tables").optJSONObject("workspaces") == null ? null
+                        : root.optJSONObject("tables").optJSONObject("workspaces").keys());
+                StringBuilder snap = new StringBuilder("[vc118] seed 入口快照: defaultWorkspaceId=" + dw
+                        + ", workspaceIds=" + global.optJSONArray("workspaceIds"));
+                if (it != null) {
+                    while (it.hasNext()) {
+                        String id = it.next();
+                        JSONObject rec = root.optJSONObject("tables").optJSONObject("workspaces").optJSONObject(id);
+                        if (rec != null) snap.append(" | ").append(id.substring(0, 8)).append("→")
+                                .append(rec.optString("path", "(无path)"));
+                    }
+                }
+                BootLogFeed.raw(snap.toString());
+            } catch (Throwable ignore) {}
+
             // vc116 修（22:55 取证：0.6.78 时代残局病）——原"短路径已在→静默 return"把
             // 旧残局当已预置跳过：旧实体 path 可能是 0.6.78 canonicalPath 写的 /storage 形式
             // （attachSession 校验不过=建不了会话），或缺 defaultWorkspaceId。改残局形态识别：

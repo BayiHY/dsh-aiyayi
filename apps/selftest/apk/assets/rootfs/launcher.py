@@ -1154,11 +1154,22 @@ def _restart_worker():
         # 有效（ok/3xx），否则继续等（直到 APP start 链 persistToken 刷新账本）。
         deadline = time.time() + RESTART_ALIVE_TIMEOUT
         alive = False
+        _probe_seen = 0     # vc118：探活循环诊断打点（probe 状态×token 状态 每组合首次记录）
+        _seen_combo = set()
+        _bootlog_line("[vc118] _restart_worker ④段开始：RESTART_ALIVE_TIMEOUT=%.0fs ledger=%s"
+                      % (RESTART_ALIVE_TIMEOUT, RUNTIME_URL_LEDGER))
         while time.time() < deadline:
             if STATUS_ORACLE.probe():
                 tp = _token_probe_ledger()
+                combo = ("probe_ok", tp)
+                if combo not in _seen_combo:
+                    _seen_combo.add(combo)
+                    _bootlog_line("[vc118] 重启探活：端口活 × token=%s（第%d次 probe）" % (tp, _probe_seen + 1))
+                _probe_seen += 1
                 if tp == "ok":
                     STATUS_ORACLE.feed('alive', alive=True)
+                    _bootlog_line("[vc118] 重启完成判据达成：端口活 × token ok（耗时 %.0fs）"
+                                  % (RESTART_ALIVE_TIMEOUT - (deadline - time.time())))
                     alive = True
                     break
                 if tp == "down":
@@ -1166,8 +1177,16 @@ def _restart_worker():
                 elif tp == "no-ledger":
                     # 账本未刷新（APP 还没 persistToken）——端口在听即可，退化原判据，
                     # 不记死、不写"重启完成"后又不认账（下次迭代账本刷新即判 ok 收口）。
-                    _bootlog_line("[vc116] 重启探活：runtime-url.json 未刷新，退化为端口活判据")
+                    pass  # vc118：组合首次已打点，不再逐拍刷屏
+            else:
+                c2 = ("probe_dead", "")
+                if c2 not in _seen_combo:
+                    _seen_combo.add(c2)
+                    _bootlog_line("[vc118] 重启探活：端口死（等引擎起）")
             time.sleep(2.0)
+        if not alive:
+            _bootlog_line("[vc118] 重启 ④段超时未达成：alive=False，probe_seen=%d combos=%s"
+                          % (_probe_seen, sorted(_seen_combo)))
         if not alive:
             raise RuntimeError(
                 f"拉起信号已发但引擎 {RESTART_ALIVE_TIMEOUT:.0f}s 内未恢复 HTTP 应答"
@@ -2516,8 +2535,16 @@ def _bootlog_line(text, level="INFO"):
     文件不在/写不了（scoped storage 等场景）静默跳过，绝不影响还原本体。"""
     path = "/sdcard/Download/DSH-Go/boot-log.jsonl"
     try:
+        # vc118 修（00:41 真机取证）：原文件不存在就静默 return——fresh 装机后 boot-log
+        # 尚未创建，导致 launcher.py 侧一切打点（重启探活/seed 分支）全部丢失，诊断通道
+        # 断死。改为不存在则建目录+touch 创建，之后照常追加。写入失败仍静默（绝不挡本体）。
         if not os.path.isfile(path):
-            return
+            _dir = os.path.dirname(path)
+            if _dir and not os.path.isdir(_dir):
+                try: os.makedirs(_dir, exist_ok=True)
+                except Exception: pass
+            with open(path, "a", encoding="utf-8"):
+                pass
         with open(path, "a", encoding="utf-8") as _h:
             _h.write(json.dumps({"ts": time.strftime("%H:%M:%S.000"),
                                  "level": level, "text": str(text)[:200]},
