@@ -3756,8 +3756,13 @@ public class MainActivity extends Activity {
                     }
                 }
                 synchronized (CHK_LOCK) {
-                    boolean hasTail = false;
-                    for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { hasTail = true; break; } }
+                    // vc119（李浩 02:56）：解析日志滚动区仅解析段显示——落盘段开始（磁盘
+                    // 有字节）后自动隐藏，不一直占屏。解析计数（N/~756）与落盘容量百分比
+                    // 不受此影响，始终在行内。
+                    boolean inParsePhase = npmDiskBytes == 0L; // 落盘尚未开始=解析段
+                    boolean anyTail = false;
+                    for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { anyTail = true; break; } }
+                    boolean hasTail = inParsePhase && anyTail; // 仅解析段且有条目才显示
                     if (hasTail) {
                         int fromT = sb.length();
                         sb.append("\n──── 解析日志（实时）────");

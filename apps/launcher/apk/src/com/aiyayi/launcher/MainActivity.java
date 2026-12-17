@@ -2843,6 +2843,11 @@ public class MainActivity extends Activity {
                         + "完成后自动拉起引擎。首次依赖安装（pnpm）在下次拉起时现场进行，需联网。")
                 .setPositiveButton("开始导入", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int w) {
+                        // vc119 修⑤续（李浩 0.6.82 实测：手动点「从本地导入」刷新钮没锁）：
+                        // 手动入口（本确认框）与 fresh 自动入口（probeLocalPackAsync :2510）
+                        // 是两条独立入口——vc118 只补了自动分支，手动分支直接 runLocalPackImport
+                        // 漏置 busyState→刷新钮不灰。补单入口置态，导入中三钮（含刷新）一并禁用。
+                        setState("importing", null);
                         runLocalPackImport(src);
                     }
                 })
@@ -2853,6 +2858,14 @@ public class MainActivity extends Activity {
     /** 本地包导入执行链（复用 env-upgrade 的重解包骨架：停引擎→bootstrapFromFile→重拉）。 */
     private void runLocalPackImport(final LocalPackSource src) {
         if (envUpgrading) { toast("导入进行中（boot_log 围观）"); return; }
+        // vc119 修⑤兜底（单入口口径对齐自测壳 runBaseImport 闸）：不管从哪条入口
+        // （手动确认框/fresh 自动/下载接力）进导入链，此处统一置 importing——
+        // busyState 灰态三钮（含刷新钮）必锁，杜绝任何入口漏置。
+        synchronized (BUSY_LOCK) {
+            if (!"importing".equals(busyState) && !"downloading".equals(busyState)) {
+                setState("importing", null);
+            }
+        }
         // vc113：导入入口补查——仍未豁免且从未自动弹过→此处弹一次（用户主动点导入=在场
         // 知情，不算打断自动链）；已在自举页弹过/已豁免→静默。同一 battExemptFired 闸。
         bootFireBattExemptionOnce();
@@ -4034,8 +4047,13 @@ public class MainActivity extends Activity {
                 }
                 // vc116：解析段实时滚动行（李浩要"像日志一样滚包名"）——tail 5 行
                 synchronized (CHK_LOCK) {
-                    boolean hasTail = false;
-                    for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { hasTail = true; break; } }
+                    // vc119（李浩 02:56）：解析日志滚动区仅解析段显示——落盘段开始（磁盘
+                    // 有字节）后自动隐藏，不一直占屏。解析计数（N/~756）与落盘容量百分比
+                    // 不受此影响，始终在行内。
+                    boolean inParsePhase = npmDiskBytes == 0L; // 落盘尚未开始=解析段
+                    boolean anyTail = false;
+                    for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { anyTail = true; break; } }
+                    boolean hasTail = inParsePhase && anyTail; // 仅解析段且有条目才显示
                     if (hasTail) {
                         int fromT = sb.length();
                         sb.append("\n──── 解析日志（实时）────");
