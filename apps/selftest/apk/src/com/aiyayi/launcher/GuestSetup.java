@@ -515,8 +515,14 @@ public final class GuestSetup {
             defDir.mkdirs();   // 两目录先在位（path 须为已存在目录的 realpath）
             shortDir.mkdirs();
             final String ts = isoNowUtc();
-            String defPath = defDir.getCanonicalPath();
-            String shortPath = shortDir.getCanonicalPath();
+            // vc115 修（22:06 根因）：不能用 getCanonicalPath()——宿主侧 /sdcard 是 symlink
+            // （-> /storage/self/primary），canonicalize 会解析成 /storage/emulated/0/...，
+            // 而引擎在 proot 内 realpath(/sdcard/...) 得字面 /sdcard/...，两者字符串不等，
+            // attachSession 校验 "its cwd resolves to" 抛错 → 预置工作区能显示但建会话失败。
+            // 改保字面路径（与引擎 proot 内 realpath 视角一致）。口径绑定当前 proot bind 结构
+            // （/sdcard 已 bind）；若 bind 结构变，此处需跟着改。
+            String defPath = defDir.getPath();
+            String shortPath = shortDir.getPath();
 
             if (!wsJson.isFile()) {
                 // 新装干净态：写全两实体 + defaultWorkspaceId（引擎 initializeDefault 见
@@ -555,10 +561,10 @@ public final class GuestSetup {
             // 老机 defaultWorkspaceId 已有值：只补预制短路径实体，不碰已有登记
             // （默认实体本机已有；新装无 defaultWorkspaceId 的中间态也在此补默认+短路径）
             if (global.optString("defaultWorkspaceId", "").isEmpty()) {
-                ensureWsEntity(root, global, WS_DEFAULT_ID, defPath, "default-workspace", ts);
+                ensureWsEntity(root, global, WS_DEFAULT_ID, defPath, "默认工作区", ts);
                 global.put("defaultWorkspaceId", WS_DEFAULT_ID);
             }
-            ensureWsEntity(root, global, WS_SHORT_ID, shortPath, "workspace", ts);
+            ensureWsEntity(root, global, WS_SHORT_ID, shortPath, "娅伊工作区", ts);
             atomicWriteJson(wsJson, root);
             BootLogFeed.ok("[vc104] 工作区预置补全（默认/短路径）→ " + wsJson);
         } catch (Throwable t) {
@@ -587,8 +593,8 @@ public final class GuestSetup {
     private static JSONObject freshTables(String defPath, String shortPath, String ts) throws Exception {
         JSONObject tables = new JSONObject();
         JSONObject ws = new JSONObject();
-        ws.put(WS_DEFAULT_ID, wsRecord(defPath, "default-workspace", ts));
-        ws.put(WS_SHORT_ID, wsRecord(shortPath, "workspace", ts));
+        ws.put(WS_DEFAULT_ID, wsRecord(defPath, "默认工作区", ts));
+        ws.put(WS_SHORT_ID, wsRecord(shortPath, "娅伊工作区", ts));
         tables.put("workspaces", ws);
         return tables;
     }

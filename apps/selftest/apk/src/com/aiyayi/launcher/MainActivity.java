@@ -3554,7 +3554,11 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() { @Override public void run() {
             while (!Thread.currentThread().isInterrupted() && flag[0]) {
                 try { Thread.sleep(tickMs); } catch (InterruptedException ie) { return; }
-                if (watchIdx >= 0 && watchDir != null && watchDir.isDirectory()) {
+                if (watchIdx >= 0 && watchDir != null) {
+                    // vc115 修：原 isDirectory() 门槛自锁——fresh 态 npm 落盘前 node_modules
+                    // 目录不存在→整块跳过→"解析依赖中·已等 Xs"永远写不进（李浩 0.6.78 实测
+                    // "倒计时正常但没看到解析进展"的根因）。移除门槛：目录不存在=bytes 0=
+                    // 正是解析段，走"解析依赖中"；目录出现且有内容才切"落盘 X MB"。
                     synchronized (CHK_LOCK) {
                         if ("RUN".equals(CHK_STATE[watchIdx])) {
                             // vc105：npm 可视化（生产壳 vc114 同刀）——解析依赖段（落盘前）
