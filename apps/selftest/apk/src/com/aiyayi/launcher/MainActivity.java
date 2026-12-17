@@ -455,12 +455,12 @@ public class MainActivity extends Activity {
                         // 最长 12s，期间 3092 可能冻死；HTTP 不活则停拉起页，绝不 loadUrl 控制页
                         // vc97 修断点（vc96 回归）：引擎 HTTP 不活=引擎没起，此时绝不「停拉起页等死」，
                         // 必须自动点火——否则引擎永远不会被拉起（vc96 的死锁根：等引擎活但没人启动它）。
-                        // 只做一次短宽限探活（覆盖 panelProbe 12s 内 HTTP 稍晚就绪的竞态），仍不活即点火。
-                        markEngineLaunchStart(); // vc97：短宽限窗口用新鲜锚（不被旧拉起尝试的锚吃掉）
+                        // vc101（李浩 12-17）：去掉 15s 短宽限——引擎真活=秒活走接管；引擎 HTTP
+                        // 判死即点火，不再空等十几秒（原 waitEngineHttpGrace 空等既多余又曾卡死不返回）。
                         if (EngineManager.engineHttpAlive()) {
                             // 秒活，正常走接管分支
-                        } else if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
-                            // 短宽限后仍不活：走自动点火（引擎死，必须自己拉起）
+                        } else {
+                            // 引擎判死：直接自动点火（必须自己拉起，不等宽限）
                             runOnUiThread(new Runnable() { @Override public void run() {
                                 showEngineDown();
                             } });
@@ -483,13 +483,11 @@ public class MainActivity extends Activity {
                 }
                 // vc92：端口活但无 token 的死角——onCreate 尾部会 loadUrl(panelUrl())
                 // 预载控制页；此处引擎 HTTP 若不活则不许预载，改停拉起页。
-                // vc97 修断点（vc96 回归·主死分支）：引擎 HTTP 不活=引擎没起。vc96 在此
-                // waitEngineHttpGrace(60s) 空转后 return——点火链（autoGo→autoTapRelaunch）
-                // 被整段跳过，引擎永远没人启动=鸡生蛋死锁（23:46 现场坐实）。改法：短宽限
-                // 15s 只覆盖「引擎其实已起、HTTP 稍晚就绪」的竞态；仍不活=引擎真没起，
-                // 走自动点火拉起引擎。宽限 60s 长等只在 EngineManager.start() 之后才有意义。
-                markEngineLaunchStart(); // vc97：短宽限窗口用新鲜锚
-                if (!waitEngineHttpGrace(ENGINE_MID_GRACE_MS)) {
+                // vc97 修断点（vc96 回归·主死分支）：引擎 HTTP 不活=引擎没起，必须自己点火
+                // （vc96 曾在此空转后 return，点火链被整段跳过=鸡生蛋死锁）。
+                // vc101（李浩 12-17）：去掉 15s 短宽限——引擎 HTTP 判死即点火，不等；
+                // 引擎真活则落到下面既有链（isRunning/案5/autoGo），由 start() 前后的 60s 长宽限兜。
+                if (!EngineManager.engineHttpAlive()) {
                     if (EngineManager.isRunning()) return; // 正在拉：不打扰
                     runOnUiThread(new Runnable() { @Override public void run() {
                         if (!isFinishing()) showEngineDown();
@@ -2087,7 +2085,8 @@ public class MainActivity extends Activity {
     // ---- vc96（李浩 12-16）：开 APP 自动拉起自动进 DSH——宽限期等待+重试探活 ----
     /** 引擎启动窗口宽限期（启动本来要 9-30s，开 APP 瞬间 HTTP 常未就绪，不立即判死）。 */
     private static final long ENGINE_BOOT_GRACE_MS = 60_000L;
-    /** 链中二次/三次复查的短宽限（链上已等过前置闸，此处仅防链内秒级抖动）。 */
+    /** vc101：开 APP 两处「判死等 15s 再点火」已去掉；本常量仅供 vc98 双活闸就绪后
+     *  进控制页前的引擎 HTTP 复查用（controlReady 已证双活，几乎秒过）。 */
     private static final long ENGINE_MID_GRACE_MS = 15_000L;
     /** vc98（李浩 12-17「好了才自动开」）：控制页进入闸的总宽限——3092+3093 HTTP 双活
      *  才算"控制页真就绪"，双活前持续停拉起页轮询等，绝不提前窜；超本窗仍不活=停错误页。
