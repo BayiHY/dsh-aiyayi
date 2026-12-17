@@ -70,7 +70,7 @@ public final class GiteeSource {
             HOST_PRIMARY + "/" + OWNER + "/" + REPO + "/releases/download/%s/%s";
     /** vc108 第④层：已知 tag|资产名 维护表（发新版 rootfs 时追加一行；全部试败=真报错）。
      *  资产名带日期无法从 tag 推断，必须随发版维护；HEAD 探测 200 才采用，绝不装假资产。 */
-    static final String[] KNOWN_TAGS = { "base-r3|rootfs-base-20261214-r3.tar.xz" };
+    static final String[] KNOWN_TAGS = { "base-r4|rootfs-base-20261215-r1.tar.xz" }; // vc117：升 base-r4（12-15 r1，sha 322e8c7f…）
     /** vc108 .sha256 伴随件名构造（HTML/直链两路同法：资产名+".sha256"）。 */
     static String shaName(String assetName) { return assetName + ".sha256"; }
 
@@ -80,6 +80,14 @@ public final class GiteeSource {
      *  调用点零改动；结果带 source 字段供上层上屏"当前源"（真话原则）；走兜底层时
      *  error 保留前面各层失败原因串（不静默，供上屏降级链）。 */
     public static QueryResult query() {
+        // vc117：默认路径改直链优先（零 API，彻底免限频）——李浩定"问路走 API 会被限、
+        // 走路（直链）不被限"。gitee 匿名 API 403 / gitcode 429 是限频层，资产直链 CDN 全 200。
+        // 直链层=双源 HEAD 探测（gitee 主 + gitcode 备），KNOWN_TAGS 维护表驱动，命中即返回。
+        QueryResult qd = queryFromDirectLinks();
+        if (qd.ok && qd.asset != null) {
+            return qd; // 直链层命中，零 API 调用，结束
+        }
+        // 直链层全败：降级到原四层（API→API→HTML→已知 tag 单源直链），只作兜底
         // 层① + 层②：现有 API 双源（原逻辑不动）
         QueryResult q = queryFrom(HOST_PRIMARY, "gitee");
         if (!q.ok || q.asset == null) {
@@ -173,6 +181,54 @@ public final class GiteeSource {
         }
     }
 
+    /** vc117：直链优先层（零 API）——KNOWN_TAGS × 双 host（gitee 主 + gitcode 备）HEAD
+     *  探测 tar 资产。命中即返回（source 标 gitee-direct / gitcode-direct 供上屏真话）。
+     *  资产直链 CDN 不受 API 限频；.sha256 伴随件同构造（下载后校验口径零改动）。
+     *  逐项失败原因收集进 error（不静默）；全败由 query() 降级到原四层兜底。 */
+    private static QueryResult queryFromDirectLinks() {
+        StringBuilder errs = new StringBuilder();
+        String[][] hosts = { { HOST_PRIMARY, "gitee-direct" }, { HOST_FAILOVER, "gitcode-direct" } };
+        for (String[] h : hosts) {
+            String host = h[0], srcName = h[1];
+            for (String spec : KNOWN_TAGS) {
+                int sep = spec.indexOf('|');
+                String tag = sep > 0 ? spec.substring(0, sep) : spec;
+                String assetName = sep > 0 ? spec.substring(sep + 1) : null;
+                try {
+                    Asset as = buildAssetOn(host, tag, assetName);
+                    java.net.HttpURLConnection c =
+                            (java.net.HttpURLConnection) new java.net.URL(as.url).openConnection();
+                    c.setRequestMethod("HEAD");
+                    c.setConnectTimeout(12_000);
+                    c.setReadTimeout(12_000);
+                    c.setRequestProperty("User-Agent", "aiyayi-launcher-vc117");
+                    int code = c.getResponseCode();
+                    long len = c.getContentLengthLong();
+                    c.disconnect();
+                    if (code == 200) {
+                        QueryResult q = new QueryResult();
+                        q.ok = true;
+                        q.source = srcName;
+                        q.asset = as;
+                        q.asset.size = len > 0 ? len : 0;
+                        return q;
+                    }
+                    if (errs.length() > 0) errs.append("；");
+                    errs.append(srcName).append("/").append(tag).append("→HTTP ").append(code);
+                } catch (Exception e) {
+                    if (errs.length() > 0) errs.append("；");
+                    errs.append(srcName).append("/").append(tag).append("→")
+                            .append(e.getClass().getSimpleName());
+                }
+            }
+        }
+        QueryResult fail = new QueryResult();
+        fail.ok = false;
+        fail.source = "direct";
+        fail.error = errs.length() > 0 ? errs.toString() : "直链表为空";
+        return fail;
+    }
+
     /** vc108 层④：已知 tag 直链探测——KNOWN_TAGS 逐条（tag|资产名）HEAD 探测 tar 资产，
      *  200 即命中。纯构造（确定性 URL），无 HTML 依赖；逐条失败原因收集进最终 error（不静默）。 */
     private static QueryResult queryFromKnownTags() {
@@ -219,6 +275,11 @@ public final class GiteeSource {
     /** vc108 直链资产构造：tag+资产名 → DOWNLOAD_URL_FMT（gitee 网页 download 链同构）。
      *  资产名/版本对齐 ASSET_RE 双命名口径；.sha256 伴随件=资产名+".sha256" 同法构造。 */
     private static Asset buildAsset(String tag, String assetName) throws Exception {
+        return buildAssetOn(HOST_PRIMARY, tag, assetName);
+    }
+
+    /** vc117：指定 host 的直链资产构造（gitee 主 / gitcode 备 同路径形态）。 */
+    private static Asset buildAssetOn(String host, String tag, String assetName) throws Exception {
         if (assetName == null || assetName.isEmpty()) {
             // 层④表条目没带资产名：无推断依据（资产名带日期不可从 tag 推）——明确报错不猜
             throw new Exception("KNOWN_TAGS 条目缺资产名（格式 tag|资产名）：" + tag);
@@ -228,8 +289,9 @@ public final class GiteeSource {
         Asset as = new Asset();
         as.version = m.group(1) != null ? m.group(1) : m.group(2);
         as.name = assetName;
-        as.url = String.format(DOWNLOAD_URL_FMT, tag, assetName);
-        as.sha256Url = String.format(DOWNLOAD_URL_FMT, tag, shaName(assetName));
+        String fmt = host + "/" + OWNER + "/" + REPO + "/releases/download/%s/%s";
+        as.url = String.format(fmt, tag, assetName);
+        as.sha256Url = String.format(fmt, tag, shaName(assetName));
         return as;
     }
 
