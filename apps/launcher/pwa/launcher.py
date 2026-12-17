@@ -3483,8 +3483,13 @@ function ekRender(s){
   const rows = [['状态', p.step || p.phase]];
   if(p.updated_to) rows.push(['已更新到', p.updated_to]);
   if(p.error) rows.push(['错误', p.error]);
-  if(ev && ev.local) rows.push(['本地 rootfs', ev.local.rootfs || '未知']);
-  if(ev && ev.upstream) rows.push(['APK 内资产', ev.upstream.runtime_version + (ev.upstream.apk_version ? '（APK ' + ev.upstream.apk_version + '）' : '')]);
+  // vc100（李浩 12-17）：显示层剥 dsh<版本> 段——只改展示，绝不动账本 env-version.json 的
+  //   version 原值（EngineEnsure.versionsAligned 拿原值当子串比 dsh 版本，改原值会毁对齐判定）。
+  //   dsh 版本段可带 rc/beta 后缀（如 dsh0.2.2-rc.1）：以 -node/-ubuntu 为环境事实锚点，
+  //   把 dsh… 直到锚点前整段剥掉，保留 r15 / node / ubuntu / sha 等环境事实。
+  const stripDshVer = v => String(v || '').replace(/dsh[^\s-]*(?:-(?!node|ubuntu)[^\s-]*)*-/g, '');
+  if(ev && ev.local) rows.push(['本地 rootfs', stripDshVer(ev.local.rootfs) || '未知']);
+  if(ev && ev.upstream) rows.push(['APK 内资产', stripDshVer(ev.upstream.runtime_version) + (ev.upstream.apk_version ? '（APK ' + ev.upstream.apk_version + '）' : '')]);
   if(ev && ev.deploy_pending) rows.push(['⬆ 换代', '检测到新资产待部署（APP 重解包约 3-6 分钟，配置自动迁移）']);
   if(p.npm) rows.push(['npm 引擎', p.npm.ok
       ? (p.npm.blocked ? ('最新 ' + p.npm.latest + '（被 node 门槛拦：' + p.npm.blocked + '）')

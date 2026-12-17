@@ -1968,6 +1968,11 @@ public class MainActivity extends Activity {
         // ---- vc99：阶段进度清单（计时行下方；每步三态 ⏳待办/▶进行中/✓完成）----
         // 数据源=BootLogFeed 本轮内存流（resetSession 已在链开头清空，天然只看本轮）；
         // 渲染走 renderStageProgress()，由 refreshTerminal() 的现有 ticker 驱动，零新线程。
+        // vc100（治「空白」，李浩 12-17）：进页即刻按 STAGE_DEFS 铺 5 行全 ⏳待办（灰）——
+        //   不依赖日志流有内容，绝不出现「有标题没清单」的空白区。此前首次 refreshTerminal
+        //   由 500ms ticker 驱动、且流为空时 renderStageProgress 渲染成空串=大白块。
+        //   另：本 TextView 高度改【显式 WRAP_CONTENT】——vc99 用默认布局在垂直 LinearLayout 里
+        //   有概率被拉伸（android:text 空时占一大块），正是那段空白的物理源之一。
         final TextView stages = new TextView(this);
         stages.setTag(STAGE_PROGRESS_TAG);
         stages.setTypeface(Typeface.MONOSPACE);
@@ -1975,7 +1980,9 @@ public class MainActivity extends Activity {
         stages.setGravity(android.view.Gravity.START);
         stages.setPadding(dp(8), dp(6), dp(8), dp(2));
         stages.setTextColor(Color.parseColor("#AAAAAA"));
-        page.addView(stages);
+        stages.setText(buildPendingStageText()); // vc100：一进来就 5 行全 ⏳（非空）
+        page.addView(stages, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
         //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
@@ -2118,6 +2125,33 @@ public class MainActivity extends Activity {
         new StageDef("环境就绪", new String[]{"⑤ 引擎就绪"}, new String[]{}),
     };
 
+    // ==================== vc100：阶段「渐进揭示」状态（治"闪现"） ====================
+    // 方案乙（不动 EngineManager、不加回调管道）：日志链常在数秒内把 5 步一次写完，
+    // 旧 renderStageProgress 一帧读全部 → 5 步瞬间全绿。改为"揭示游标"追随真相：
+    //   真相=按日志判出的连续 DONE 数（stageTrueDone）；显示=stageRevealCount 每 DWELL_MS
+    //   只前进一格（0→5），未揭示的行保持 ⏳，正在揭示的那一行显 ▶。
+    // 复用 refreshTerminal 的 500ms ticker 推进（ticker 在拉起结束后仍续跑到揭示追平），
+    //   zero 新线程、zero 等待轮询引擎。DWELL=420ms → 5 步≈2.1s，人眼可见先后。
+    private int stageRevealCount = 0;      // 已揭示（允许显真实态）的行数，单调不减
+    private int stageTrueDone = 0;         // 本轮由日志判出的连续 DONE 行数（真相进度）
+    private long stageLastAdvanceMs = 0;    // 上次揭示推进时刻（节流锚）
+    private boolean stageChainActive = false; // 本次会话是否真跑了全量拉起链（短路由/已就绪时不加停留）
+    private static final long STAGE_DWELL_MS = 420L; // 每步最小可见间隔（5 步≈2.1s，人眼可辨）
+    private final Handler stageUiHandler = new Handler(Looper.getMainLooper()); // 停留用（纯展示）
+
+    /** vc100：进页即渲染的 5 行全 ⏳待办文案（灰），不依赖日志流——治"空白"。 */
+    private CharSequence buildPendingStageText() {
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+        for (int i = 0; i < STAGE_DEFS.length; i++) {
+            if (i > 0) sb.append("\n");
+            int from = sb.length();
+            sb.append("⏳ ").append(STAGE_DEFS[i].name);
+            sb.setSpan(new android.text.style.ForegroundColorSpan(Color.parseColor("#777777")),
+                    from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return sb;
+    }
+
     /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
      *  跳系统 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权页，用户点一次即永久豁免；
      *  已豁免或拒绝后不再打扰（prefs 记忆）。 */
@@ -2243,6 +2277,11 @@ public class MainActivity extends Activity {
         buildTerminalIntoPage(st != null ? (LinearLayout) st.getParent() : null);
         relaunchT0 = System.currentTimeMillis();
         relaunchTickerOn = true;
+        // vc100：本次会话真的跑了全量拉起链——揭示完成后加"正在进入控制页…"停留
+        stageChainActive = true;
+        stageRevealCount = 0;
+        stageTrueDone = 0;
+        stageLastAdvanceMs = 0;
         forensicsDone = false; // 每次拉起重置（一次拉起最多取证一次）
         final Runnable ticker = new Runnable() {
             @Override public void run() {
@@ -2482,7 +2521,18 @@ public class MainActivity extends Activity {
             page = (tv instanceof LinearLayout) ? (LinearLayout) tv : null;
         }
         if (page == null) return; // 无可挂载容器：不建终端区，启动链本身不依赖它
-        if (bootTerm != null && bootTerm.getParent() != null) return; // 已在
+        // vc100：孤儿守卫——bootTerm 还挂在旧插页上（页重建时旧页被摘下但视图对象仍抱引用）
+        // 时先从旧父摘下，否则下面「已在」早退会把新页留在无日志区状态=「启动日志中途消失」
+        // 的根因（vc99 实机：就绪路径重建页后标题/日志区双双蒸发）。
+        if (bootTerm != null && bootTerm.getParent() != null) {
+            // 已挂在【当前页】→ 已在，无需重建
+            if (bootTerm.getParent() == page) return;
+            // 仍挂在【旧页】（页重建时旧页被摘下但视图对象仍抱引用）→ 从旧父摘掉再重建，
+            // 否则早退会把新页留在"无日志区"状态 = 「启动日志中途消失」的根因。
+            if (bootTermScroll != null && bootTermScroll.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) bootTermScroll.getParent()).removeView(bootTermScroll);
+            }
+        }
         bootElapsed = new TextView(this);
         bootElapsed.setTypeface(android.graphics.Typeface.MONOSPACE);
         bootElapsed.setTextSize(11);
@@ -2494,23 +2544,8 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         ep.bottomMargin = 0;
         page.addView(bootElapsed, page.getChildCount() - 1, ep); // 终端区上方
-        bootTermScroll = new android.widget.ScrollView(this);
-        bootTermScroll.setVerticalScrollBarEnabled(true);
-        bootTerm = new TextView(this);
-        bootTerm.setTypeface(android.graphics.Typeface.MONOSPACE);
-        bootTerm.setTextSize(10);
-        bootTerm.setTextColor(Color.parseColor("#33FF66"));
-        bootTerm.setBackgroundColor(Color.parseColor("#0A0F0A"));
-        int p = dp(8);
-        bootTerm.setPadding(p, p, p, p);
-        bootTermScroll.addView(bootTerm);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(180));
-        lp.topMargin = dp(8);
-        page.addView(bootTermScroll, 3, lp); // 插在状态行原位置附近（go 之后）
-        // vc92 起：启动日志区标题行（淡绿标题+与同页区块一致的排版）。
-        // vc95：「复制日志」按钮整块退役（李浩 12-16：故障修好后排障 UI 是噪音），
-        //      标题保留、日志区保留（只读展示）。
+        // vc100：先建「启动日志」标题行再建绿框——旧实现标题插 index4、绿框插 index3，
+        // 标题落到绿框【下方】（vc99 实机「启动日志」标题位置怪异的根因之一）。
         LinearLayout hd = new LinearLayout(this);
         hd.setOrientation(LinearLayout.HORIZONTAL);
         hd.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -2524,7 +2559,23 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         hlp.bottomMargin = dp(2);
-        page.addView(hd, 4, hlp); // 终端区下方（日志跟随视图）
+        page.addView(hd, page.getChildCount() - 1, hlp); // 终端区标题（绿框上方）
+        bootTermScroll = new android.widget.ScrollView(this);
+        bootTermScroll.setVerticalScrollBarEnabled(true);
+        bootTerm = new TextView(this);
+        bootTerm.setTypeface(android.graphics.Typeface.MONOSPACE);
+        bootTerm.setTextSize(10);
+        bootTerm.setTextColor(Color.parseColor("#33FF66"));
+        bootTerm.setBackgroundColor(Color.parseColor("#0A0F0A"));
+        int p = dp(8);
+        bootTerm.setPadding(p, p, p, p);
+        // vc100：空态占位——绿框绝不裸空（李浩"空白段"观感的另一半来源）
+        bootTerm.setText("（等待启动事件…）");
+        bootTermScroll.addView(bootTerm);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(180));
+        lp.topMargin = dp(8);
+        page.addView(bootTermScroll, page.getChildCount() - 1, lp); // 绿框（标题下方、回主页按钮上方）
         refreshTerminal();
     }
 
@@ -2600,10 +2651,10 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** vc99：阶段进度清单渲染（李浩 12-17"拉起页要有阶段进度"）。
-     *  从 BootLogFeed.snapshotLines() 扫本轮行，按 STAGE_DEFS 关键词推进各步状态：
-     *  ✓ 完成（淡绿）/ ▶ 进行中（亮黄加粗，对齐旧清单 RUN 色）/ ⏳ 待办（灰）。
-     *  真失败（行含"拉起失败"）只对当前已 RUN 的最深一步标红——平时绝无红字（vc95 教训）。
+    /** vc99/vc100：阶段进度清单渲染（李浩 12-17"拉起页要有阶段进度"）。
+     *  vc100 改"渐进揭示"（治"闪现"）：先按日志判真相（连续 DONE 数），再让显示游标
+     *  stageRevealCount 每 STAGE_DWELL_MS 只前进一格，未揭示的行保持 ⏳，正在揭示那行显 ▶。
+     *  三态：✓完成（淡绿）/ ▶进行中（亮黄加粗）/ ⏳待办（灰）；真失败才对最深行标红（vc95 口径）。
      *  由 refreshTerminal() 现有 ticker 驱动（每 500ms），零新线程；拉起页不在位时零动作。
      *  "只看本轮"天然成立：resetSession("relaunch") 在链开头清空内存流，快照里没有旧轮行。 */
     private void renderStageProgress() {
@@ -2612,9 +2663,8 @@ public class MainActivity extends Activity {
         View v = findByTag((android.view.ViewGroup) top, STAGE_PROGRESS_TAG);
         if (!(v instanceof TextView)) return;
         java.util.List<BootLogFeed.Line> lines = BootLogFeed.snapshotLines();
-        // 逐阶段判定：done 命中即 DONE（不再降级）；run 命中且未 done 即 RUN。
-        // 深度推进：后面的阶段只允许在前面 DONE 后才亮 RUN，防乱序行误点亮。
-        int[] state = new int[STAGE_DEFS.length]; // 0=待办 1=进行中 2=完成 3=失败
+        // ---- 先按日志判"真相态"：done 命中即 DONE（不降级）；run 命中且前一步已完成即 RUN。
+        int[] truth = new int[STAGE_DEFS.length]; // 0=pending 1=run 2=done
         int deepestRun = -1;
         for (int i = 0; i < STAGE_DEFS.length; i++) {
             StageDef d = STAGE_DEFS[i];
@@ -2624,36 +2674,61 @@ public class MainActivity extends Activity {
                 if (!done && containsAny(t, d.doneKeys)) done = true;
                 if (!run && containsAny(t, d.runKeys)) run = true;
             }
-            if (done) { state[i] = 2; deepestRun = i; }
-            else if (run && (i == 0 || state[i - 1] == 2)) { state[i] = 1; deepestRun = i; }
+            if (done) { truth[i] = 2; deepestRun = i; }
+            else if (run && (i == 0 || truth[i - 1] == 2)) { truth[i] = 1; deepestRun = i; }
         }
-        // 真失败：本轮流里出现"拉起失败"行 → 最深已 RUN 的步骤标失败（红；其余不动）。
+        // 真失败：本轮流出现"拉起失败"→最深已 RUN 行标失败（其余不动），并立即揭示到底。
+        boolean failed = false;
         for (BootLogFeed.Line l : lines) {
-            if (l.text != null && l.text.contains("拉起失败") && deepestRun >= 0) {
-                state[deepestRun] = 3;
-            }
+            if (l.text != null && l.text.contains("拉起失败")) failed = true;
         }
+        // 连续 DONE 前缀长度=真相完成进度
+        int trueDone = 0;
+        for (int k = 0; k < truth.length; k++) { if (truth[k] == 2) trueDone = k + 1; else break; }
+        stageTrueDone = trueDone;
+        // ---- 显示游标推进（节流）：每次 tick 最多前进一格，且不超过真相完成数（失败时直接追平）。
+        long now = System.currentTimeMillis();
+        if (failed) {
+            stageRevealCount = STAGE_DEFS.length; // 失败：一次揭示到最深（失败行红），不拖节奏
+            stageLastAdvanceMs = now;
+        } else if (stageRevealCount < trueDone
+                && (stageLastAdvanceMs == 0 || now - stageLastAdvanceMs >= STAGE_DWELL_MS)) {
+            stageRevealCount = Math.min(stageRevealCount + 1, trueDone);
+            stageLastAdvanceMs = now;
+        }
+        // ---- 逐行渲染：row < revealCount 显真相；row == revealCount（下一条待揭示）显"进行中"；其余 ⏳
         android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
         int doneCnt = 0;
         for (int i = 0; i < STAGE_DEFS.length; i++) {
             if (i > 0) sb.append("\n");
+            int disp; // 该行显示态 0/1/2/3
+            if (failed && i == deepestRun && deepestRun >= 0) {
+                disp = 3; // 失败行红
+            } else if (i < stageRevealCount) {
+                disp = truth[i]; // 已揭示：真态（done=2 / run=1）
+            } else if (i == stageRevealCount && stageRevealCount < STAGE_DEFS.length) {
+                // 下一条即将/正在揭示：显 ▶ 进行中（黄），让人看到"正在做这一步"
+                disp = 1;
+            } else {
+                disp = 0; // 待办 ⏳
+            }
             String head; int color;
-            switch (state[i]) {
-                case 2:  head = "✓ "; color = Color.parseColor("#7FE39B"); doneCnt++; break; // 完成=淡绿（中性偏绿）
-                case 1:  head = "▶ "; color = Color.parseColor("#E8B84C"); break;            // 进行中=亮黄（对齐旧清单）
-                case 3:  head = "✗ "; color = Color.parseColor("#FF5C5C"); break;            // 真失败=红（唯一红字出口）
+            switch (disp) {
+                case 2:  head = "✓ "; color = Color.parseColor("#7FE39B"); doneCnt++; break; // 完成=淡绿
+                case 1:  head = "▶ "; color = Color.parseColor("#E8B84C"); break;            // 进行中=亮黄
+                case 3:  head = "✗ "; color = Color.parseColor("#FF5C5C"); break;            // 真失败=红
                 default: head = "⏳ "; color = Color.parseColor("#777777"); break;            // 待办=灰
             }
             String line = head + STAGE_DEFS[i].name;
-            if (state[i] == 3) line += "（失败，详情见日志）";
+            if (disp == 3) line += "（失败，详情见日志）";
             int from = sb.length();
             sb.append(line);
             sb.setSpan(new android.text.style.ForegroundColorSpan(color), from, sb.length(),
                     android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-            if (state[i] == 1) sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+            if (disp == 1) sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
                     from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
-        // 全完成：尾部追加一行就绪标记（淡绿），与 ready 状态行呼应
+        // 全完成（揭示追平全部真实 DONE）：尾部追加就绪标记（淡绿），与 ready 状态行呼应
         if (doneCnt == STAGE_DEFS.length) {
             sb.append("\n");
             int from = sb.length();
@@ -2662,7 +2737,22 @@ public class MainActivity extends Activity {
                     from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         ((TextView) v).setText(sb);
+        // vc100：拉起链已结束（relaunchTickerOn=false）但揭示还没追平真相 → 续跑 ticker 到追平，
+        //   让最后几步也能逐个可见地亮起来（不是"链结束即定格"）。纯 UI 重绘，不涉引擎。
+        if (!relaunchTickerOn && !failed && stageRevealCount < stageTrueDone
+                && bootTerm != null && !isFinishing()) {
+            bootTerm.removeCallbacks(stageRevealTick);
+            bootTerm.postDelayed(stageRevealTick, STAGE_DWELL_MS);
+        }
     }
+
+    /** vc100：链已结束但揭示未追平时，靠它续跑一次重绘（只调 refreshTerminal 推进游标）。 */
+    private final Runnable stageRevealTick = new Runnable() {
+        @Override public void run() {
+            if (isFinishing()) return;
+            refreshTerminal();
+        }
+    };
 
     /** vc99：text 是否含 keys 任一子串（空 keys=永不命中）。 */
     private static boolean containsAny(String text, String[] keys) {
@@ -3053,7 +3143,7 @@ public class MainActivity extends Activity {
         if (isFinishing()) return;
         if (controlReady()) {
             if (isFinishing()) return;
-            enterPanel("http://127.0.0.1:3093/", true);
+            enterPanelDelayedForReveal(); // vc100：全绿后留 1.2s 可见停留再进（纯展示，不碰闸）
             return;
         }
         // 未就绪：无论哪个出口来的，都保证拉起页在位（状态行可见），再由闸门统一等。
@@ -3084,7 +3174,7 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             runOnUiThread(new Runnable() { @Override public void run() {
-                                if (!isFinishing()) enterPanel("http://127.0.0.1:3093/", true);
+                                if (!isFinishing()) enterPanelDelayedForReveal();
                             } });
                             return;
                         }
@@ -3112,6 +3202,37 @@ public class MainActivity extends Activity {
                 }
             }
         }, "aiyayi-control-ready-gate").start();
+    }
+
+    /** vc100（李浩 12-17）：5 步全绿 → 进控制页之间留 1.2s 可见停留——让李浩看清
+     *  "全绿了/✓ 环境就绪，正在进入控制页…"这个终态，不再一绿就闪进。
+     *  ★纯展示停留：只 Handler.postDelayed 延后进页，不动双活闸判据、不阻塞、不新增长轮询、
+     *  绝不 stop/kill/restart 引擎。短路由/环境本就活着（未跑全量链）时直接进、不加等待。
+     *  全绿揭示未追平时先等揭示追平再留停留，避免"没看清就进"。 */
+    private void enterPanelDelayedForReveal() {
+        if (isFinishing()) return;
+        if (!stageChainActive) { // 没跑全量链（短路由/已就绪）：保持原行为，直接进
+            enterPanel("http://127.0.0.1:3093/", true);
+            return;
+        }
+        // 揭示追赶等待：全绿真相已到位但展示游标未追平时，最多再给 STAGE_DWELL_MS * 步数 的短窗
+        long pending = (long) (STAGE_DEFS.length - stageRevealCount) * STAGE_DWELL_MS;
+        final long delay = Math.max(1200L, Math.min(pending + 1200L, 3200L)); // 1.2s 起，最多 3.2s
+        // 停留期间持续刷新清单（让最后一步也逐个可见地亮起），用一次性 runner 而非新 ticker
+        final Runnable revealRunner = new Runnable() {
+            int ticks = 0;
+            final int maxTicks = (int) (delay / STAGE_DWELL_MS) + 1;
+            @Override public void run() {
+                if (isFinishing()) return;
+                refreshTerminal(); // 推进揭示游标 + 重绘"正在进入控制页…"
+                if (++ticks < maxTicks) {
+                    stageUiHandler.postDelayed(this, STAGE_DWELL_MS);
+                } else {
+                    enterPanel("http://127.0.0.1:3093/", true);
+                }
+            }
+        };
+        stageUiHandler.postDelayed(revealRunner, STAGE_DWELL_MS);
     }
 
     /** vc98：确保拉起页在位（bootPage 已在位则只补建日志区；不在位则 showEngineDown 建页）。 */
