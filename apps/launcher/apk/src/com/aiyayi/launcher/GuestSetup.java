@@ -59,8 +59,8 @@ public final class GuestSetup {
         stripRemoteJumpPatch(rootfs); // 2026-12-10 李浩裁决：设备标签卡套娃有害（面板套面板/云端跳不回），摘除不再回填
         verifyPythonLauncher(rootfs); // vc42 ①：python3 路径存在性校验，失败显式报错不静默
         ensureUserWorkspace();       // vc83 ②：/sdcard/aiyayi/dsh-workspace 用户存储保底双建（launcher.py startup 段第二道）
-        migrateLegacyWorkspace();    // vc83 ③：私有层老工作区数据检测+搬移（检测档；全自动搬移=TODO）
-        seedWorkspaceEntities();     // vc113：工作区两实体预置（默认+短路径，rootfs 解包后引擎拉起前）
+        migrateLegacyWorkspace(rootfs);    // vc83 ③：私有层老工作区数据检测（vc113 订正为 rootfs 相对口径；检测档，只报不动）
+        seedWorkspaceEntities(rootfs); // vc113：工作区两实体预置（默认+短路径，rootfs 解包后引擎拉起前）
     }
 
     /**
@@ -473,10 +473,14 @@ public final class GuestSetup {
      * 全新装（无老数据），检测档不碰验收路径，全自动搬移列为下期 TODO。老数据原位不动
      * 意味着升级老机后引擎照旧走老位，不丢数据；boot-log 留排查入口。
      */
-    static void migrateLegacyWorkspace() {
+    static void migrateLegacyWorkspace(File rootfs) {
         try {
-            File wsJson = new File(storagesDir(), "workspace.json");
-            File sessDir = new File(DSH_HOME, "sessions");
+            // vc113 订正（21:14 根因评估）：原 storagesDir()/DSH_HOME 皆宿主绝对路径
+            // /root/.dsh-launch——APK 是 proot 外宿主进程，不是引擎读的那份，检测对象
+            // 形同虚设（宿主位永远 isFile=false，检测永不触发）。改 rootfs 相对路径，
+            // 检测对象与引擎读取位一致。只订正口径，检测档语义（只报不动）不变。
+            File wsJson = new File(rootfs, "root/.dsh-launch/storages/workspace.json");
+            File sessDir = new File(rootfs, "root/.dsh-launch/sessions");
             boolean hasWs = wsJson.isFile();
             boolean hasSess = sessDir.isDirectory() && sessDir.list() != null && sessDir.list().length > 0;
             if (hasWs || hasSess) {
@@ -506,9 +510,13 @@ public final class GuestSetup {
     static final String WS_DEFAULT_ID = "8e1f2a3b-1111-4111-8111-000000000001";
     static final String WS_SHORT_ID  = "8e1f2a3b-2222-4222-8222-000000000002";
 
-    static void seedWorkspaceEntities() {
+    static void seedWorkspaceEntities(File rootfs) {
         try {
-            File wsJson = new File(storagesDir(), "workspace.json");
+            // vc113 修（21:14 根因）：原用 storagesDir()=宿主绝对路径 /root/.dsh-launch/storages
+            // ——APK 是 proot 外的宿主进程，那不是引擎读的那份；引擎在 proot 里读的 DSH_HOME
+            // 对应根文件系统 rootfs/root/.dsh-launch。改 rootfs 相对路径（与 writeAiPatch/
+            // deployLauncher 同口径），写入失败不再静默（boot-log 落真话）。
+            File wsJson = new File(rootfs, "root/.dsh-launch/storages/workspace.json");
             File defDir = new File(USER_WS_ROOT, "deepseek-harness/default-workspace");
             File shortDir = new File("/sdcard/aiyayi/workspace");
             defDir.mkdirs();   // 两目录先在位（path 须为已存在目录的 realpath）
@@ -528,7 +536,8 @@ public final class GuestSetup {
                 root.put("global", freshGlobal(defPath, shortPath, ts));
                 root.put("tables", freshTables(defPath, shortPath, ts));
                 atomicWriteJson(wsJson, root);
-                BootLogFeed.ok("[vc113] 工作区两实体预置完成（默认+短路径）→ " + wsJson);
+                BootLogFeed.ok("[vc113] 工作区两实体预置完成（默认+短路径，2 entities）→ " + wsJson
+                        + "（引擎读取位=rootfs/root/.dsh-launch/storages/）");
                 return;
             }
 
@@ -560,7 +569,10 @@ public final class GuestSetup {
             atomicWriteJson(wsJson, root);
             BootLogFeed.ok("[vc113] 工作区预置补全（默认/短路径）→ " + wsJson);
         } catch (Throwable t) {
-            BootLogFeed.fail("[vc113] 工作区预置异常（不挡拉起）: " + t.getClass().getSimpleName());
+            BootLogFeed.fail("[vc113] 工作区预置异常（不挡拉起）: " + t.getClass().getSimpleName()
+                    + " 目标=" + (rootfs != null
+                        ? new File(rootfs, "root/.dsh-launch/storages/workspace.json").getAbsolutePath()
+                        : "rootfs=null"));
         }
     }
 
@@ -641,11 +653,18 @@ public final class GuestSetup {
 
     /** 原子写 JSON（先写 .tmp 再 rename，避免半截文件被引擎读到）。 */
     private static void atomicWriteJson(File f, JSONObject obj) throws Exception {
+        File parent = f.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new Exception("workspace.json 父目录不可建: " + parent.getAbsolutePath());
+        }
         File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
         FileOutputStream o = new FileOutputStream(tmp);
         o.write(obj.toString(2).getBytes("UTF-8"));
         o.close();
-        tmp.renameTo(f);
+        if (!tmp.renameTo(f)) {
+            // vc113 修：rename 失败不静默，抛给外层 catch 落 boot-log 真话
+            throw new Exception("workspace.json 原子 rename 失败: tmp=" + tmp.getAbsolutePath());
+        }
     }
 
     // ---- ⑥ 桥件部署：A 批不部署（auth/bridge 源在 DSH-Go 侧，挂载依赖 import map 槽位，
