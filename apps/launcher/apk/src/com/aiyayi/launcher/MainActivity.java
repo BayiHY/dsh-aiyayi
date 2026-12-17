@@ -1259,7 +1259,7 @@ public class MainActivity extends Activity {
         page.setPadding(p, p, p, p);
 
         TextView title = new TextView(this);
-        title.setText("自家环境未运行");
+        title.setText("娅伊面板正在启动");
         title.setTextColor(Color.WHITE);
         title.setTextSize(20);
         title.setTypeface(Typeface.DEFAULT_BOLD);

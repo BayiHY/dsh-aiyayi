@@ -1917,7 +1917,7 @@ public class MainActivity extends Activity {
         page.setPadding(p, p, p, p);
 
         TextView title = new TextView(this);
-        title.setText("自家环境未运行");
+        title.setText("娅伊面板正在启动");
         title.setTextColor(Color.WHITE);
         title.setTextSize(20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1964,6 +1964,18 @@ public class MainActivity extends Activity {
         ready.setTag(READY_STATUS_TAG);
         ready.setText("⏳ 正在启动环境，等控制页就绪…");
         page.addView(ready);
+
+        // ---- vc99：阶段进度清单（计时行下方；每步三态 ⏳待办/▶进行中/✓完成）----
+        // 数据源=BootLogFeed 本轮内存流（resetSession 已在链开头清空，天然只看本轮）；
+        // 渲染走 renderStageProgress()，由 refreshTerminal() 的现有 ticker 驱动，零新线程。
+        final TextView stages = new TextView(this);
+        stages.setTag(STAGE_PROGRESS_TAG);
+        stages.setTypeface(Typeface.MONOSPACE);
+        stages.setTextSize(12);
+        stages.setGravity(android.view.Gravity.START);
+        stages.setPadding(dp(8), dp(6), dp(8), dp(2));
+        stages.setTextColor(Color.parseColor("#AAAAAA"));
+        page.addView(stages);
 
         // ---- vc84 ④真实死因行（K20"no such adb"误导案收口）：拉起失败时透出引擎
         //      真实死因（boot-log 漏斗捕获的版本闸/ERR_* 行），不再只给笼统 adb 文案。
@@ -2078,6 +2090,33 @@ public class MainActivity extends Activity {
     private static volatile boolean controlPollInFlight = false;
     /** vc98：拉起页"环境/控制页就绪状态"行（启动中…/已就绪），按 tag 命中防重建后失联。 */
     private static final String READY_STATUS_TAG = "vc98.readyStatus";
+
+    // ==================== vc99：拉起页"阶段进度清单"（数据源=BootLogFeed 本轮内存流） ====================
+    // 李浩 12-17：拉起页只有干巴巴计时，看不到"进行到哪一步"。新增 5 步三态清单。
+    // 数据源选型：BootLogFeed.snapshotLines()（本轮内存流），不新接 EngineManager 回调——
+    //  ①所有 stage()/ok()/fail() 都汇入 BootLogFeed，关键词齐备，无需新增回调管道；
+    //  ②resetSession("relaunch") 在拉起链开头清空内存流，"只看本轮"天然成立，绝不播种旧 FAIL 行（vc95 教训）；
+    //  ③流内已脱敏（token 前缀打码），无凭据泄漏；
+    //  ④复用现有 refreshTerminal() 500ms ticker 刷新，不开新线程。
+    private static final String STAGE_PROGRESS_TAG = "vc99.stageProgress";
+    /** 阶段定义：name=展示名；matchDone=完成判据（BootLogFeed 行 text 含其一即 DONE）；
+     *  matchRun=进行中判据（含其一即 RUN，优先于 pending）。序号对齐 boot-log 实际阶段。 */
+    private static final class StageDef {
+        final String name;
+        final String[] doneKeys;
+        final String[] runKeys;
+        StageDef(String name, String[] doneKeys, String[] runKeys) {
+            this.name = name; this.doneKeys = doneKeys; this.runKeys = runKeys;
+        }
+    }
+    private static final StageDef[] STAGE_DEFS = {
+        new StageDef("清理旧环境", new String[]{"① 前置清扫完成"}, new String[]{"① 前置清扫"}),
+        new StageDef("启动面板（3093）", new String[]{"②b 管理页 3093 已就绪", "[panel] 独立面板 proot 已拉起"},
+                new String[]{"② proot 拉起", "②b 管理页 3093 未起", "[panel] 独立面板 proot"}),
+        new StageDef("获取访问凭证", new String[]{"③ token 捕获完成"}, new String[]{"③ token"}),
+        new StageDef("启动引擎（3092）", new String[]{"④ 引擎 HTTP 探活通过"}, new String[]{"④ 引擎 HTTP 探活失败", "引擎 HTTP 未应答"}),
+        new StageDef("环境就绪", new String[]{"⑤ 引擎就绪"}, new String[]{}),
+    };
 
     /** vc21 ②：电池优化豁免引导（HyperOS 冻结主要来自电池优化）——未豁免时对话框引导
      *  跳系统 REQUEST_IGNORE_BATTERY_OPTIMIZATIONS 授权页，用户点一次即永久豁免；
@@ -2491,6 +2530,8 @@ public class MainActivity extends Activity {
 
     /** 日志区刷新：全量重绘（行数<百，代价可忽略）+失败行红色置顶复述+自动滚底。 */
     private void refreshTerminal() {
+        // vc99：阶段进度清单同批刷新（复用本 ticker，零新线程）
+        renderStageProgress();
         if (bootTerm == null) return;
         // v0.5.15 修【李浩目击颜色漂移】：旧实现用 plain.indexOf("\n", idx) 搜行界——
         // 行 text 内部含换行（pty 多行拼接必然出现）时一个逻辑行吃多个物理 \n，
@@ -2557,6 +2598,79 @@ public class MainActivity extends Activity {
         bootTermScroll.post(new Runnable() {
             @Override public void run() { bootTermScroll.fullScroll(android.view.View.FOCUS_DOWN); }
         });
+    }
+
+    /** vc99：阶段进度清单渲染（李浩 12-17"拉起页要有阶段进度"）。
+     *  从 BootLogFeed.snapshotLines() 扫本轮行，按 STAGE_DEFS 关键词推进各步状态：
+     *  ✓ 完成（淡绿）/ ▶ 进行中（亮黄加粗，对齐旧清单 RUN 色）/ ⏳ 待办（灰）。
+     *  真失败（行含"拉起失败"）只对当前已 RUN 的最深一步标红——平时绝无红字（vc95 教训）。
+     *  由 refreshTerminal() 现有 ticker 驱动（每 500ms），零新线程；拉起页不在位时零动作。
+     *  "只看本轮"天然成立：resetSession("relaunch") 在链开头清空内存流，快照里没有旧轮行。 */
+    private void renderStageProgress() {
+        View top = ((android.view.ViewGroup) findViewById(android.R.id.content)).getChildAt(0);
+        if (!(top instanceof android.view.ViewGroup)) return;
+        View v = findByTag((android.view.ViewGroup) top, STAGE_PROGRESS_TAG);
+        if (!(v instanceof TextView)) return;
+        java.util.List<BootLogFeed.Line> lines = BootLogFeed.snapshotLines();
+        // 逐阶段判定：done 命中即 DONE（不再降级）；run 命中且未 done 即 RUN。
+        // 深度推进：后面的阶段只允许在前面 DONE 后才亮 RUN，防乱序行误点亮。
+        int[] state = new int[STAGE_DEFS.length]; // 0=待办 1=进行中 2=完成 3=失败
+        int deepestRun = -1;
+        for (int i = 0; i < STAGE_DEFS.length; i++) {
+            StageDef d = STAGE_DEFS[i];
+            boolean done = false, run = false;
+            for (BootLogFeed.Line l : lines) {
+                String t = l.text == null ? "" : l.text;
+                if (!done && containsAny(t, d.doneKeys)) done = true;
+                if (!run && containsAny(t, d.runKeys)) run = true;
+            }
+            if (done) { state[i] = 2; deepestRun = i; }
+            else if (run && (i == 0 || state[i - 1] == 2)) { state[i] = 1; deepestRun = i; }
+        }
+        // 真失败：本轮流里出现"拉起失败"行 → 最深已 RUN 的步骤标失败（红；其余不动）。
+        for (BootLogFeed.Line l : lines) {
+            if (l.text != null && l.text.contains("拉起失败") && deepestRun >= 0) {
+                state[deepestRun] = 3;
+            }
+        }
+        android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder();
+        int doneCnt = 0;
+        for (int i = 0; i < STAGE_DEFS.length; i++) {
+            if (i > 0) sb.append("\n");
+            String head; int color;
+            switch (state[i]) {
+                case 2:  head = "✓ "; color = Color.parseColor("#7FE39B"); doneCnt++; break; // 完成=淡绿（中性偏绿）
+                case 1:  head = "▶ "; color = Color.parseColor("#E8B84C"); break;            // 进行中=亮黄（对齐旧清单）
+                case 3:  head = "✗ "; color = Color.parseColor("#FF5C5C"); break;            // 真失败=红（唯一红字出口）
+                default: head = "⏳ "; color = Color.parseColor("#777777"); break;            // 待办=灰
+            }
+            String line = head + STAGE_DEFS[i].name;
+            if (state[i] == 3) line += "（失败，详情见日志）";
+            int from = sb.length();
+            sb.append(line);
+            sb.setSpan(new android.text.style.ForegroundColorSpan(color), from, sb.length(),
+                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (state[i] == 1) sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD),
+                    from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        // 全完成：尾部追加一行就绪标记（淡绿），与 ready 状态行呼应
+        if (doneCnt == STAGE_DEFS.length) {
+            sb.append("\n");
+            int from = sb.length();
+            sb.append("✓ 环境就绪，正在进入控制页…");
+            sb.setSpan(new android.text.style.ForegroundColorSpan(Color.parseColor("#7FE39B")),
+                    from, sb.length(), android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        ((TextView) v).setText(sb);
+    }
+
+    /** vc99：text 是否含 keys 任一子串（空 keys=永不命中）。 */
+    private static boolean containsAny(String text, String[] keys) {
+        if (keys == null) return false;
+        for (String k : keys) {
+            if (k != null && !k.isEmpty() && text.contains(k)) return true;
+        }
+        return false;
     }
 
     /** 自举引导页（v0.5.0）：检测 DSH-Go → 展示状态 → 用户主动点「拉起环境」才开跑（绝不静默自动）。 */

@@ -366,7 +366,7 @@ ALL-GREEN + 桥动词对表 16/16；无障碍真机行为/迁移迁移效果等�
    弹窗文案/行内校验/1 分钟有效期提示从此真正可见。教训：裸 `create()`+`setButton` 的
    AlertDialog 不带 setView 就是空壳，以后弹窗先问"view 挂哪了"。
 2. **环境未运行插页（覆盖装/杀进程后引导，不自动拉）**：onCreate 检测 rootfs 已就位但
-   3090 不可达且 EngineManager 未在跑 → 「自家环境未运行」插页（说明+「拉起环境」明显
+   3090 不可达且 EngineManager 未在跑 → 「娅伊面板正在启动」插页（说明+「拉起环境」明显
    按钮+失败原因行内显示+「先回主面板」退路）。拉起走 EngineManager.start（运行时就位，
    流量 0），完成自动进面板。EngineManager.rootfsDir 改 public（插页复用）。
 
