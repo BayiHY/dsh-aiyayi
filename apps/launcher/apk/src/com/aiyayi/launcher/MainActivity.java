@@ -2957,7 +2957,7 @@ public class MainActivity extends Activity {
                         "插件对齐（dsh-aiyayi · 官方源）",
                         "守卫脚本/patch 落位",
                         "引擎启动（3090 探活）"});
-                bootChecklistTicker(4000, chkTick, 0,
+                bootChecklistTicker(1000, chkTick, 0, // vc114：4000→1000（李浩"秒计时 2-3 秒才跳"→每秒更新；清单自身 ticker 含秒表+落盘字节）
                         new File(EngineManager.rootfsDir(MainActivity.this), "opt/dsh/node_modules"));
                 BootLogFeed.stage("第二段：引擎安装（npm 定版链，8 分钟量级，此段无百分比用心跳）");
                 final long[] t2 = {System.currentTimeMillis()};
@@ -3829,13 +3829,23 @@ public class MainActivity extends Activity {
      *  flag[0]=false 即停（调用链 finally 收）。 */
     private void bootChecklistTicker(final long tickMs, final boolean[] flag,
                                      final int watchIdx, final File watchDir) {
+        final long t0 = System.currentTimeMillis();
         new Thread(new Runnable() { @Override public void run() {
             while (!Thread.currentThread().isInterrupted() && flag[0]) {
                 try { Thread.sleep(tickMs); } catch (InterruptedException ie) { return; }
                 if (watchIdx >= 0 && watchDir != null && watchDir.isDirectory()) {
                     synchronized (CHK_LOCK) {
                         if ("RUN".equals(CHK_STATE[watchIdx])) {
-                            CHK_NOTE[watchIdx] = "落盘 " + fmtMb(dirSizeQuiet(watchDir));
+                            // vc114：npm 可视化——解析依赖段（落盘前）显示"解析依赖中·已等 Xs"，
+                            // 首字节落盘（watchDir 非空）切"落盘 X MB"。idealTree 96s+unpack 42s
+                            // 是 npm 跳不过的两段，可视化把"在动"亮出来（长空窗不再像冻死）。
+                            long bytes = dirSizeQuiet(watchDir);
+                            if (bytes > 0) {
+                                CHK_NOTE[watchIdx] = "落盘 " + fmtMb(bytes);
+                            } else {
+                                long sec = (System.currentTimeMillis() - t0) / 1000;
+                                CHK_NOTE[watchIdx] = "解析依赖中·已等 " + sec + "s";
+                            }
                         }
                     }
                 }

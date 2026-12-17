@@ -1696,7 +1696,7 @@ public class MainActivity extends Activity {
                         "插件对齐（dsh-aiyayi · 官方源）",
                         "守卫脚本/patch 落位",
                         "引擎启动（3092 探活）"});
-                bootChecklistTicker(4000, chkTick, 0,
+                bootChecklistTicker(1000, chkTick, 0, // vc105：4000→1000（同生产壳 vc114 同刀；清单 ticker 每秒更新秒表+落盘字节）
                         new File(EngineManager.rootfsDir(MainActivity.this), "opt/dsh/node_modules"));
                 MainActivity.EnvLedger.write(MainActivity.this, String.valueOf(r.version),
                         "localpack:" + src.tar.getName());
@@ -3550,13 +3550,22 @@ public class MainActivity extends Activity {
      *  （npm 无下载百分比回调的土法近似）。flag[0]=false 即停（调用链 finally 收）。 */
     private void bootChecklistTicker(final long tickMs, final boolean[] flag,
                                      final int watchIdx, final File watchDir) {
+        final long t0 = System.currentTimeMillis();
         new Thread(new Runnable() { @Override public void run() {
             while (!Thread.currentThread().isInterrupted() && flag[0]) {
                 try { Thread.sleep(tickMs); } catch (InterruptedException ie) { return; }
                 if (watchIdx >= 0 && watchDir != null && watchDir.isDirectory()) {
                     synchronized (CHK_LOCK) {
                         if ("RUN".equals(CHK_STATE[watchIdx])) {
-                            CHK_NOTE[watchIdx] = "落盘 " + fmtMb(dirSizeQuiet(watchDir));
+                            // vc105：npm 可视化（生产壳 vc114 同刀）——解析依赖段（落盘前）
+                            // 显示"解析依赖中·已等 Xs"，首字节落盘切"落盘 X MB"。
+                            long bytes = dirSizeQuiet(watchDir);
+                            if (bytes > 0) {
+                                CHK_NOTE[watchIdx] = "落盘 " + fmtMb(bytes);
+                            } else {
+                                long sec = (System.currentTimeMillis() - t0) / 1000;
+                                CHK_NOTE[watchIdx] = "解析依赖中·已等 " + sec + "s";
+                            }
                         }
                     }
                 }
