@@ -58,7 +58,10 @@ presence.apply({
 if (!handler) throw new Error('presence 没注册 agent/pre-step 监听器')
 
 const updateState = (args) => tools.get('update_state').execute(args)
-const stateFile = () => homeLib.stateFile()
+// 2026-12-19 状态分段：写入路径由 update_state 返回的 file 字段给出（带当前设备环境标记），
+// 读侧一律对齐这个路径——不再直接调 homeLib.stateFile()（它无 hints 会得到不同标记）。
+let statePath = null
+const stateFile = () => statePath
 
 const realUser = { id: 'u1', role: 'user', content: [{ type: 'text', text: '你好' }], source: { kind: 'user' } }
 /** 跑一次 pre-step，把注入的快照文本取回来。 */
@@ -70,6 +73,10 @@ const snapshotText = async () => {
   return result.messages[result.messages.length - 1].content.map((b) => b.text).join('\n')
 }
 
+// 2026-12-19 状态分段：先跑一次 pre-step 把 currentSessionId 游标设成 s1，
+// 之后写入/读取都走同一条 s1 标记，路径一致。
+await snapshotText()
+
 let ok = true
 const check = (label, cond, extra = '') => {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}${cond ? '' : `\n        ${String(extra)}`}`)
@@ -79,6 +86,7 @@ const check = (label, cond, extra = '') => {
 // (1) 写侧：content + rulesNote。
 const saved = await updateState({ content: '聊到检索优化，时间线模式已上线', rulesNote: '【调度·开场必查】升进 rules；recall 加了时间线模式（重启后生效）' })
 check('P4 写侧：返回 saved/updatedAt', saved.saved === true && typeof saved.updatedAt === 'string')
+statePath = saved.file
 const raw1 = readFileSync(stateFile(), 'utf8')
 const lines1 = raw1.split('\n')
 check('P4 写侧：state.md = 状态行 + 提醒行', lines1[0].endsWith('] 更新') && lines1[1].includes('聊到检索优化') && lines1[2].startsWith('【本会话动过的旧规矩/正典】') && lines1[2].includes('调度·开场必查'), JSON.stringify(lines1.slice(0, 4)))
