@@ -137,6 +137,163 @@ public class MainActivity extends Activity {
      *  弹窗时挂起；onRequestPermissionsResult 里授予后重新 grant，用毕置空）。 */
     private android.webkit.PermissionRequest pendingMicRequest;
 
+    // ==================== vc12x：鉴权失效自动恢复（壳侧探针+iframe 无感换新 token） ====================
+    // 背景（2026-12-19 00:20 ws-autoreload 调查+实弹探测坐实）：引擎 token=launchToken
+    // 进程级轮换，引擎重启后 WebView iframe（DSH 工作区）持旧 token URL → 3090 对 API
+    // 一律 401 → 用户表现=工作区"无法新建会话"。cookie 是 HttpOnly 主机域
+    // （CookieManager 读不到），面板的 dshIframeRefresh 只挂在"面板按钮重启完成"钩子——
+    // 壳自动重拉引擎（或引擎自行轮换）后 iframe 永不刷新。本段=壳侧兜底：
+    // 周期探针 + onPageFinished 探针，判定失效就向 3091 主文档注入 JS 换 iframe src。
+    // 红线：不改引擎、不改前端上游包、绝不自动重启引擎（重启归既有拉起链）。
+
+    /** 探针周期（毫秒）。引擎稳定运行时每 30s 查一次，开销=一次 evaluateJavascript。 */
+    private static final long AUTH_PROBE_INTERVAL_MS = 30_000L;
+    /** 恢复动作防抖窗：一次恢复后 90s 内不再重复（引擎崩溃重启窗口连报多次的教训，
+     *  22:58-23:01 连报 4 次——窗内反复刷 iframe 反而打断"用户在输入框打字"）。 */
+    private static final long AUTH_RECOVER_COOLDOWN_MS = 90_000L;
+    /** 探针冷启动延迟：onCreate 后先给拉起链/孤儿接管 40s，别在启动窗口乱探。 */
+    private static final long AUTH_PROBE_START_DELAY_MS = 40_000L;
+    /** 连续"引擎 HTTP 死"判死次数阈值——达阈值暂停探针（引擎没了，刷 iframe 无意义，
+     *  等拉起链收口后再探）。避免崩溃窗口每 30s 空转。 */
+    private static final int AUTH_ENGINE_DEAD_SKIP = 2;
+
+    private final Handler mAuthProbeHandler = new Handler(Looper.getMainLooper());
+    private Runnable mAuthProbeRunnable;
+    private volatile long mLastRecoverAt = 0L;
+    private volatile int mEngineDeadStreak = 0;
+    /** 恢复动作单飞标记：一次恢复在途（JS 已注入未回调）时不叠加第二次。 */
+    private volatile boolean mRecoverInFlight = false;
+
+    /** 启动探针心跳（onCreate 尾调用一次；幂等——重复调用不叠加）。 */
+    private void startAuthProbe() {
+        if (mAuthProbeRunnable != null) return; // 已在跑
+        mAuthProbeRunnable = new Runnable() {
+            @Override public void run() {
+                try { probeAuthStale(false); } catch (Throwable ignore) {}
+                mAuthProbeHandler.postDelayed(this, AUTH_PROBE_INTERVAL_MS);
+            }
+        };
+        mAuthProbeHandler.postDelayed(mAuthProbeRunnable, AUTH_PROBE_START_DELAY_MS);
+        EngineLog.append(this, "[auth-probe] 探针心跳挂上（" + (AUTH_PROBE_START_DELAY_MS / 1000)
+                + "s 后首轮，周期 " + (AUTH_PROBE_INTERVAL_MS / 1000) + "s）");
+    }
+
+    /**
+     * 探针主判定：壳内存 token（EngineManager.token()）是否比 WebView iframe 里的旧。
+     * 判定链（每步都短路，不满足直接返回）：
+     *  ①引擎没跑（running=false 或 token 空）→ 返回（拉起链负责，探针不掺和）；
+     *  ②在防抖冷却窗内 → 返回；
+     *  ③引擎 HTTP 不可达（连"401 门"都没有）→ 计死数，达 AUTH_ENGINE_DEAD_SKIP 暂停
+     *    到恢复（崩溃窗口静默，不刷 iframe）；
+     *  ④WebView 主文档不是 3091 面板页 → 返回（自测壳/引擎直载形态不适用）；
+     *  ⑤注入 JS 读 iframe.src 的 token 与内存 token 比对：相等=健康（清死数）；
+     *    不等（iframe 有 token 且主文档在 /dsh 视图）=失效 → 换 src。
+     * 判据②③⑤合并收口，只在"引擎活+主文档在面板页+token 确实错位"时动作——天然防抖。
+     */
+    private void probeAuthStale(final boolean fromPageLoad) {
+        if (isFinishing() || mWebView == null) return;
+        final String curTok = EngineManager.token();
+        if (curTok == null || curTok.isEmpty() || !EngineManager.isRunning()) return; // ①
+        long now = System.currentTimeMillis();
+        if (now - mLastRecoverAt < AUTH_RECOVER_COOLDOWN_MS) return; // ②冷却窗统一管，页面触发也不例外（防崩溃窗口页面反复加载连刷）
+        // ③引擎 HTTP 可达性：401/200 都算门在听；超时/拒连=死，累计静默
+        boolean engineReachable = false;
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + EngineManager.ENGINE_PORT + "/").openConnection();
+            c.setConnectTimeout(1500); c.setReadTimeout(1500);
+            int code = c.getResponseCode();
+            c.disconnect();
+            engineReachable = (code > 0);
+        } catch (Throwable ignore) {}
+        if (!engineReachable) {
+            mEngineDeadStreak++;
+            if (mEngineDeadStreak >= AUTH_ENGINE_DEAD_SKIP) {
+                EngineLog.append(this, "[auth-probe] 引擎 HTTP 连续 " + mEngineDeadStreak
+                        + " 轮不可达——探针暂停（等拉起链收口）");
+            }
+            return;
+        }
+        mEngineDeadStreak = 0;
+        // ④主文档必须是面板页（iframe 形态才适用；引擎直载页无 iframe 池）。端口用
+        // GuestSetup.PANEL_PORT（变体感知：生产 3091/自测壳同值），不写死。
+        String wvUrl = null;
+        try { wvUrl = mWebView.getUrl(); } catch (Throwable ignore) {}
+        if (wvUrl == null || !wvUrl.startsWith("http://127.0.0.1:" + GuestSetup.PANEL_PORT)) return; // ④
+        if (mRecoverInFlight) return;
+        // ⑤读 iframe token 并比对（JS 在面板主文档上下文执行；iframe.src 是 DOM 属性，
+        // 跨源只挡 contentDocument 不挡属性读写）。选择器收窄到「本引擎端口带 token 的
+        // iframe」——remote/official 标签的 iframe 不带本引擎 token 参数，绝不被误伤。
+        final String js =
+            "(function(){try{" +
+            "var f=document.querySelector('iframe[src*=\\\"127.0.0.1:" + EngineManager.ENGINE_PORT + "/?token=\\\"]');" +
+            "if(!f) return 'no-iframe';" +
+            "var s=f.getAttribute('src')||'';" +
+            "var m=s.match(/[?&]token=([A-Za-z0-9_.\\-]+)/);" +
+            "return m?m[1]:'no-token';" +
+            "}catch(e){return 'err:'+e.message}})()";
+        try {
+            mWebView.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String v) {
+                    try {
+                        String r = v == null ? "" : v.replaceAll("^\"|\"$", "");
+                        if ("no-iframe".equals(r)) return;           // 没开过 DSH 页：无事
+                        if (r.startsWith("err:") || "no-token".equals(r)) return; // 读不动：不猜不动作
+                        final String iframeTok = r;
+                        if (iframeTok.equals(curTok)) {              // 健康（iframe 与引擎同 token）
+                            mEngineDeadStreak = 0;
+                            return;
+                        }
+                        // 失效坐实：iframe 持旧 token 且引擎新 token 在内存——换 src
+                        recoverIframe(curTok);
+                    } catch (Throwable ignore) {}
+                }
+            });
+        } catch (Throwable ignore) {}
+    }
+
+    /**
+     * 恢复动作：向面板主文档注入 JS，把 DSH iframe 的 src 换成带新 token 的引擎 URL。
+     * ★不做 viewDsh hidden 门（评估后删）：换 iframe.src 只重载 iframe 自己的文档，
+     *  面板控制台 DOM 与用户在面板页的任何输入零触碰；DSH 视图隐藏时换 src=后台预热，
+     *  用户切回 DSH 时已是新会话（比等到切回再修少一次白屏）。要保护的输入只有
+     *  iframe 内未发送文本——401 态下它反正发不出去（发送必 401），与面板
+     *  dshIframeRefresh（重启完成钩子）同语义：换新地址打断的是已死会话。
+     * ★防抖：mLastRecoverAt 冷却窗在探针入口②统一判；本方法自身只在
+     *  "探针判定失效"后单飞执行（mRecoverInFlight 防叠加）。
+     */
+    private void recoverIframe(final String newTok) {
+        if (mRecoverInFlight) return;
+        mRecoverInFlight = true;
+        mLastRecoverAt = System.currentTimeMillis();
+        final String js =
+            "(function(){try{" +
+            "var f=document.querySelector('iframe[src*=\\\"127.0.0.1:" + EngineManager.ENGINE_PORT + "/?token=\\\"]');" +
+            "if(!f) return 'no-iframe';" +
+            "f.src='http://127.0.0.1:" + EngineManager.ENGINE_PORT + "/?token=" + newTok + "';" +
+            "return 'ok';" +
+            "}catch(e){return 'err:'+e.message}})()";
+        try {
+            mWebView.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String v) {
+                    mRecoverInFlight = false;
+                    String r = v == null ? "" : v.replaceAll("^\"|\"$", "");
+                    if ("ok".equals(r)) {
+                        EngineLog.append(MainActivity.this, "[auth-recover] DSH iframe 已换新 token URL（旧 token 401 错位实证，新 token 前缀 "
+                                + newTok.substring(0, Math.min(4, newTok.length())) + "***）");
+                        BootLogFeed.ok("[auth-recover] 鉴权失效自动恢复：DSH 页已无感换新地址");
+                    } else {
+                        // no-iframe（探针→恢复间 iframe 消失）/err：冷却窗已记，90s 后探针再判
+                        EngineLog.append(MainActivity.this, "[auth-recover] 恢复未执行（" + r + "）——冷却窗照记");
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            mRecoverInFlight = false;
+            EngineLog.append(this, "[auth-recover] 注入失败: " + t.getClass().getSimpleName());
+        }
+    }
+
     // ---- vc61（2026-12-06）：壳层下拉刷新（观察式，零新依赖，不引 androidx）----
     // 手势全程旁观（dispatchTouchEvent 只读不消费、不注入），WebView 滚动行为零劫持：
     // 未到顶的下拉照常滚页面；到顶（scrollY==0，含内容不足一屏）继续下拉超阈值才 reload。
@@ -436,6 +593,12 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (!mLoadedOnce && url != null && url.startsWith("http://127.0.0.1:")) mLoadedOnce = true;
+                // vc12x：主文档（3091 面板页）加载完成即探一次——引擎刚轮换完 token、面板页
+                // 已经重载的场景，靠页面加载这个天然时机即时恢复，不等 30s 心跳（页面级触发
+                // 不受冷却窗约束，但内部仍走同一判据链，绝不停探也不乱刷）。
+                if (url != null && url.startsWith("http://127.0.0.1:" + GuestSetup.PANEL_PORT)) {
+                    try { probeAuthStale(true); } catch (Throwable ignore) {}
+                }
             }
         });
 
@@ -592,6 +755,7 @@ public class MainActivity extends Activity {
         // 严格绑"控制页真就绪"放行：3090+3091 HTTP 双活才进；未就绪持续停拉起页轮询，
         // 就绪了自动进。不拉起时不建拉起页（由引擎检查链负责点火，避免抢引擎管理权）。
         handleDeepLinkIntent(getIntent()); // vc54 ①：冷启动带 aiyayi:// 深链（浏览器兜底跳转）
+        startAuthProbe(); // vc12x：鉴权失效自动恢复探针（周期探 iframe token vs 内存 token）
     }
 
     @Override
@@ -642,6 +806,9 @@ public class MainActivity extends Activity {
             refreshLocalPack();
             refreshBattExemptCard(); // vc113：授权/回前台复检豁免卡显隐（豁免成功即隐藏）
         }
+        // vc12x：回前台即时探一次——APP 被系统回收/切后台再回时引擎可能已轮换 token，
+        // onResume 是比 30s 心跳更快的自然时机（仍走冷却窗/判据链，不乱刷）。
+        try { probeAuthStale(false); } catch (Throwable ignore) {}
     }
 
     // ==================== fix8：存储权限自检引导 ====================
@@ -4584,6 +4751,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // vc12x：撤探针心跳，防 handler 持有 Activity 泄漏 / 销毁后回调
+        if (mAuthProbeRunnable != null) {
+            mAuthProbeHandler.removeCallbacks(mAuthProbeRunnable);
+            mAuthProbeRunnable = null;
+        }
         if (mWebView != null) mWebView.destroy();
         super.onDestroy();
     }
