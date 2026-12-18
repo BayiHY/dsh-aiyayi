@@ -472,7 +472,7 @@ public final class EngineManager {
         argv.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         argv.add("LANG=C.UTF-8");
         argv.add("TERM=xterm-256color");
-        argv.add("TMPDIR=/tmp");
+        argv.add("TMPDIR=/sdcard/aiyayi/tmp"); // vc114：引擎 TMPDIR 落用户存储（宿主 /sdcard bind 进 guest，跨重启不丢）
         argv.add("DSH_HOME=/root/.dsh-launch");
         argv.add("XDG_DATA_DIRS=/usr/local/share:/usr/share:/system");
         argv.add("pnpm_config_registry=https://registry.npmmirror.com/");
@@ -504,7 +504,7 @@ public final class EngineManager {
         // ②stdin 重定向 /dev/null（交互分支探测 stdin=tty 判 false）——两层叠加。
         // 判定：3090 出现 HTTP 401/200 应答+RAW 仍成串滚动=成功；仍挂起=TTY 检测更深
         //（TERM//proc fd），如实回报再查。
-        String innerCmd = "echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid;"
+        String innerCmd = "mkdir -p /sdcard/aiyayi/tmp 2>/dev/null; echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid;"
                 + " exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";
@@ -1802,8 +1802,14 @@ public final class EngineManager {
             if (!need) return "已是latest(" + local + ")";
             BootLogFeed.stage("[案G] dsh-aiyayi 落后即升（盘上=" + (local == null ? "缺" : local)
                     + " / 目标=" + target + "，官方源）");
+            // vc112（生产壳 vc112/vc119 同刀补齐）：缓存必须落用户存储 /sdcard/aiyayi/npm-cache/。
+            // 解析段进度/日志读的是该目录下 _logs/*-debug-0.log（MainActivity.NPM_LOG_DIR 钉死），
+            // 不指定 --cache 时 npm 走默认 $HOME/.npm → 日志落 /root/.npm/_logs，poller 恒空
+            // （0.4.78 真机复现：解析依赖无进度、无日志）。mkdir 用分号不阻断主链。
             ProotResult r = runInProot(ctx,
-                    "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@" + target
+                    "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
+                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@" + target
+                            + " --cache /sdcard/aiyayi/npm-cache/"
                             + " --registry=https://registry.npmjs.org --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1",
                     300_000);
             String got = null;
@@ -1880,11 +1886,17 @@ public final class EngineManager {
             // registry（npmmirror 元数据滞后会把 latest 解析到旧版——1.31.1 实弹案）；
             // 引擎段（@deepseek-ai/dsh）源不动（大包走镜像，本刀边界）。第二段失败
             // 不挡引擎定版（收尾 alignDshAiyayi + 守卫链兜底重试）。
+            // vc112（生产壳同刀）：两条 npm install 共用缓存 /sdcard/aiyayi/npm-cache/——
+            // 一是解析进度/日志的 debug log 落这里（poller 读），二是依赖内容寻址缓存跨重装保留。
+            // mkdir 用分号不阻断主链（npm 不自动建 --cache 父目录）。
             ProotResult r = runInProot(ctx,
-                    "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
+                    "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
+                            + "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
+                            + " --cache /sdcard/aiyayi/npm-cache/"
                             + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1"
                             + " ; echo '[caseG] profile deps (official registry):' ; "
                             + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            + " --cache /sdcard/aiyayi/npm-cache/"
                             + " --registry=https://registry.npmjs.org --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1"
                             + " || echo '[caseG] dsh-aiyayi npm install 失败（收尾对齐+守卫链兜底重试）'",
                     600_000);

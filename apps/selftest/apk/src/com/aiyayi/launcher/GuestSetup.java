@@ -402,6 +402,7 @@ public final class GuestSetup {
 
         String engineCmd = "export DSH_HOME=" + DSH_HOME + "; export TZ=Asia/Shanghai;"
                 + " export NODE_OPTIONS=--dns-result-order=ipv4first;"
+                + " mkdir -p /sdcard/aiyayi/tmp; export TMPDIR=/sdcard/aiyayi/tmp;"
                 + " exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open # " + MARK;
@@ -551,6 +552,10 @@ public final class GuestSetup {
                 atomicWriteJson(wsJson, root);
                 BootLogFeed.ok("[vc104] 工作区两实体预置完成（默认+短路径，2 entities）→ " + wsJson
                         + "（引擎读取位=rootfs/root/.dsh-launch/storages/）");
+                // vc120 ②（生产壳 GuestSetup 同款）：新装分支结果落盘兜底——UI 通道未就绪/被清时
+                // 仍能在 boot-log.jsonl 留证（否则只剩入口快照，看不出这条分支到底成没成）。
+                appendBootLogRaw(rootfs, "[vc120] seed 分支=新装干净态：写入 2 entities（"
+                        + wsJson.length() + "B）defaultWorkspaceId=" + WS_DEFAULT_ID);
                 return;
             }
 

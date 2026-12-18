@@ -407,6 +407,7 @@ public final class GuestSetup {
 
         String engineCmd = "export DSH_HOME=" + DSH_HOME + "; export TZ=Asia/Shanghai;"
                 + " export NODE_OPTIONS=--dns-result-order=ipv4first;"
+                + " mkdir -p /sdcard/aiyayi/tmp; export TMPDIR=/sdcard/aiyayi/tmp;"
                 + " exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open # " + MARK;

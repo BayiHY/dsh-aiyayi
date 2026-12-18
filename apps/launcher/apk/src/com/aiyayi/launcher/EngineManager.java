@@ -497,7 +497,7 @@ public final class EngineManager {
         argv.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         argv.add("LANG=C.UTF-8");
         argv.add("TERM=xterm-256color");
-        argv.add("TMPDIR=/tmp");
+        argv.add("TMPDIR=/sdcard/aiyayi/tmp"); // vc121：引擎 TMPDIR 落用户存储（宿主 /sdcard bind 进 guest，跨重启不丢）
         argv.add("DSH_HOME=/root/.dsh-launch");
         argv.add("XDG_DATA_DIRS=/usr/local/share:/usr/share:/system");
         argv.add("pnpm_config_registry=https://registry.npmmirror.com/");
@@ -529,7 +529,7 @@ public final class EngineManager {
         // ②stdin 重定向 /dev/null（交互分支探测 stdin=tty 判 false）——两层叠加。
         // 判定：3090 出现 HTTP 401/200 应答+RAW 仍成串滚动=成功；仍挂起=TTY 检测更深
         //（TERM//proc fd），如实回报再查。
-        String innerCmd = "echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid;"
+        String innerCmd = "mkdir -p /sdcard/aiyayi/tmp 2>/dev/null; echo $$ > /tmp/dsh-web.pid; echo $$ > /root/.dsh-launch/runtime.pid;"
                 + " exec /usr/local/bin/dsh web"
                 + " --patch /opt/dsh-app/ai.patch.yml"
                 + " --host 127.0.0.1 --port " + ENGINE_PORT + " --no-open";

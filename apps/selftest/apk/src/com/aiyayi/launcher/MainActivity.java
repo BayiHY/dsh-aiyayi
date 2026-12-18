@@ -3593,7 +3593,7 @@ public class MainActivity extends Activity {
                 synchronized (CHK_LOCK) {
                     for (int i = 0; i < CHK_NPM_TAIL.length - 1; i++) CHK_NPM_TAIL[i] = CHK_NPM_TAIL[i + 1];
                     CHK_NPM_TAIL[CHK_NPM_TAIL.length - 1] =
-                            "解析 " + pkg + "  (" + Math.min(npmParseCount, NPMPARSE_TOTAL) + "/" + NPMPARSE_TOTAL + ")";
+                            "解析 " + pkg; // vc123：去掉行尾计数后缀（与生产壳同刀）
                 }
                 bootChecklistRender();
             }
@@ -3632,8 +3632,7 @@ public class MainActivity extends Activity {
                 int n = Math.min(pkgs.size(), 5);
                 for (int i = 0; i < CHK_NPM_TAIL.length; i++) {
                     int src = pkgs.size() - 1 - i;
-                    CHK_NPM_TAIL[i] = (src >= 0 ? "解析 " + pkgs.get(src)
-                            + "  (" + Math.min(cnt, NPMPARSE_TOTAL) + "/" + NPMPARSE_TOTAL + ")" : "");
+                    CHK_NPM_TAIL[i] = (src >= 0 ? "解析 " + pkgs.get(src) : ""); // vc123：去掉计数后缀
                 }
             }
         } catch (Throwable ignore) {

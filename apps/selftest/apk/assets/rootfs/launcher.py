@@ -2608,8 +2608,12 @@ def _bk_build_config_pack(dest_dir):
             shutil.copy2(srcp, dstp)
         members += 1
     # README（三样口径，无凭据提示；包名/日期/机况入文）
+    # vc113：自测壳备份包必须读自测自家账本（RUNTIME_URL_LEDGER=本 launcher 工作目录下
+    # runtime-url.json，自测=3092），不读生产 /sdcard/1/dsh/runtime-url.json（3090）——
+    # 原硬编码把自测壳备份包 README 的 engine 写成生产 3090，误导排障（两壳同源，
+    # 生产壳那处待单独评估；本次只修自测壳，read 失败保守写 engine ? 不猜端口）。
     try:
-        with open("/sdcard/1/dsh/runtime-url.json", "r", encoding="utf-8") as _rf:
+        with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as _rf:
             _ru = json.load(_rf)
         _eng = "engine %s（%s）" % (_ru.get("port"), _ru.get("url", "").split("?")[0])
     except Exception:
