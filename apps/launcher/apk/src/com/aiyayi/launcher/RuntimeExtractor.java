@@ -377,11 +377,16 @@ public final class RuntimeExtractor {
         if (target.exists()) {
             // 旧 rootfs 保留为 rootfs.old（home.carry 语义：下次成功启动后由用户清理）
             if (oldDir.exists()) rmrf(oldDir);
-            target.renameTo(oldDir);
+            // vc126（2026-12-18「旧环境让位失败」治本，根因=yield-rootcause 22:21）：
+            // 原实现仅一句 target.renameTo(oldDir) 布尔检查、零重试、零 errno——解包前
+            // reapSelfProots 只清过一次，解包 14s 期间很可能又起了面板 proot 握着 rootfs，
+            // rename 那刻必败（21:32 失败、面板 proot 21:26 拉起；12-14 ETXTBSY/12-15
+            // rename 三连同族）。修法①：让位前再清场 + 退避重试 3 次（照抄 openOutputRetrying
+            // 的 500ms×attempt 模式，退避间隙再清一轮）+ 三次全败才抛，抛前写诊断。
+            reapSelfProots();   // 解包后、让位前补一道清场（原只在解包前清一次）
+            moveDirRetrying(target, oldDir, "旧环境让位（rootfs→rootfs.old）");
         }
-        if (!staging.renameTo(target)) {
-            throw new Exception("staging rename 失败：" + staging + " -> " + target);
-        }
+        moveDirRetrying(staging, target, "staging 换入（rootfs.staging→rootfs）");
         java.io.PrintStream vf = new java.io.PrintStream(new FileOutputStream(new File(base, VERSION_FILE)));
         vf.print(version);
         vf.close();
@@ -549,6 +554,98 @@ public final class RuntimeExtractor {
             }
         }
         throw (last != null) ? last : new java.io.IOException("open failed: " + out);
+    }
+
+    /** vc126（2026-12-18「旧环境让位失败」治本）：目录重命名退避重试 + 失败降级。
+     *  ★实证校准（adb-recon 22:43）：21:32 让位失败时握 rootfs 的并非 selftest proot
+     *  （selftest 当时无 proot 在跑，活着的是生产壳 uid10442 的 proot），嫌疑转向 selftest
+     *  主进程或非 proot 占用/目录残留态。故本轮不硬杀主进程（危险、会把自身搞崩）——
+     *  清场只做安全的一档：reapSelfProots 杀自家 uid 的 libproot.so 孤儿；占不到的进程
+     *  靠下面②退避等待其自行退出 + ③cp 降级兜底 + ④诊断上屏。
+     *  ①让位前 reapSelfProots 再清一轮（保留）。
+     *  ②rename 退避重试 3 次（照抄 openOutputRetrying：500ms×attempt，间隙再 reap）。
+     *  ③三次全败降级 cp -a from to && rmrf(from)——cp 读文件不占目录 rename 语义，
+     *    绕过 EBUSY/ENOTEMPTY，保住"旧环境 rootfs.old 可回滚"。
+     *  ④每轮重试 + 最终失败前写诊断（.pid/存活进程/rootfs.old 残留）到 boot log。 */
+    private static void moveDirRetrying(File from, File to, String what) throws Exception {
+        boolean ok = false;
+        String lastReason = null;
+        int attemptUsed = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            attemptUsed = attempt + 1;
+            try {
+                // ATOMIC_MOVE 保持原 File.renameTo 的纯 rename 语义（不做 copy+delete 降级
+                // ——目录级 copy+delete 会破坏 rootfs 内部结构/句柄语义，那是终极降级才用的）。
+                java.nio.file.Files.move(from.toPath(), to.toPath(),
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                ok = true;
+                break;
+            } catch (java.nio.file.FileSystemException fe) {
+                // errno 真话：busy/ETXTBSY=进程占用，ENOTEMPTY=目录非空，EACCES=权限/SELinux
+                lastReason = fe.getReason();
+            } catch (java.io.IOException e) {
+                lastReason = (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            }
+            // ④每轮失败写诊断（含"谁握着"线索），为下次一眼判断留证
+            BootLogFeed.log("WARN", "[vc126] " + what + " 第 " + attemptUsed + "/3 次失败（"
+                    + (lastReason == null ? "无原因" : lastReason) + "）" + rootfsHoldDiag(from, to));
+            if (attempt < 2) {
+                reapSelfProots();   // ②间隙再清一轮（只杀 libproot 孤儿，见顶部实证说明）
+                try { Thread.sleep(500L * (attempt + 1)); } catch (InterruptedException ie) {}
+            }
+        }
+        if (ok) {
+            if (attemptUsed > 1) BootLogFeed.ok("[vc126] " + what + " 第 " + attemptUsed + " 次重试达成");
+            return;
+        }
+        // ③三次全败→降级 cp -a + rmrf，绕过 rename 占用，保 rootfs.old 可回滚
+        BootLogFeed.log("WARN", "[vc126] " + what + " 三次全败，降级 cp -a + rmrf（慢但绕开占用）" + rootfsHoldDiag(from, to));
+        try {
+            if (to.exists()) rmrf(to);
+            Process cp = new ProcessBuilder("cp", "-a", from.getAbsolutePath(), to.getAbsolutePath())
+                    .redirectErrorStream(true).start();
+            byte[] buf = new byte[8192];
+            java.io.InputStream ein = cp.getInputStream();
+            while (ein.read(buf) > 0) {}   // 排空避免阻塞
+            int rc = cp.waitFor();
+            if (rc != 0) throw new Exception("cp -a 退出码 " + rc);
+            if (!to.isDirectory()) throw new Exception("cp -a 后目标目录未生成");
+            rmrf(from);
+            BootLogFeed.ok("[vc126] " + what + " 降级成功（cp -a + rmrf，旧环境已入 " + to.getName() + " 可回滚）");
+            return;
+        } catch (Exception de) {
+            BootLogFeed.fail("[vc126] " + what + " 降级也失败：" + de.getMessage()
+                    + "；诊断=" + rootfsHoldDiag(from, to));
+            throw new Exception("旧环境让位失败：" + what + "（rename 三次=" + lastReason
+                    + "；cp 降级=" + de.getMessage() + "），rootfs.old 未动、新 rootfs 未换入，可安全重试导入");
+        }
+    }
+
+    /** vc126 诊断串：rootfs 内 .pid 标记、可疑存活进程（ps 扫路径/proot）、目标残留。
+     *  只观察不动作——占用判据上屏，不在这里做危险清理。 */
+    private static String rootfsHoldDiag(File from, File to) {
+        StringBuilder d = new StringBuilder();
+        try {
+            File pidFile = new File(from, ".pid");
+            d.append(" · .pid=").append(pidFile.isFile() ? "存在" : "无");
+        } catch (Throwable ignore) {}
+        try {
+            Process ps = new ProcessBuilder("ps", "-A").redirectErrorStream(true).start();
+            java.io.BufferedReader rd = new java.io.BufferedReader(new java.io.InputStreamReader(ps.getInputStream()));
+            String line;
+            int n = 0;
+            while ((line = rd.readLine()) != null && n < 12) {
+                if (line.contains(from.getName()) || line.contains("libproot.so")) {
+                    String[] c = line.trim().split("\\s+");
+                    d.append(" · pid=").append(c.length > 1 ? c[1] : "?").append("/").append(c[0]);
+                    n++;
+                }
+            }
+            rd.close();
+            ps.waitFor();
+        } catch (Throwable ignore) {}
+        d.append(" · ").append(to.getName()).append("残留=").append(to.exists() ? "存在" : "无");
+        return d.toString();
     }
 
     /** vc85 追加案1①（前置清场）：SIGKILL 自家 uid 的孤儿 proot——上一轮未退干净的

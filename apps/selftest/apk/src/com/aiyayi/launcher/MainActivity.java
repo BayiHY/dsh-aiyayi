@@ -309,6 +309,41 @@ public class MainActivity extends Activity {
                     }
                 }});
             }
+            // vc10x（2026-12-18 引擎检查"点升级没反应"）：WebChromeClient 缺 onJsConfirm/
+            // onJsAlert——window.confirm()/alert() 被静默吞（confirm 返回 false→falsy→
+            // onclick return，点升级零反应）。vc76 同族病（当时只把 /bk 改了 DOM 确认，
+            // 其余 confirm 调用点还裸着）。补真弹窗实现：AlertDialog 承载，杜绝静默吞。
+            @Override
+            public boolean onJsConfirm(android.webkit.WebView view, String url,
+                                       String message, android.webkit.JsResult result) {
+                try {
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setMessage(message)
+                            .setPositiveButton("确定", (d, w) -> result.confirm())
+                            .setNegativeButton("取消", (d, w) -> result.cancel())
+                            .setOnCancelListener(d -> result.cancel())
+                            .show();
+                } catch (Throwable t) {
+                    EngineLog.append(MainActivity.this, "onJsConfirm fail: " + t.getClass().getSimpleName());
+                    try { result.cancel(); } catch (Throwable ignore) {}
+                }
+                return true;
+            }
+            @Override
+            public boolean onJsAlert(android.webkit.WebView view, String url,
+                                     String message, android.webkit.JsResult result) {
+                try {
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setMessage(message)
+                            .setPositiveButton("确定", (d, w) -> result.confirm())
+                            .setOnCancelListener(d -> result.cancel())
+                            .show();
+                } catch (Throwable t) {
+                    EngineLog.append(MainActivity.this, "onJsAlert fail: " + t.getClass().getSimpleName());
+                    try { result.cancel(); } catch (Throwable ignore) {}
+                }
+                return true;
+            }
         }); // v0.3.3 积压项：console/弹窗等 chrome 行为支持；vc33 补 getUserMedia 捕获授权
         // v0.6.0-alpha：CDP 断言通道——WebContents 远程调试开关（prefs "test/cdp"，
         // 与勿扰屏开关同域；release 不默认开）。chrome devtools 经 localabstract

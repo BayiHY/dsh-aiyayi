@@ -4252,7 +4252,18 @@ async function refreshLog(){
 // （事件行自带 ts）；npm 内部包级进度不做（脆弱且没意义），阶段级+计时诚实够用。
 // 触发=锁态 active（/api/status upgrade_lock）；锁收（完成/回滚）后面板定格显示结果，
 // 用户关面板或下次刷新即复位。
-const UP_STAGE_PAT = /(引擎 npm 升级开始|\[vc58\] 升级暂停窗开启|\[vc13\] 面板 proot 已隔离|停引擎|\[vc58\] 孤儿清理|\[vc13\] 开窗前收尸检查|\[vc13\] 残留备份|\[vc13\] .+换目录完成|npm install @deepseek-ai\/dsh|版本校验失败|npm install 后版本校验|\[vc56\] 引擎 npm 升级完成|\[vc56\] 升级失败，自动回滚|\[vc56\] 已回滚|\[vc56\] 回滚 rename 失败|引擎升级失败)/;
+const UP_STAGE_PAT = /(引擎 npm 升级开始|\[vc58\] 升级暂停窗开启|\[vc13\] 面板 proot 已隔离|停引擎|\[vc58\] 孤儿清理|\[vc13\] 开窗前收尸检查|\[vc13\] 残留备份|\[vc13\] .+换目录完成|npm install @deepseek-ai\/dsh|版本校验失败|npm install 后版本校验|\[vc56\] 引擎 npm 升级完成|\[vc56\] 升级失败，自动回滚|\[vc56\] 已回滚|\[vc56\] 回滚 rename 失败|引擎升级失败|环境换代开始|\[env-upgrade\]|停引擎（换代前停机）|迁移重放（mig_pack 包复用）|重拉引擎（token 预算)/;
+// vc125（2026-12-18 李浩实测升级成功但两条体验问题）：①升级中按钮还能再点=缺防并发闸
+// ②看不到进度=upProg 卡只由 upgrade_lock 驱动，而 gitee 换代链（APP 侧 runEnvUpgradeFlow）
+// 从不写锁账本（只有 npm 链写）→ 锁恒 unknown/active:false → 卡永不显示。
+// 修法（案N 单写者纪律）：ekBusy=升级在途唯一前端闸——写点=点击执行时刻+boot_log 会话
+// 重建（页面重载自愈）；解除点唯一=终态行（[env-upgrade] 换代完成/失败）或非 self 链
+// phase done/error；按钮态唯一写入点=ekRender（disabled/textContent 都由它管，
+// ekDisarm 在 busy 期不动按钮文案防迟到定时器盖回）。
+let ekBusy = false;
+let upDoneShownAt = 0;   // 升级终态定格收卡时刻（8s）
+const ENV_UP_TERM_PAT = /\[env-upgrade\] 换代完成|换代失败：/;
+function ekBusyRelease(){ ekBusy = false; }
 function upProgressTick(s, bl){
   const box = $('upProg'); if (!box) return;
   const lockOn = !!(s && s.upgrade_lock && s.upgrade_lock.active);
@@ -4263,10 +4274,32 @@ function upProgressTick(s, bl){
     if ((events[i].text || '').indexOf('=== session') >= 0 || events[i].t === 'init') startIdx = i;
   }
   const stageLines = events.filter((e, i) => i >= startIdx && UP_STAGE_PAT.test(e.text || ''));
-  const show = lockOn;   // vc81 ①收口：只由锁态驱动（完成/失败结果在 ekNote 与 bootlog 常驻，不重复占卡）
-  if (!lockOn){ box.style.display = 'none'; return; }
+  // vc125：触发源双轨——①锁态 active（npm 链写锁）②会话内 env-upgrade 阶段行新鲜
+  // （gitee 换代链不写锁，靠 boot_log 行兜底）+ 前端 ekBusy（点击执行中）。
+  const envLines = stageLines.filter(e => /\[env-upgrade\]|环境换代开始|换代失败/.test(e.text || ''));
+  const envTerm = envLines.some(e => ENV_UP_TERM_PAT.test(e.text || ''));
+  const envFresh = envLines.length > 0 && _impTsAgeSecs(envLines[envLines.length - 1].ts) < 600;
+  const show = lockOn || ekBusy || (envFresh && !envTerm);
+  // 终态定格 8s：换代完成/失败行出现后卡不立刻消失，让人看清"升级完成/失败"
+  if (!show){
+    if (envTerm && envLines.length){
+      const t = envLines[envLines.length - 1];
+      $('upProgTitle').textContent = /换代失败/.test(t.text || '') ? '升级失败（详见 boot_log，可回滚）' : '升级完成（新版本已拉起）';
+      $('upProgTitle').style.color = /换代失败/.test(t.text || '') ? '#ff6b6b' : '#4ade80';
+      $('upProgElapsed').textContent = '';
+      $('upProgStages').innerHTML = '<div style="color:' + (/换代失败/.test(t.text || '') ? '#ff6b6b' : '#4ade80') + '">[' + esc(t.ts || '') + '] ' + esc(t.text || '') + '</div>';
+      if (!upDoneShownAt) upDoneShownAt = Date.now();
+      if (Date.now() - upDoneShownAt < 8000){ box.style.display = ''; return; }
+      ekBusyRelease();   // 终态才解锁按钮（单解除点）
+    }
+    box.style.display = 'none';
+    if (!lockOn && !envFresh) ekBusyRelease();
+    return;
+  }
+  upDoneShownAt = 0;   // 新一轮升级开始→清定格记忆
   box.style.display = '';
-  $('upProgTitle').textContent = '引擎升级进行中（升级窗内请勿拉起/重启）';
+  $('upProgTitle').style.color = '';
+  $('upProgTitle').textContent = envLines.length ? '引擎换代进行中（重解包+迁移+重拉，勿拉起/重启）' : '引擎升级进行中（升级窗内请勿拉起/重启）';
   const nowMs = Date.now();
   // 总计时：用第一条阶段行的 ts 起算（boot-log ts 是 HH:mm:ss.SSS 本地时区）
   let html = '';
@@ -4997,6 +5030,10 @@ function ekRender(s){
   if(selfMode) rows.push(['更新方式', '引擎=官方 npm registry 轻量升级 · 整包=gitee 资产/APP 重解包（APP 侧执行，面板零参与）']);
   $('ekKv').innerHTML = rows.map(([k,v]) => '<div class="row"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');
   const running = p.phase === 'running';
+  // vc125：非 self 链（面板自身跑 npm 升级，后端 _engine_worker 状态机）终态解除 busy——
+  // phase 由后端单源给出 done/error 才释放（在途 running 期间 ekBusy 恒 true）。
+  // self 链（深链交 APP）的解除点见 upProgressTick 终态行分支。
+  if (!selfMode && ekBusy && p.phase && p.phase !== 'running') ekBusyRelease();
   $('btnEkCheck').disabled = running;   // vc54 ②c：self 也开放真对比（本地 vs APP 资产版本）
   // vc56 ①：更新钮就绪=三通道任一有动作（npm 待升级 / gitee 资产在 / rootfs 换代待部署）
   const ekUpReady = selfMode
@@ -5006,7 +5043,10 @@ function ekRender(s){
       : (selfMode ? (p.npm && p.npm.upgrade_pending ? '升级引擎 · 线上源（经 APP）'
          : (p.gitee && p.gitee.available ? '整包升级 · gitee 资产（经 APP）' : '更新方式（APP 侧）'))
       : '更新引擎');
-  $('btnEkUpdate').disabled = running || !ekUpReady;   // 由服务端对比结果驱动（vc56 三通道）
+  // vc125 防并发闸：ekBusy（升级在途）时按钮硬禁——由 ekRender 单点写 disabled，
+  // 不靠 onclick 里散置（案N 单写者纪律）；busy 期文案不显示「确认升级？」（禁点态）。
+  $('btnEkUpdate').disabled = running || !ekUpReady || ekBusy;
+  if (ekBusy) $('btnEkUpdate').textContent = '升级进行中…';
   const ekIdle = p.desc_idle || '';
   // 案Y④（vc103，李浩 18:41"版本不一致但升级钮无法点"）：禁点必须带解释——ekUpReady=false
   // 时把 npm 通道的真实原因显出来（blocked=node 门槛拦/local_unreadable=残骸态/npm.error=
@@ -5061,41 +5101,88 @@ $('btnEkCheck').onclick = async () => {
   }catch(e){ toast('检查失败：' + e.message); }
   $('btnEkCheck').disabled = false;
 };
+// vc10x（2026-12-18 引擎检查"点升级没反应"）：confirm 在面板 WebView 被静默吞
+// （WebChromeClient 未实现 onJsConfirm——vc76 同族病），改 DOM 二次确认：
+// 首点把按钮文案变「确认升级？」+ 确认话术写 ekNote，5s 超时/点别处复位，二点=真执行。
+let _ekArm = null;
+function ekDisarm(){
+  if (_ekArm){
+    clearTimeout(_ekArm.timer);
+    // vc125：busy 期按钮文案由 ekRender 独占「升级进行中…」，迟到 disarm 不得盖回
+    // （案N 教训：终态/在途态不可被迟到回调覆盖）。
+    if (!ekBusy){ _ekArm.btn.textContent = _ekArm.orig; _ekArm.btn.style.color = ''; }
+    const n = $('ekNote'); if (n) n.style.color = '';
+    _ekArm = null;
+  }
+}
+function ekArm(msg, exec){
+  if (ekBusy){ toast('升级进行中，请等完成再操作（进度见升级卡）'); return; }
+  const btn = $('btnEkUpdate');
+  if (_ekArm && _ekArm.btn === btn && btn.textContent.indexOf('确认') === 0){
+    ekBusy = true;        // vc125：二次确认通过=升级在途起点（业务闸置位，仅此处）
+    ekDisarm();           // 复位确认态（busy 期不动按钮文案，交给 ekRender）
+    ekRender({});         // 立即走单写点上屏 busy 态（空 status 兜底，按钮态由 ekBusy 决定）
+    exec();
+    return;
+  }
+  ekDisarm();
+  const orig = btn.textContent;   // 复位文案取改前原值（如「整包升级 · gitee 资产（经 APP）」）
+  btn.textContent = '确认升级？';
+  btn.style.color = '#e8b339';
+  $('ekNote').textContent = msg + '（再点一次「确认升级」执行，5 秒内有效）';
+  $('ekNote').style.color = '#e8b339';
+  _ekArm = {btn, orig, timer: setTimeout(ekDisarm, 5000)};
+}
+// 点页面任意处（按钮自身除外）= 立即复位待确认态（与 /bk 同款纪律）
+document.addEventListener('click', (e) => {
+  if (_ekArm && e.target !== $('btnEkUpdate')) ekDisarm();
+}, true);
 $('btnEkUpdate').onclick = async () => {
   const p = (await (await fetch('/api/engine/status')).json()).engine;
   // vc54 ②b：self 更新钮真语义——有差=跳 aiyayi://env-upgrade 深链（APP WebView 拦截 →
   // EngineManager.upgradeRootfs 重解包+迁移重放+重拉；浏览器场景系统分发给 APP）。
   // 进度围观：boot_log（APP 侧进度经账本落共享存储）。
   if(p.self_mode){
-    // vc56 ①：更新钮三通道分流——npm 新版优先（轻量、分钟级）→ rootfs 整包 → gitee 资产。
+    // vc56 ①→vc10x 修订：更新钮三通道分流——npm 新版优先（轻量、分钟级）→ gitee 整包
+    // → rootfs 换代。★原版 npm.blocked 一票否决在最前 return，把后面 gitee/换代通道
+    // 全堵死（实测：npm 有 rc.4 新版但 node 门槛拦、gitee r3 资产在——点升级只见 5s
+    // toast 即逝像"没反应"）。改：blocked 只挡 npm 通道，gitee/换代照走（整包升级
+    // 正是补新 node 的正道），三通道全无动作时才把 blocked 当真话显出。
     const npm = p.npm, gt = p.gitee;
-    if(npm && npm.blocked){ toast('引擎最新版 ' + npm.latest + ' 被 node 门槛拦下：' + npm.blocked); return; }
     if(npm && npm.upgrade_pending && npm.target){
-      if(!confirm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（官方 npm registry 线上源，引擎轻量升级，不动 rootfs）。\n将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。\n面板 boot_log 实时围观。继续？')) return;
-      location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
-      toast('已交给 APP：引擎升级进行中（boot_log 围观）');
+      ekArm('检测到引擎新版 ' + npm.local + ' → ' + npm.target + '（官方 npm registry 线上源，引擎轻量升级，不动 rootfs）。将交给 APP 执行：停引擎 → npm 安装 → 校验版本 → 自动重拉（失败自动回滚）。面板 boot_log 实时围观。', () => {
+        location.href = npm.deep_link || ('aiyayi://engine-npm-upgrade?version=' + npm.target);
+        toast('已交给 APP：引擎升级进行中（boot_log 围观）');
+      });
       return;
     }
     if(gt && gt.available){
-      if(!confirm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。\n将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。\n面板 boot_log 实时围观。继续？')) return;
-      location.href = 'aiyayi://env-upgrade?source=gitee';
-      toast('已交给 APP：整包升级进行中（boot_log 围观）');
+      ekArm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。面板 boot_log 实时围观。', () => {
+        location.href = 'aiyayi://env-upgrade?source=gitee';
+        toast('已交给 APP：整包升级进行中（boot_log 围观）');
+      });
       return;
     }
     const ev = p.env_version;
-    if(!ev || !ev.deploy_pending){ toast('当前无待部署资产：先「检查更新」，或等 APP 升级后再查'); return; }
-    if(!confirm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。\n将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。\n面板 boot_log 实时围观。继续？')) return;
-    location.href = ev.deep_link || 'aiyayi://env-upgrade';
-    toast('已交给 APP：重解包进行中（boot_log 围观）');
+    if(ev && ev.deploy_pending){
+      ekArm('检测到新资产 ' + ev.upstream.runtime_version + '（APK ' + (ev.upstream.apk_version || '?') + '）。将交给 APP 执行：重解包新 rootfs（约 3-6 分钟）→ 配置迁移重放（dsh-launch 备份复用）→ 完成自动拉起。面板 boot_log 实时围观。', () => {
+        location.href = ev.deep_link || 'aiyayi://env-upgrade';
+        toast('已交给 APP：重解包进行中（boot_log 围观）');
+      });
+      return;
+    }
+    if(npm && npm.blocked){ toast('npm 通道被 node 门槛拦下：' + npm.blocked + '（gitee 整包升级可带来新 node，当前无可用升级源）'); return; }
+    toast('当前无待部署资产：先「检查更新」，或等 APP 升级后再查');
     return;
   }
   if(!p.latest || p.latest === p.local_now){ toast('当前已是最新，无需更新'); return; }
-  if(!confirm((p.desc_confirm || '把引擎从 ' + p.local_now + ' 更新到 ' + p.latest + '？').replace('{from}', p.local_now).replace('{to}', p.latest))) return;
-  try{
-    await jfetch('/api/engine/update', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({version: p.latest})});
-    ekPoll();
-  }catch(e){ toast('启动更新失败：' + e.message); }
+  ekArm((p.desc_confirm || '把引擎从 ' + p.local_now + ' 更新到 ' + p.latest + '？').replace('{from}', p.local_now).replace('{to}', p.latest), async () => {
+    try{
+      await jfetch('/api/engine/update', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({version: p.latest})});
+      ekPoll();
+    }catch(e){ toast('启动更新失败：' + e.message); }
+  });
 };
 ekRefresh();
 // ===== 环境检查 =====

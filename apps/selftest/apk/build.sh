@@ -234,4 +234,30 @@ echo "[ok] sign -> $OUT"
 # ---- 8. 自验 ----
 apksigner verify "$OUT" && echo "[ok] apksigner verify"
 aapt dump badging "$OUT" | grep -E "^package|application-label" | head -3
+
+# ---- 9. 发布位落位（双壳按 VARIANT 分目录；PUBLISH=0 只编译不拷）----
+PUBLISH="${PUBLISH:-1}"
+if [ "$PUBLISH" = "0" ]; then
+  echo "[skip publish] PUBLISH=0"
+else
+  case "$VARIANT" in
+    panel)    DEST="/sdcard/aiyayi/prod" ;;
+    selftest) DEST="/sdcard/aiyayi/selftest" ;;
+    *) echo "[FATAL] 未知 VARIANT=$VARIANT，不拷发布位" >&2; exit 1 ;;
+  esac
+  mkdir -p "$DEST"
+  TGT="$DEST/$(basename "$OUT")"
+  # 旧同名包轮换：glob 锚定 $TGT 全名，只匹配本系列 .old-*（绝不碰别家）；先清旧的，
+  # 再把现役同名包改 .old-<日期> 留底，只留最新一份
+  for f in "$TGT".old-*; do
+    if [ -e "$f" ]; then rm -f "$f"; fi
+  done
+  if [ -f "$TGT" ]; then
+    mv -f "$TGT" "$TGT.old-$(date +%Y%m%d)"
+  fi
+  cp -f "$OUT" "$TGT"
+  [ -f "$OUT.idsig" ] && cp -f "$OUT.idsig" "$TGT.idsig"
+  echo "[publish] $TGT ($(md5sum "$TGT" | cut -d" " -f1))"
+fi
+
 echo "[done] $OUT ($(stat -c%s "$OUT") bytes)"
