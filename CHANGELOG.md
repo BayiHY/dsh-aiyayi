@@ -5,6 +5,10 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.32.7（2026-12-19）
+- **修复插件整行失效导致无法使用的问题**：1.32.6 新增的「会话尾巴查看」（memory_organize 的 session-tail 动作）输出 schema 里，可空字段（title / lastActive / agentPreset / tail）用了 `type: ['string', 'null']` 数组写法，触发引擎 JSON Schema 校验器拒绝——校验器只认单个 `type` 字符串、联合类型必须写成 `oneOf`。后果是该插件整行被判定 fiberPhase:failed，客户端插件与全部预设一起失效，升级后引擎起不来。本次已按校验器口径把四个字段改为 `oneOf: [{ type: 'string' }, { type: 'null' }]`，并通过引擎真实校验器（`assertSupportedJsonSchema`）回归验证；同批自查确认包内已无任何 `type: [` 数组写法。升级后需重启 DSH 生效；无功能变化，纯缺陷修复。
+- 版本口径（PATCH）：纯修 schema 写法缺陷，无新功能类目/新使用场景，按 RELEASE.md 步骤③正本口径走 PATCH。
+
 ## 1.32.6（2026-12-19）
 - **会话衔接新增「会话尾巴查看」**（memory_organize 新增只读动作 `session-tail`）：跨工作区列出引擎会话库最近的会话——标题、最后活动时间、尾部消息摘录（≤80 字）、轮数、agentPreset，数量可调（默认 10，上限 200）。上一个会话聊到哪、说了什么，开场一看便知，不用考古。纯流式只读，不写会话件。
 - **状态管理分段化**：update_state 留的状态从单一 state.md 改为按「设备-环境-会话短 id」三段标记分文件（state/<设备>-<环境>-<会话>.md），每个会话只写自己那一份，开场只读自己的；state/ 下其他会话的状态按时间龄提示（超半天"待确认"、超一天"疑已收口"），只提示不自动删——消除状态是显式操作：update_state 传 `clear: true` 标 [已收口]。旧单文件 state.md 首次运行自动迁入当前标记文件（旧文件改名 .bak 保留）。rulesNote 提醒行机制照旧跟随。
