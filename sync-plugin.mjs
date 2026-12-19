@@ -51,7 +51,9 @@ function expandFilesWhitelist() {
   const out = new Set()
   const addPath = (relPath) => {
     if (excluded.some((ex) => relPath === ex || relPath.startsWith(ex.replace(/\/?$/, '/')))) return
-    out.add(relPath)
+    // Windows 归一：relative() 在 win32 返回反斜杠，listInstalled 拼的是正斜杠——
+    // 不归一会全量子目录文件误判 [new]（2026-12-19 hh-preset-fix 实测）。
+    out.add(relPath.replace(/\\/g, '/'))
   }
   for (const entry of included) {
     const abs = join(REPO_ROOT, entry)

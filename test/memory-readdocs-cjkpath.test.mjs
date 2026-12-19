@@ -103,7 +103,9 @@ await expectDocsThrow('系统路径 /etc/passwd → 拒绝', { path: '/etc/passw
 await expectDocsThrow('绝对路径逃逸 → 拒绝', { path: '////etc//passwd' }, /不合法|不允许|穿越|硬边界|docs/)
 await expectDocsThrow('多层穿越 → 拒绝', { path: 'a/b/../../..' }, /不合法|不允许|穿越|硬边界|级别/)
 await expectDocsThrow('隐藏文件 → 拒绝', { path: '.gitignore' }, /隐藏/)
-await expectDocsThrow('越级 4 层 → 拒绝', { path: 'a/b/c/d' }, /最多 3 级/)
+// 2026-12-19 记忆结构优化一期：docs/ 深度与记忆树一起放宽，4 层不再按深度拒绝；
+// 不存在的路径报"没有这个路径"（验证不是被深度护栏挡下）。
+await expectDocsThrow('4 层路径 → 不再按深度拒绝（只报没有这个路径）', { path: 'a/b/c/d' }, /没有这个路径/)
 await expectDocsThrow('docs 下不存在的中文文件 → 明确报不存在', { path: 'shared/方法论/没有这文件.md' }, /没有这个路径/)
 
 // 越界报错要回显实际解析到的绝对路径（case5 建议②）：junction 逃逸最贴近真实形态。

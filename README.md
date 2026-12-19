@@ -43,7 +43,7 @@
 - **安装（指定精确版本）**：在 DSH 的 profile 目录（如 `~\.dsh\profiles\desktop\`）执行 `pnpm add dsh-aiyayi@<精确版本>`，装到 `profiles\<name>\node_modules\dsh-aiyayi`。
 - **便捷方式**：`dsh plugin add dsh-aiyayi`。npm 包主页：<https://www.npmjs.com/package/dsh-aiyayi>。
 - **启用**：GUI 新建会话 → agent preset 选「**阿依娅伊**」（详见下节「使用」）。
-- **生效提示（机制两分，2026-12-08 查实口径）**：①插件 **lib 主代码**（含 own-tools 的 memory_organize 这类静态注册实现）——dev-link 下软链与源码仓盘上同源（md5 可验），但运行进程按真实路径在 ESM 启动时求值一次并缓存，**改后需重启引擎**才生效（patchReload 不拾取，见坑 #13、坑 #37；2026-12-08 手机 3092 实测：装位 lib/index.js 与 src 仓 md5/mtime 全同，旧进程照旧跑旧模块）；②**dsh.client 声明的 client 侧插件**（apps/web-plugin 类）——client-modules 动态扫描（fs.watchFile → 图重排），**落盘即被运行中进程编入 bundle，零重启生效**（同日 3092 实测：aiyayi-remote-jump rev=bb02435 落盘即入 bundle）。她有活跃会话时 remove/install 会报 restart-required，先关会话或直接重启（坑 #8）；搬迁记忆后同理要重启（见「记忆路径与迁移」）。**重启后 WebView 必须硬刷新**：页面 boot 清单按内容哈希（rev）引用插件 client bundle，引擎重启后旧 rev 即被拒（immutable 设计，旧 rev 404）——拿着旧清单的页面 boot 卡死，症状是"重启完发不出消息"（2026-12-05 实锤）。所以"重启完页面发不出消息"的第一排查动作是**硬刷新页面**，不是回滚代码。
+- **生效提示（机制两分，2026-12-08 查实口径）**：①插件 **lib 主代码**（含 own-tools 的 memory_organize 这类静态注册实现）——dev-link 下软链与源码仓盘上同源（md5 可验），但运行进程按真实路径在 ESM 启动时求值一次并缓存，**改后需重启引擎**才生效（patchReload 不拾取，见坑 #13、坑 #37；2026-12-08 手机 3092 实测：装位 lib/index.js 与 src 仓 md5/mtime 全同，旧进程照旧跑旧模块）；②**dsh.client 声明的 client 侧插件**（apps/web-plugin 类）——client-modules 动态扫描（fs.watchFile → 图重排），**落盘即被运行中进程编入 bundle，零重启生效**（同日 3092 实测：aiyayi-remote-jump rev=bb02435 落盘即入 bundle）。她有活跃会话时 remove/install 会报 restart-required，先关会话或直接重启（坑 #8）；搬迁记忆不在此列——memory_relocate 写完指路文件即生效，**无需重启**（2026-12-19 实测坐实；见「记忆路径与迁移」）。**重启后 WebView 必须硬刷新**：页面 boot 清单按内容哈希（rev）引用插件 client bundle，引擎重启后旧 rev 即被拒（immutable 设计，旧 rev 404）——拿着旧清单的页面 boot 卡死，症状是"重启完发不出消息"（2026-12-05 实锤）。所以"重启完页面发不出消息"的第一排查动作是**硬刷新页面**，不是回滚代码。
 - 安装 bundle 会执行宿主侧代码，DSH 会要求 Full access 或批准。
 
 ## 娅伊面板（手机 APP）
@@ -134,7 +134,7 @@ npm 包为平铺结构（仓库若保留 bundle/ 子目录，发布时把其内�
 - `~\.dsh\aiyayi\memory.md` — 她的**核心记忆**（条目文件；可直接编辑，删掉文件她会自动重建）
 - `~\.dsh\aiyayi\rules.md` — 她的**行为规则**（成段说明文字，不是条目；随每轮注入，删掉自动重建空模板）
 - `~\.dsh\aiyayi\index.md` — 她的**记忆索引**（一行一个二级分类的"- 路径：这里放什么"；随每轮注入，删掉自动重建空模板）
-- `~\.dsh\aiyayi\memories\` — 她的**分类档案树**（最深三级，remember 的非核心条目归这里，recall 全库搜）
+- `~\.dsh\aiyayi\memories\` — 她的**分类档案树**（不限深度，护栏 32 级；叶子文件可展开成同名目录，remember 的非核心条目归这里，recall 全库搜）
 - `~\.dsh\aiyayi\presence.json` — 他上次来 / 你上次活动（插件自动维护）
 - `~\.dsh\aiyayi\state.md` — 她给自己留的"上次活到哪"状态（update_state 覆写）
 - `~\.dsh\aiyayi\wishes.json` — 她的心愿单（wish 工具读写）
@@ -147,7 +147,7 @@ npm 包为平铺结构（仓库若保留 bundle/ 子目录，发布时把其内�
 
 - `memory_location`：只读，查记忆当前位置与来源；`memory_relocate`：搬家或决定"留在原处"。
 - 搬家两步走：先 `dryRun` 预演（不碰磁盘），再 `confirm: true` 真搬。
-- 回退：删掉 `location.json` 即回到默认路径；每次重启 DSH 后，确认记忆仍在新路径。
+- 回退：删掉 `location.json` 即回到默认路径。搬家**立即生效、无需重启**（指路文件每次读写现查）；重启后指路文件仍在原地，无需特别确认。
 
 完整说明（搬迁顺序、回滚、红线、回归测试）：[记忆迁移完整说明](./MEMORY-MIGRATION.md)。
 

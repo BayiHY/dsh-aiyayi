@@ -304,7 +304,9 @@ await expectThrow('path:"rules" → 拒绝', { path: 'rules' }, /rules\.md/)
 await expectThrow('path:"index" → 拒绝', { path: 'index' }, /index\.md/)
 await expectThrow('不传 path → 报错（path 必填）', {}, /clean 需要 path/)
 await expectThrow('path 指向不存在的档案 → 报错', { path: '事情/不存在' }, /不存在/)
-await expectThrow('path 越界（4 级）→ 报错', { path: '事情/一/二/三/四' }, /深度最多/)
+// 2026-12-19 记忆结构优化一期：分类树不限深度，4 级路径不再被深度拒绝；
+// 不存在的档案仍报"不存在"（验证不是被深度护栏挡下）。
+await expectThrow('path 4 级 → 不再按深度拒绝（只报不存在）', { path: '事情/一/二/三/四' }, /不存在/)
 await expectThrow('path 带路径穿越 → 报错', { path: '../逃出去' }, /不合法/)
 check('拒绝之后原档案逐字节没动', read(CATEGORY) === DIRTY, JSON.stringify(read(CATEGORY)))
 check('拒绝之后 memory.md / rules.md 也没动', read(join(root, 'memory.md')) === '- [2026-11-13 10:00] 事情｜核心那条\n' && read(join(root, 'rules.md')) === '# 规则\n\n先验证，再动手。\n')
