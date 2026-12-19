@@ -215,7 +215,9 @@ await expectDocsThrow('系统路径 /etc/passwd → 拒绝', { path: '/etc/passw
 await expectDocsThrow('绝对路径逃逸 → 拒绝', { path: '////etc//passwd' }, /不合法|不允许|穿越|硬边界|docs/)
 await expectDocsThrow('多层穿越 → 拒绝', { path: 'a/b/../../..' }, /不合法|不允许|穿越|硬边界|级别/)
 await expectDocsThrow('隐藏文件 → 拒绝', { path: '.gitignore' }, /隐藏/)
-await expectDocsThrow('越级 4 层 → 拒绝', { path: 'a/b/c/d' }, /最多 3 级/)
+// 2026-12-20 记忆结构优化一期：docs 侧深度放宽到 MAX_DEPTH 大数护栏，4 层不再因深度拒绝；
+// 路径不存在时仍明确报不存在（多级路径正例由 memory-unlimited-depth.test.mjs V5 覆盖）。
+await expectDocsThrow('4 层路径不再因深度拒绝 → 报不存在', { path: 'a/b/c/d' }, /没有这个路径/)
 await expectDocsThrow('docs 下不存在的文件 → 明确报不存在', { path: '没有这文件.md' }, /没有这个路径/)
 // 符号链接逃逸：docs/link → /etc
 let symOk = true
