@@ -4690,6 +4690,7 @@ async function dshOpenLocal(quiet){
     }
     if(!quiet) toast('实例地址获取失败：'+msg); return false;
   }
+  vcLedgerUrl = url;            // vc129：对账器基准同步——刚现查的地址别再当"变化"重复换址
   navigate('dsh');              // SPA 路由：进 DSH 页（iframe 池常驻不销毁）
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
   return true;
@@ -4925,6 +4926,17 @@ async function tabActivate(id){
     // policy 拦（CDP 实测 perm=prompt/gum NotAllowedError），仅 APP 侧授权不够。
     f.setAttribute('allow', 'clipboard-write; clipboard-read; microphone');
     $('tabWrap').appendChild(f); IFRAMES[id] = f;
+  } else if (t.url) {
+    // vc127（2026-12-19「首次打开 DSH 无法新建会话」修复）：iframe 池复用旧地址病根——
+    // 引擎重启 token 进程级轮换后，本函数只建缺的 iframe，复用路径从不刷新 src，
+    // local iframe 持旧 token 一律 401（API 全拒=新建会话失败），整页 reload 销毁
+    // iframe 池才恢复。修法：每次激活现比对 iframe 当前 src 与最新 t.url（dshOpenLocal/
+    // tabsInit 现查 instance_url 已刷新 t.url，此处零新增网络请求）；不同才换 src——
+    // 旧 token 会话已 401 死，换址打断的是死会话；相同（token 未轮换）零动作，
+    // 不打断正常会话。src 读失败/为空=不猜不动作（保持现状）。
+    let cur = '';
+    try { cur = IFRAMES[id].getAttribute('src') || ''; } catch(e2) { cur = ''; }
+    if (cur && cur !== t.url) { IFRAMES[id].src = t.url; toast('DSH 页已换新地址（token 轮换）'); }
   }
   Object.entries(IFRAMES).forEach(([k, f]) => f.classList.toggle('on', k === id));
 }
@@ -5198,6 +5210,33 @@ ehRefresh();
 $('btnRefresh').onclick = () => refreshLog();
 $('autoRefresh').onchange = (e) => { refreshLog(); };
 setInterval(() => { if ($('autoRefresh') && $('autoRefresh').checked) refresh(); }, 3000);   // vc19：console 摘出期间 autoRefresh 不在 DOM，判空
+// ===== vc129（2026-12-20）：DSH 视图 token 账本对账器（首次进工作区残留修）=====
+// 残余病灶：vc127 只在 tabActivate 比对 iframe.src 与 t.url，但两者同源同旧时
+// （页面加载早于 APP 重报账本/壳侧探针 40s 首轮+30s 周期未及）比对"相同零动作"，
+// iframe 持旧 token 401，用户只能整页刷新。本对账器补页内最后一层：DSH 视图开着时
+// 每 5s 现查 /api/instance_url，账本 URL 变化才动作——更新 t.url + 换 local iframe
+// src（语义同 dshIframeRefresh：换址打断的是已 401 死会话）。开销=一次 JSON GET/5s
+// （ThreadingHTTPServer 不挤单线程），且仅 DSH 视图可见时跑；后端 stale/down 档
+// ok:false → jfetch 抛错 → 静默等下一拍（绝不拿旧值乱换）。与 tabActivate/vc127
+// 并发安全：都现查现比对，谁先换另一个见相同即零动作。
+let vcLedgerUrl = null;   // 上拍看到的账本 URL（变化检测基准）
+async function dshTokReconcile(){
+  try{
+    if ($('viewDsh').hidden) return;                 // 不在 DSH 视图：不跑（控制台零开销）
+    const j = await jfetch('/api/instance_url');
+    if (!j || !j.ok || !j.url) return;               // 后端 ok:false（stale/down/未就绪）：等下一拍
+    if (vcLedgerUrl === j.url) return;               // 账本没变：零动作
+    vcLedgerUrl = j.url;                             // 记新地址
+    const loc = TABS.find(t => t.id === 'local');
+    if (loc) { loc.url = j.url; loc.same = isSameMachine(j.url); }
+    const f = IFRAMES['local'];
+    if (f) {
+      let cur = ''; try { cur = f.getAttribute('src') || ''; } catch(e) { cur = ''; }
+      if (cur && cur !== j.url) { f.src = j.url; toast('DSH 页已换新地址（token 轮换）'); }
+    }
+  }catch(e){ /* 网络/后端抖动：静默等下一拍 */ }
+}
+setInterval(dshTokReconcile, 5000);
 $('hintClose').onclick = () => { $('pwaHint').remove(); try{localStorage.setItem('pwaHintClosed','1');}catch(_){}};
 try{ if (localStorage.getItem('pwaHintClosed') === '1') $('pwaHint').remove(); }catch(_){}
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(()=>{}); }

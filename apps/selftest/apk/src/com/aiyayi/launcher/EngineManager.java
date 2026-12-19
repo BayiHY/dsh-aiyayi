@@ -35,6 +35,11 @@ public final class EngineManager {
     public static final int ENGINE_PORT = 3092;   // selftest 变体：错开生产 3090
     static final long TOKEN_TIMEOUT_MS = 180_000;
     static final long PORT_PROBE_MS = 90_000;
+    // vc128(ANR锁病修复)：start() 持锁读 stdout 的单行预算与轮询步长——单行最多阻塞 1s，
+    // 让 Class 锁每秒空一拍给 token()/isRunning() 免锁读方（新口径主线程已免锁，此为
+    // 兜底：start() 持锁期间 tryOrphanTakeover/refreshAnnounce 等锁内调用方不再被无限憋死）。
+    static final long STDOUT_READ_BUDGET_MS = 1_000;
+    static final long STDOUT_READ_POLL_MS = 100;
 
     /** tokenLine 正则（manifest.launch.tokenLine.regex 原文）。 */
     static final Pattern TOKEN_URL =
@@ -45,6 +50,90 @@ public final class EngineManager {
     private static volatile boolean running = false;
     private static volatile long pid = -1;
     private static volatile long startedAt = 0;
+    // vc128(ANR锁病修复)：token 原子快照——写侧在持锁路径收尾处 publishTokenSnapshot() 单写者发布，
+    // 读方（主线程 probeAuthStale 等）只读快照不进 Class 锁，消除「主线程 token() 等锁 ×
+    // start() 持锁 readLine 读 stdout（单行可阻塞数十秒）」死锁对（ANR trace 21:27 实锤）。
+    private static volatile String tokenSnap = null;
+
+    /** token/快照单点发布：写侧（start 孤儿接管/捕获成功/stop/stopQuietly，全部持锁）收口处调用；
+     *  只在持锁上下文调，读侧 tokenSnapshotFresh() 靠 synchronized(this) 与写侧成对。 */
+    private static void publishTokenSnapshot() {
+        tokenSnap = token;
+    }
+
+    /** 主线程免锁 token 读：返回已发布快照。token 尚未捕获或已清= null（读方按"引擎未就绪"处理，
+     *  与旧 token() 锁内读到的 null 语义一致，只是可见性放宽到毫秒级）。 */
+    public static String tokenSnap() {
+        return tokenSnap;
+    }
+
+    /** vc128(ANR锁病修复)：stdout 单行读取预算。start() 持 Class 锁读 stdout 的死锁根因是
+     *  BufferedReader.readLine() 无界阻塞（引擎 10-20s 冷启窗内一行可憋数十秒，期间
+     *  主线程 token()/isRunning() 全部白等 → Input dispatching 5000ms ANR）。改为
+     *  「阻塞最多 1s → 无字节则整轮让出（sleep 期间锁仍在本线程持有，但每秒空一拍回循环头重判 running/deadline/中断，绝无无限持锁）→ 轮询累计预算」：start() 总预算语义不变
+     *  （TOKEN_TIMEOUT_MS=180s + PORT_PROBE_MS=90s），只是不再单行无限持锁；
+     *  本线程靠检查中断位与 running 旗标退出）。行内容缓冲在 s_outLineBuf（start() 单写者
+     *  线程独占），跨调用累积——半行永不冒充完整行返回（token URL 行被劈两半会导致正则
+     *  双双不中=捕获静默失败），只在收到 '\n' 或 EOF 时整行交出。EOF 双判：read 到 -1，
+     *  或读干涸且引擎进程已退出（静默 EOF 兜底——BufferedReader.ready() 探不到 EOF）。
+     *  返回约定：null=EOF（进程退出/管道关闭，与旧 readLine 的 null 语义严格一致）
+     *  或本线程被中断（让调用方走收尾，绝不停留）；""=本轮无完整行（预算用尽，半行仍缓冲）
+     *  或空行——调用方 continue 进下一轮，绝不落入 EOF 处理分支。
+     *  行尾 \r 剥离（script pty 行缓冲 \r\n，旧 readLine 同样剥）。 */
+    private static String readLineWithBudget(BufferedReader r) throws java.io.IOException {
+        long waited = 0;
+        while (true) {
+            if (Thread.currentThread().isInterrupted()) return null;
+            if (!r.ready()) {
+                // 静默 EOF 兜底：无字节可读且引擎进程已退出 → 读端不会再有新字节，
+                // 交残尾（半行）或 null；进程活着才允许继续等（冷启静默窗走这里）。
+                Process p = s_outProc;
+                boolean dead = (p == null) || !p.isAlive();
+                if (dead && !r.ready()) {
+                    String pending = s_outLineBuf.toString();
+                    s_outLineBuf.setLength(0);
+                    if (s_outLineBuf.capacity() > 64 * 1024) s_outLineBuf.trimToSize(); // vc128：超长残尾后回收峰值容量（static 缓冲防常驻）
+                    return pending.length() > 0 ? trimCr(new StringBuilder(pending)) : null;
+                }
+            }
+            if (r.ready()) {
+                int c = r.read();
+                if (c == -1) {                     // 真 EOF（ready 却读尽）：交残尾
+                    String pending = s_outLineBuf.toString();
+                    s_outLineBuf.setLength(0);
+                    if (s_outLineBuf.capacity() > 64 * 1024) s_outLineBuf.trimToSize(); // vc128：超长残尾后回收峰值容量
+                    return pending.length() > 0 ? trimCr(new StringBuilder(pending)) : null;
+                }
+                if (c == '\n') {                   // 完整行交出（含空行=""）
+                    String out = trimCr(s_outLineBuf);
+                    s_outLineBuf.setLength(0);
+                    if (s_outLineBuf.capacity() > 64 * 1024) s_outLineBuf.trimToSize(); // vc128：超长行后回收峰值容量
+                    return out;
+                }
+                s_outLineBuf.append((char) c);     // 行内不设预算：有界（script pty 4KB 行缓冲）
+                continue;
+            }
+            if (waited >= STDOUT_READ_BUDGET_MS) return ""; // 本轮无完整行：半行仍缓冲，绝不冒充 EOF
+            try {
+                Thread.sleep(STDOUT_READ_POLL_MS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+            waited += STDOUT_READ_POLL_MS;
+        }
+    }
+
+    /** 跨调用行缓冲（start() 的 token 循环线程单写者独占；捕获成功/收尾后不再使用）。 */
+    private static final StringBuilder s_outLineBuf = new StringBuilder(256);
+    /** start() 内与 proc 同步赋值，供静默 EOF 兜底判进程死活；stop/stopQuietly 后 proc 清引用时本字段随 EOF 语义自然成立。 */
+    private static volatile Process s_outProc;
+
+    /** 行尾 \r 剥离（对齐旧 BufferedReader.readLine 行为）。 */
+    private static String trimCr(StringBuilder sb) {
+        if (sb.length() > 0 && sb.charAt(sb.length() - 1) == '\r') sb.setLength(sb.length() - 1);
+        return sb.toString();
+    }
 
     // ==================== v0.5.6 案3：proot 僵尸清尸 ====================
     // 【实锤】每次 install 杀环境积 1 个孤儿 libproot（--kill-on-exit 没收口：install 时
@@ -232,6 +321,7 @@ public final class EngineManager {
         startedAt = System.currentTimeMillis();
         pid = prefs(ctx).getLong(K_PID, -1);
         proc = null;
+        publishTokenSnapshot(); // vc128(ANR锁病修复)：快照发布（持锁单写者；探活链后台接管也走这里）
         EngineLog.append(ctx, "orphan takeover (probe): token restored");
         // ★2026-12-16（agent-5 根因闭环）：还原链重启引擎后，APP 常走"孤儿接管"
         // 从 prefs 恢复 token，但旧链不重发账本→面板账本留旧 token→进 DSH 401
@@ -371,10 +461,19 @@ public final class EngineManager {
 
     private EngineManager() {}
 
-    public static synchronized boolean isRunning() { return running; }
+    // vc128(ANR锁病修复)：isRunning 改免锁 volatile 读——主线程探针冷启跳过判定用，
+    // 不再与 start() 的锁互斥（旧 synchronized 读会在 start() 持锁读 stdout 时白等）。
+    public static boolean isRunning() { return running; }
+    /** 锁内读 token（写侧/后台线程用；主线程一律走 tokenSnap() 免锁快照）。 */
     public static synchronized String token() { return token; }
     public static synchronized String baseUrl() { return baseUrl; }
     public static synchronized long pid() { return pid; }
+
+    /** 快照是否已与锁内 token 对齐（无待发布变更）。持锁调用：与写侧发布点成对，防后台线程
+     *  读到短暂滞后快照（窄缝仅在孤儿接管 in-flight 时出现，读侧几乎必先见 isRunning=false）。 */
+    public static synchronized boolean tokenSnapshotFresh() {
+        return tokenSnap == token;
+    }
 
     /** 引擎就绪后的面板地址（带 token 一次换 cookie；cookie 由引擎落盘跨进程有效）。 */
     public static String panelUrl() {
@@ -406,6 +505,7 @@ public final class EngineManager {
                         + ", token restored from prefs");
                 BootLogFeed.resetSession();
                 BootLogFeed.ok("孤儿接管：引擎已在 3092 活着，token 从盘上恢复（未重新拉起）");
+                publishTokenSnapshot(); // vc128(ANR锁病修复)：快照发布（持锁单写者）
                 return token;
             }
             // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
@@ -523,6 +623,10 @@ public final class EngineManager {
         // "单点删链风险后置"就此收口。
         innerCmd = "find /root/.dsh-launch -name \"*.lock\" -delete 2>/dev/null; "  // vc48：残留 .lock 清障（幂等零风险，与守卫同款位置）
                 + "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
+                // 换代/迁移修复：守卫跑完后自证 bin.js——缺就不 exec 引擎（否则 node ERR_MODULE_NOT_FOUND
+                // 4s 自退、flag 却在守卫里保留，形成"换代成功但引擎起不来"的黑箱）。标志位保留=下次拉起继续兜底。
+                // 用 exit 3 让进程干净退出，不浪费 token 预算等一个注定死掉的引擎。
+                + "[ -f /opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js ] || { echo '[gate] bin.js absent after guard, skip engine exec (flag kept for retry)' >&2; exit 3; }; "
                 + innerCmd;
         String escaped = innerCmd.replace("'", "'\\''");
         argv.add("command -v script >/dev/null 2>&1"
@@ -542,8 +646,11 @@ public final class EngineManager {
         pb.environment().put("LD_LIBRARY_PATH", nativeLib);
         running = true;
         startedAt = System.currentTimeMillis();
+        tokenSnap = null; // vc128(ANR锁病修复)：本轮拉起开局清快照（与旧"token 未捕获=null"语义对齐，防上轮旧值残留）
         BootLogFeed.stage("② proot 拉起（五件套 argv）");
         proc = pb.start();
+        s_outProc = proc;              // vc128(ANR锁病修复)：静默 EOF 兜底判进程死活用（与 proc 同步）
+        s_outLineBuf.setLength(0);     // vc128(ANR锁病修复)：行缓冲本轮清零（防上轮残尾串行）
         BootLogFeed.ok("② proot 进程已起（pid=" + pidOf() + "）");
         startLogTailer(ctx); // v0.5.11：engine-boot.log 实时 tail（拉起链+历史行双保险）
         pid = pidOf();
@@ -619,7 +726,11 @@ public final class EngineManager {
             long deadline = System.currentTimeMillis() + TOKEN_TIMEOUT_MS;
             String line;
             while (running && System.currentTimeMillis() < deadline) {
-                line = r.readLine();
+                // vc128(ANR锁病修复)：readLine 换 readLineWithBudget——单行阻塞≤1s 后让出（锁仍随 start()，但最坏每秒空一拍；治的是无限阻塞持锁），
+                // 不再「单行无限阻塞持锁」（ANR 根因）；deadline 兜总预算，语义与旧 180s 轮询一致。
+                // 返回 ""=本轮无行/空行 → continue；null 严格=EOF → 进程退出取证分支。
+                line = readLineWithBudget(r);
+                if ("".equals(line)) continue;
                 if (line == null) {
                     // vc46 追加（引擎 15-20s 自杀案取证必做）：退出码+存活时长+RAW 尾巴
                     // 全进 EngineLog/BootLogFeed——没有退出码=没有死因，两连复现不能白死。
@@ -657,6 +768,7 @@ public final class EngineManager {
                 if (hit) {
                     baseUrl = m.group(1);
                     token = m.group(2);
+                    publishTokenSnapshot(); // vc128(ANR锁病修复)：快照发布（持锁单写者）
                     // v0.5.7 合规：源头只报长度+4 位前缀，明文不进日志流（脱敏闸门兜底）
                     BootLogFeed.ok("③ token 捕获完成（耗时 "
                             + (System.currentTimeMillis() - startedAt) / 1000 + "s，长度 "
@@ -876,6 +988,7 @@ public final class EngineManager {
             try { proc.destroy(); } catch (Exception ignore) {}
         }
         token = null; baseUrl = null;
+        publishTokenSnapshot(); // vc128(ANR锁病修复)：停机同步清快照（主线程/读方立刻见 null）
         try { prefs(ctx).edit().remove(K_TOKEN).remove(K_PID).apply(); } catch (Exception ignore) {} // v0.5.5 同步清盘
         writeRuntimeUrlFile(ctx); // vc37：停机 tombstone（面板「进入 DSH」引导「先拉起环境」）
         // vc53：这里不停看门狗——vc52 分层口径面板生命周期跟 APP 不跟引擎（面板 proot
@@ -1341,6 +1454,7 @@ public final class EngineManager {
             try { proc.destroy(); } catch (Exception ignore) {}
         }
         proc = null; pid = -1; token = null; baseUrl = null;
+        publishTokenSnapshot(); // vc128(ANR锁病修复)：失败收尾同步清快照
     }
 
     public static File rootfsDir(Context ctx) {
@@ -1808,9 +1922,18 @@ public final class EngineManager {
             // （0.4.78 真机复现：解析依赖无进度、无日志）。mkdir 用分号不阻断主链。
             ProotResult r = runInProot(ctx,
                     "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
-                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@" + target
+                            // 插件版本取新鲜元数据（12-19 坐实）：--prefer-offline 对 stale 元数据
+                            // 优先用缓存、不强制拉网络——探测拿 1.32.7、落盘按缓存 1.32.5（packument
+                            // 冻结 12-18 21:24/rev118，官方已 rev120）。改法=install 前先 npm view 拉
+                            // 官方 latest（--prefer-online 强制刷新），拿到明确版本再 install @<target>。
+                            // 取不到则回落现有 npmLatestVersionOfficial 结果（target 已在上层定好）。
+                            + "V=$(npm view dsh-aiyayi dist-tags.latest --registry=https://registry.npmjs.org --prefer-online 2>/dev/null)"
+                            + " && TGT=${V:-" + target + "}"
+                            + " || TGT=" + target + " ; "
+                            + "echo '[caseG] resolved dsh-aiyayi target:' \"$TGT\" ; "
+                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@\"$TGT\""
                             + " --cache /sdcard/aiyayi/npm-cache/"
-                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1",
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --timing --loglevel http 2>&1",
                     300_000);
             String got = null;
             try {
@@ -1891,27 +2014,49 @@ public final class EngineManager {
             // mkdir 用分号不阻断主链（npm 不自动建 --cache 父目录）。
             ProotResult r = runInProot(ctx,
                     "mkdir -p /sdcard/aiyayi/npm-cache 2>/dev/null ; "
+                            // 换代修复（12-19 ETARGET 坐实）：引擎段先 npmmirror，镜像查无该版本
+                            // （同步滞后/缺 prerelease，0.3.0-rc.4 实锤）时回退官方 registry.npmjs.org。
+                            // 大包仍优先国内镜像，只在镜像装不出时走官方，避免一刀切全官方的慢速。
+                            // 子shell 分组 + || 让两段退出码/输出干净分开；profile 段照旧用 ; 接在后面。
+                            + "(cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
+                            + " --cache /sdcard/aiyayi/npm-cache/"
+                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1)"
+                            + " || (echo '[caseG] 镜像查无该版本（可能同步滞后），回退官方源 registry.npmjs.org 重试' ; "
                             + "cd /opt/dsh && npm install @deepseek-ai/dsh@" + target
                             + " --cache /sdcard/aiyayi/npm-cache/"
-                            + " --registry=https://registry.npmmirror.com --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1"
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --timing --loglevel http 2>&1)"
                             + " ; echo '[caseG] profile deps (official registry):' ; "
-                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@latest"
+                            // 插件源对齐+新鲜元数据（12-19 坐实）：--prefer-offline 优先吃 stale 缓存
+                            // （packument 冻结 12-18，探测 1.32.7 落盘 1.32.5）。改法=先 npm view
+                            // --prefer-online 取官方 latest，拿到明确版本再 install @<TGT>（无 --prefer-offline）。
+                            + "V=$(npm view dsh-aiyayi dist-tags.latest --registry=https://registry.npmjs.org --prefer-online 2>/dev/null)"
+                            + " && TGT=${V:-latest} || TGT=latest ; "
+                            + "echo '[caseG] resolved dsh-aiyayi target:' \"$TGT\" ; "
+                            + "cd /root/.dsh-launch/profiles/web && npm install dsh-aiyayi@\"$TGT\""
                             + " --cache /sdcard/aiyayi/npm-cache/"
-                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --prefer-offline --timing --loglevel http 2>&1"
+                            + " --registry=https://registry.npmjs.org --no-audit --no-fund --timing --loglevel http 2>&1"
                             + " || echo '[caseG] dsh-aiyayi npm install 失败（收尾对齐+守卫链兜底重试）'",
                     600_000);
             if (r.timedOut) throw new Exception("npm install 超时（600s）——网络慢/镜像抖动，已中止");
             // ④ 版本校验（package.json 实读，不信 npm 退出码）
             File pkg = new File(nm, "@deepseek-ai/dsh/package.json");
             String got = null;
+            String readReason = null;
             try {
                 org.json.JSONObject j = new org.json.JSONObject(
                         new String(java.nio.file.Files.readAllBytes(pkg.toPath()), "UTF-8"));
                 got = j.optString("version", null);
-            } catch (Exception ignore) {}
+            } catch (Exception re) {
+                // 换代修复（12-19）：got=null 的真因常被 catch 吞掉——镜像 ETARGET 装不出包时
+                // pkg 根本不存在（FileNotFound），报错只见 "got=null" 无从排查。记下异常原文
+                // （含路径/ETARGET 线索），下面拼进报错，别让用户看一个裸 null。
+                readReason = re.getClass().getSimpleName() + ": " + re.getMessage()
+                        + "（期望包路径 " + pkg.getAbsolutePath() + "）";
+            }
             if (!target.equals(got)) {
                 throw new Exception("npm install 后版本校验失败：expect=" + target + " got=" + got
-                        + "（npm 输出尾: " + tail(r.output, 400) + "）");
+                        + (readReason != null ? "；读包异常=" + readReason : "")
+                        + "（npm 输出尾: " + tail(r.output, 600) + "）");
             }
             // ⑤ 成功：备份清理 + 账本落盘
             rmrfQuiet(backup);

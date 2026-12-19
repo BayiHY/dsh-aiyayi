@@ -132,6 +132,189 @@ public class MainActivity extends Activity {
      *  弹窗时挂起；onRequestPermissionsResult 里授予后重新 grant，用毕置空）。 */
     private android.webkit.PermissionRequest pendingMicRequest;
 
+    // ==================== vc12x：鉴权失效自动恢复（壳侧探针+iframe 无感换新 token） ====================
+    // 背景（2026-12-19 00:20 ws-autoreload 调查+实弹探测坐实）：引擎 token=launchToken
+    // 进程级轮换，引擎重启后 WebView iframe（DSH 工作区）持旧 token URL → 引擎对 API
+    // 一律 401 → 用户表现=工作区"无法新建会话"。cookie 是 HttpOnly 主机域
+    // （CookieManager 读不到），面板的 dshIframeRefresh 只挂在"面板按钮重启完成"钩子——
+    // 壳自动重拉引擎（或引擎自行轮换）后 iframe 永不刷新。本段=壳侧兜底：
+    // 周期探针 + onPageFinished 探针，判定失效就向面板主文档注入 JS 换 iframe src。
+    // 红线：不改引擎、不改前端上游包、绝不自动重启引擎（重启归既有拉起链）。
+    // ★变体无关：端口全用 EngineManager.ENGINE_PORT / GuestSetup.PANEL_PORT 常量，
+    //  自测壳（3092/3093）与生产壳（3090/3091）同一份逻辑零拷贝复用。
+
+    /** 探针周期（毫秒）。引擎稳定运行时每 30s 查一次，开销=一次 evaluateJavascript。 */
+    private static final long AUTH_PROBE_INTERVAL_MS = 30_000L;
+    /** 恢复动作防抖窗：一次恢复后 90s 内不再重复（引擎崩溃重启窗口连报多次的教训，
+     *  22:58-23:01 连报 4 次——窗内反复刷 iframe 反而打断"用户在输入框打字"）。 */
+    private static final long AUTH_RECOVER_COOLDOWN_MS = 90_000L;
+    /** 探针冷启动延迟：onCreate 后先给拉起链/孤儿接管 40s，别在启动窗口乱探。 */
+    private static final long AUTH_PROBE_START_DELAY_MS = 40_000L;
+    /** 连续"引擎 HTTP 死"判死次数阈值——达阈值暂停探针（引擎没了，刷 iframe 无意义，
+     *  等拉起链收口后再探）。避免崩溃窗口每 30s 空转。 */
+    private static final int AUTH_ENGINE_DEAD_SKIP = 2;
+
+    private final Handler mAuthProbeHandler = new Handler(Looper.getMainLooper());
+    private Runnable mAuthProbeRunnable;
+    private volatile long mLastRecoverAt = 0L;
+    private volatile int mEngineDeadStreak = 0;
+    /** 恢复动作单飞标记：一次恢复在途（JS 已注入未回调）时不叠加第二次。 */
+    private volatile boolean mRecoverInFlight = false;
+
+    /** 启动探针心跳（onCreate 尾调用一次；幂等——重复调用不叠加）。 */
+    private void startAuthProbe() {
+        if (mAuthProbeRunnable != null) return; // 已在跑
+        mAuthProbeRunnable = new Runnable() {
+            @Override public void run() {
+                try { probeAuthStale(false); } catch (Throwable ignore) {}
+                mAuthProbeHandler.postDelayed(this, AUTH_PROBE_INTERVAL_MS);
+            }
+        };
+        mAuthProbeHandler.postDelayed(mAuthProbeRunnable, AUTH_PROBE_START_DELAY_MS);
+        EngineLog.append(this, "[auth-probe] 探针心跳挂上（" + (AUTH_PROBE_START_DELAY_MS / 1000)
+                + "s 后首轮，周期 " + (AUTH_PROBE_INTERVAL_MS / 1000) + "s）");
+    }
+
+    /**
+     * 探针主判定：壳内存 token（vc128 起走 EngineManager.tokenSnap() 免锁快照）是否比
+     * WebView iframe 里的旧。
+     * 线程纪律：本方法所有入口（心跳 Runnable/onPageFinished/onResume）都在主线程——
+     * 这里只做零阻塞检查，网络探测丢后台线程（NetworkOnMainThreadException 红线），
+     * 结果 post 回主线程再 evaluateJavascript（WebView 调用必须主线程）。
+     * 判定链（每步都短路，不满足直接返回）：
+     *  ①引擎没跑（running=false 或 token 空）→ 返回（拉起链负责，探针不掺和）；
+     *  ②在防抖冷却窗内 → 返回；
+     *  ③（后台线程）引擎 HTTP 不可达（连"401 门"都没有）→ 计死数，达
+     *    AUTH_ENGINE_DEAD_SKIP 暂停到恢复（崩溃窗口静默，不刷 iframe）；
+     *  ④WebView 主文档不是面板页 → 返回（iframe 池形态不适用）；
+     *  ⑤（主线程）注入 JS 读 iframe.src 的 token 与内存 token 比对：相等=健康（清死数）；
+     *    不等=失效 → 换 src。
+     * 判据②③⑤合并收口，只在"引擎活+主文档在面板页+token 确实错位"时动作——天然防抖。
+     */
+    private void probeAuthStale(final boolean fromPageLoad) {
+        if (isFinishing() || mWebView == null) return;
+        // vc128(ANR锁病修复)：主线程零等待——token 走免锁快照 tokenSnap()、isRunning 走
+        // volatile 免锁读（旧 synchronized 版会撞 start() 持锁读 stdout 的锁，冷启窗内
+        // 主线程白等数十秒 → Input dispatching 5000ms ANR，21:27 trace 实锤）。
+        // 判定顺序对齐简报刀③：isRunning=false（引擎未就绪/拉起中）直接跳过探针，
+        // 冷启窗口不白撞锁也不发白探测。
+        final String curTok = EngineManager.tokenSnap();
+        if (!EngineManager.isRunning()) return;     // ①a 引擎未就绪：探针跳过（拉起链负责）
+        if (curTok == null || curTok.isEmpty()) return; // ①b token 未捕获：同样跳过
+        long now = System.currentTimeMillis();
+        if (now - mLastRecoverAt < AUTH_RECOVER_COOLDOWN_MS) return; // ②冷却窗统一管，页面触发也不例外（防崩溃窗口页面反复加载连刷）
+        if (mRecoverInFlight) return;
+        // ④主文档必须是面板页（iframe 形态才适用；引擎直载页无 iframe 池）。端口用
+        // GuestSetup.PANEL_PORT（变体感知），不写死；getUrl 只在主线程调（入口均主线程）。
+        String wvUrl = null;
+        try { wvUrl = mWebView.getUrl(); } catch (Throwable ignore) {}
+        if (wvUrl == null || !wvUrl.startsWith("http://127.0.0.1:" + GuestSetup.PANEL_PORT)) return; // ④
+        // ③网络探测丢后台线程（引擎端口 HTTP 一发，2.5s 预算）
+        new Thread(new Runnable() { @Override public void run() {
+            boolean reachable = false;
+            try {
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                        new java.net.URL("http://127.0.0.1:" + EngineManager.ENGINE_PORT + "/").openConnection();
+                c.setConnectTimeout(1500); c.setReadTimeout(1500);
+                int code = c.getResponseCode();
+                c.disconnect();
+                reachable = (code > 0);   // 401/200 都算门在听
+            } catch (Throwable ignore) {}
+            final boolean ok = reachable;
+            runOnUiThread(new Runnable() { @Override public void run() {
+                if (isFinishing() || mWebView == null) return;
+                if (!ok) {  // ③死：计死数静默（崩溃窗口不刷 iframe）
+                    mEngineDeadStreak++;
+                    if (mEngineDeadStreak == AUTH_ENGINE_DEAD_SKIP) {
+                        EngineLog.append(MainActivity.this, "[auth-probe] 引擎 HTTP 连续 " + mEngineDeadStreak
+                                + " 轮不可达——探针静默（等拉起链收口）");
+                    }
+                    return;
+                }
+                mEngineDeadStreak = 0;
+                // ⑤读 iframe token 并比对（JS 在面板主文档上下文执行；iframe.src 是 DOM 属性，
+                // 跨源只挡 contentDocument 不挡属性读写）。选择器收窄到「本引擎端口带 token 的
+                // iframe」——remote/official 标签的 iframe 不带本引擎 token 参数，绝不被误伤。
+                // ★CSS 选择器用单引号串内裸双引号（属性值引号无需转义）；Java 层不写 \\\"
+                //  反斜杠——编译期值含字面反斜杠会污染 CSS 选择器（querySelector 抛错）。
+                final String js =
+                    "(function(){try{" +
+                    "var f=document.querySelector('iframe[src*=\"127.0.0.1:" + EngineManager.ENGINE_PORT + "/?token=\"]');" +
+                    "if(!f) return 'no-iframe';" +
+                    "var s=f.getAttribute('src')||'';" +
+                    "var m=s.match(/[?&]token=([A-Za-z0-9_.\\-]+)/);" +
+                    "return m?m[1]:'no-token';" +
+                    "}catch(e){return 'err:'+e.message}})()";
+                try {
+                    mWebView.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                        @Override public void onReceiveValue(String v) {
+                            try {
+                                String r = v == null ? "" : v.replaceAll("^\"|\"$", "");
+                                if ("no-iframe".equals(r)) return;           // 没开过 DSH 页：无事
+                                if (r.startsWith("err:") || "no-token".equals(r)) return; // 读不动：不猜不动作
+                                final String iframeTok = r;
+                                // vc128(ANR锁病修复)：回调起点一次取本方法局部快照——同一次
+                                // 判定内比较/恢复用同一 token 值（旧代码两处 EngineManager.token()
+                                // 分离读，token 恰在两读之间轮换时会错判/换错地址）。
+                                // 快照读在 WebView 回调线程（主线程）：免锁 tokenSnap()，零阻塞。
+                                final String snapTok = EngineManager.tokenSnap();
+                                if (snapTok == null || snapTok.isEmpty()) return; // 快照已清（stop/重拉中）：本轮不动作
+                                if (iframeTok.equals(snapTok)) { // 健康（iframe 与引擎同 token，用当下内存值复核防竞态）
+                                    mEngineDeadStreak = 0;
+                                    return;
+                                }
+                                // 失效坐实：iframe 持旧 token 且引擎新 token 在内存——换 src
+                                recoverIframe(snapTok);
+                            } catch (Throwable ignore) {}
+                        }
+                    });
+                } catch (Throwable ignore) {}
+            } });
+        } }, "aiyayi-auth-probe").start();
+    }
+
+    /**
+     * 恢复动作：向面板主文档注入 JS，把 DSH iframe 的 src 换成带新 token 的引擎 URL。
+     * ★不做 viewDsh hidden 门（评估后删）：换 iframe.src 只重载 iframe 自己的文档，
+     *  面板控制台 DOM 与用户在面板页的任何输入零触碰；DSH 视图隐藏时换 src=后台预热，
+     *  用户切回 DSH 时已是新会话（比等到切回再修少一次白屏）。要保护的输入只有
+     *  iframe 内未发送文本——401 态下它反正发不出去（发送必 401），与面板
+     *  dshIframeRefresh（重启完成钩子）同语义：换新地址打断的是已死会话。
+     * ★防抖：mLastRecoverAt 冷却窗在探针入口②统一判；本方法自身只在
+     *  "探针判定失效"后单飞执行（mRecoverInFlight 防叠加）。
+     */
+    private void recoverIframe(final String newTok) {
+        if (mRecoverInFlight) return;
+        mRecoverInFlight = true;
+        mLastRecoverAt = System.currentTimeMillis();
+        final String js =
+            "(function(){try{" +
+            "var f=document.querySelector('iframe[src*=\"127.0.0.1:" + EngineManager.ENGINE_PORT + "/?token=\"]');" +
+            "if(!f) return 'no-iframe';" +
+            "f.src='http://127.0.0.1:" + EngineManager.ENGINE_PORT + "/?token=" + newTok + "';" +
+            "return 'ok';" +
+            "}catch(e){return 'err:'+e.message}})()";
+        try {
+            mWebView.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String v) {
+                    mRecoverInFlight = false;
+                    String r = v == null ? "" : v.replaceAll("^\"|\"$", "");
+                    if ("ok".equals(r)) {
+                        EngineLog.append(MainActivity.this, "[auth-recover] DSH iframe 已换新 token URL（旧 token 401 错位实证，新 token 前缀 "
+                                + newTok.substring(0, Math.min(4, newTok.length())) + "***）");
+                        BootLogFeed.ok("[auth-recover] 鉴权失效自动恢复：DSH 页已无感换新地址");
+                    } else {
+                        // no-iframe（探针→恢复间 iframe 消失）/err：冷却窗已记，90s 后探针再判
+                        EngineLog.append(MainActivity.this, "[auth-recover] 恢复未执行（" + r + "）——冷却窗照记");
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            mRecoverInFlight = false;
+            EngineLog.append(this, "[auth-recover] 注入失败: " + t.getClass().getSimpleName());
+        }
+    }
+
     // ---- vc61（2026-12-06）：壳层下拉刷新（观察式，零新依赖，不引 androidx）----
     // 手势全程旁观（dispatchTouchEvent 只读不消费、不注入），WebView 滚动行为零劫持：
     // 未到顶的下拉照常滚页面；到顶（scrollY==0，含内容不足一屏）继续下拉超阈值才 reload。
@@ -436,6 +619,12 @@ public class MainActivity extends Activity {
                 if (url != null && url.startsWith("http://127.0.0.1:")) {
                     EngineLog.append(MainActivity.this, "[page-finished] " + url);
                 }
+                // vc12x：主文档（面板页）加载完成即探一次——引擎刚轮换完 token、面板页已经
+                // 重载的场景，靠页面加载这个天然时机即时恢复，不等 30s 心跳（仍走冷却窗/
+                // 判据链，绝不停探也不乱刷）。
+                if (url != null && url.startsWith("http://127.0.0.1:" + GuestSetup.PANEL_PORT)) {
+                    try { probeAuthStale(true); } catch (Throwable ignore) {}
+                }
             }
         });
 
@@ -584,6 +773,7 @@ public class MainActivity extends Activity {
         // 严格绑"控制页真就绪"放行：3092+3093 HTTP 双活才进；未就绪持续停拉起页轮询，
         // 就绪了自动进。不拉起时不建拉起页（由引擎检查链负责点火，避免抢引擎管理权）。
         handleDeepLinkIntent(getIntent()); // vc54 ①：冷启动带 aiyayi:// 深链（浏览器兜底跳转）
+        startAuthProbe(); // vc12x：鉴权失效自动恢复探针（周期探 iframe token vs 内存 token）
     }
 
     @Override
@@ -629,13 +819,20 @@ public class MainActivity extends Activity {
         // 不再要求用户关 APP 重开。面板态（bootStatus==null）时 runProbe 自带零动作护栏。
         if (!RuntimeExtractor.isInstalled(getFilesDir())) {
             runProbe();
-            refreshBattExemptCard(); // vc104：授权/回前台复检豁免卡显隐（豁免成功即隐藏）
         }
+        // 电池豁免刷新修复：refreshBattExemptCard 挪出 isInstalled 守卫——环境装好后
+        // (isInstalled=true)回前台同样要复检豁免卡显隐。授权后仍显示的真因是纯刷新缺陷
+        // （判据源 isIgnoringBatteryOptimizations 已 adb 坐实返回 true，非判定错误）。
+        // 该函数自带 battExemptCard==null 零动作护栏，面板态安全；runProbe 仍留守卫内。
+        refreshBattExemptCard();
         // ★vc93 治本配套（dsh-click-enginekill B 条）：stale(401/403) 时面板经桥 open
         // 把 APP 带到前台来"请重报 token"——这条通道的落点就是这里：APP 一回前台就
         // 把当前 token 重新 announce 给面板账本（EngineManager.refreshAnnounce 自带
         // 引擎活+token 在手的守卫，引擎死时零动作）。只重发账本、绝不动引擎进程。
         try { EngineManager.refreshAnnounce(this); } catch (Throwable ignore) {}
+        // vc12x：回前台即时探一次——APP 被系统回收/切后台再回时引擎可能已轮换 token，
+        // onResume 是比 30s 心跳更快的自然时机（仍走冷却窗/判据链，不乱刷）。
+        try { probeAuthStale(false); } catch (Throwable ignore) {}
     }
 
     // ==================== fix8：存储权限自检引导 ====================
@@ -3522,13 +3719,50 @@ public class MainActivity extends Activity {
     private static final String[] CHK_FAIL = {"", "", "", ""};
     private static final long[] CHK_T0 = {0L, 0L, 0L, 0L};
     // vc106（生产壳 vc116 同刀）：npm install 段实时滚动行缓冲 + 两段进度锚
-    //  （解析段分母 756 实测稳定；落盘段基准 699MB，超按实际 100%）。
+    //  （落盘段基准 699MB，超按实际 100%）。
+    //  vc129（2026-12-20，生产壳同刀）解析进度动态化：原分母写死 756 实测爆表
+    //  （12-19 引擎 install debug log 实测 manifest 791 行/placeDep 738 行，去重 728 包）。
+    //  动态口径（分子/分母都从 debug log 现算）：
+    //  · 分母 = 已观察到的解析行去重包名数（silly fetch manifest + silly placeDep，
+    //    NPM_SEEN_PKGS）——解析段实时增长，reify 出现即定型；
+    //  · 分子 = 已完成元数据请求的去重包名数（http fetch GET 的 URL 抽名，NPM_DONE_PKGS；
+    //    12-19 实测定型时 done=727 vs seen=728，语义成立）；
+    //  · reify 未出现（分母仍在长）→ 显示"已解析 N 个包"纯计数不带百分比；
+    //    reify 出现（段末定型）→ 真百分比 N/M；兜底 M<=N 或 M=0 → 退纯计数，
+    //    绝不显示虚假百分比。
     private static final String[] CHK_NPM_TAIL = {"", "", "", "", ""};
-    private static final int NPMPARSE_TOTAL = 756;
     private static final long NPMDISK_BASE = 699L * 1024L * 1024L;
-    private static volatile int npmParseCount = 0;
+    private static final java.util.HashSet<String> NPM_SEEN_PKGS = new java.util.HashSet<>(); // 解析行观察集（分母源）
+    private static final java.util.HashSet<String> NPM_DONE_PKGS = new java.util.HashSet<>(); // 已完成请求集（分子源）
+    private static volatile int npmParseCount = 0;                      // 分子快照（render 免锁读）
+    private static volatile int npmParseDenom = 0;                      // 分母快照（render 免锁读）
+    private static volatile boolean npmReifySeen = false;               // reify 段已开始（分母定型标志，只升不降）
     private static volatile String npmCurPkg = "";
     private static volatile long npmDiskBytes = 0L;
+
+    /** vc129（生产壳同刀）：从 npm debug log 解析行抽包名——`silly fetch manifest <pkg>@spec`
+     *  与 `silly placeDep [node_modules/x] <pkg>@ver OK for:` 两族；取 '@' 前段（scoped
+     *  包最后一个 '@' 之前）。抽不出=空串。 */
+    private static String extractPkgFromParseLine(String line) {
+        String tag;
+        int i = line.indexOf("silly fetch manifest ");
+        if (i >= 0) tag = "silly fetch manifest ";
+        else if ((i = line.indexOf("silly placeDep ")) >= 0) tag = "silly placeDep ";
+        else return "";
+        String rest = line.substring(i + tag.length()).trim();
+        if (tag.endsWith("placeDep ")) rest = rest.split(" OK for:")[0].trim(); // placeDep 甩掉尾缀
+        String[] toks = rest.split("\\s+");
+        String tok = toks.length > 0 ? toks[toks.length - 1] : ""; // placeDep 取末 token（包名）；manifest 单 token
+        int at = tok.lastIndexOf('@');
+        String pkg = (at > 0) ? tok.substring(0, at) : tok;
+        return pkg.replaceAll("\\s", "");
+    }
+
+    /** vc129（生产壳同刀）：reify 段检测——reify 标志行出现即 true（段末定型判据）。 */
+    private static boolean lineIsReify(String line) {
+        return line.contains("reify:loadTrees") || line.contains("reifyMoves")
+                || line.contains("reify:diffTrees") || (line.contains("reify") && !line.contains("reify:"));
+    }
 
     private void bootChecklistReset(String[] labels) {
         synchronized (CHK_LOCK) {
@@ -3605,25 +3839,30 @@ public class MainActivity extends Activity {
     private void installNpmLineHook() {
         EngineManager.setNpmLineHook(new EngineManager.NpmLineHook() {
             @Override public void onNpmLine(String line) {
-                if (line == null || !line.contains("http fetch GET")) return;
-                String pkg = "";
-                int gi = line.indexOf("http fetch GET ");
-                if (gi >= 0) {
-                    String rest = line.substring(gi + "http fetch GET ".length());
-                    try {
-                        java.net.URI u = new java.net.URI(rest.split(" ")[0]);
-                        String path = u.getPath();
-                        if (path != null && path.startsWith("/")) {
-                            path = path.substring(1);
-                            int dash = path.indexOf("/-/");
-                            if (dash > 0) pkg = path.substring(0, dash);
-                            else { int q = path.indexOf('?'); pkg = (q > 0 ? path.substring(0, q) : path); }
-                            pkg = java.net.URLDecoder.decode(pkg, "UTF-8");
-                        }
-                    } catch (Throwable ignore) { pkg = ""; }
+                if (line == null) return;
+                // 诊断定案（12-19）：镜像回退的 [caseG] echo 也要进界面——原过滤只认
+                // "http fetch GET"，npm 解析段前 972 行（silly fetch manifest/http cache/
+                // placeDep）全被过滤，滚动区空。放行 [caseG] 行原样喂进 CHK_NPM_TAIL
+                // （不走 extractPkgFromUrl），让"镜像查无该版本，回退官方源"这一跳可见。
+                if (line.startsWith("[caseG]")) {
+                    synchronized (CHK_LOCK) {
+                        for (int i = 0; i < CHK_NPM_TAIL.length - 1; i++) CHK_NPM_TAIL[i] = CHK_NPM_TAIL[i + 1];
+                        CHK_NPM_TAIL[CHK_NPM_TAIL.length - 1] = line.trim();
+                    }
+                    bootChecklistRender();
+                    return;
                 }
+                if (!line.contains("http fetch GET")) return;
+                // vc129（生产壳同刀）：抽名收敛到 extractPkgFromUrl（URL 分支与原内联逻辑
+                // 同口径，减重复）；去重并入完成集（分子）。分母（观察集）由 poller 的
+                // manifest/placeDep 行提供；hook 见到的 fetch 行也并入分母，单独工作时仍可计数。
+                String pkg = extractPkgFromUrl(line);
                 if (pkg.isEmpty()) return;
-                npmParseCount++;
+                synchronized (NPM_SEEN_PKGS) {
+                    NPM_SEEN_PKGS.add(pkg);
+                    if (NPM_DONE_PKGS.add(pkg)) npmParseCount = NPM_DONE_PKGS.size(); // 新完成 +1
+                    npmParseDenom = NPM_SEEN_PKGS.size();
+                }
                 npmCurPkg = pkg;
                 synchronized (CHK_LOCK) {
                     for (int i = 0; i < CHK_NPM_TAIL.length - 1; i++) CHK_NPM_TAIL[i] = CHK_NPM_TAIL[i + 1];
@@ -3649,25 +3888,49 @@ public class MainActivity extends Activity {
                 if (latest == null || f.lastModified() > latest.lastModified()) latest = f;
             }
             if (latest == null) return;
+            // vc129（生产壳同刀）：一趟全量重建——manifest/placeDep 行→观察集（分母）、
+            // http fetch GET 行→完成集（分子，URL 抽名复用 extractPkgFromUrl）；reify 行
+            // 只记段标志。每拍 clear+addAll（以日志为单一事实源，幂等）。
             java.util.List<String> pkgs = new java.util.ArrayList<>();
-            int cnt = 0;
+            java.util.HashSet<String> seen = new java.util.HashSet<>();
+            java.util.HashSet<String> done = new java.util.HashSet<>();
+            boolean reify = false;
             try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(latest))) {
                 String line;
                 while ((line = br.readLine()) != null) {
-                    if (line.contains("http fetch")) {
-                        cnt++;
-                        String pkg = extractPkgFromUrl(line);
-                        if (!pkg.isEmpty()) pkgs.add(pkg);
+                    String pkg = extractPkgFromParseLine(line);
+                    if (!pkg.isEmpty()) {
+                        pkgs.add(pkg);
+                        seen.add(pkg);
+                        continue;
                     }
+                    if (line.contains("http fetch GET")) {
+                        String dp = extractPkgFromUrl(line);
+                        if (!dp.isEmpty()) done.add(dp);
+                        continue;
+                    }
+                    if (lineIsReify(line)) reify = true;
                 }
             }
-            npmParseCount = cnt;
-            npmCurPkg = pkgs.isEmpty() ? "" : pkgs.get(pkgs.size() - 1);
+            // vc129（生产壳同刀）：滚动显示相邻去重（同包 manifest+placeDep/fetch 连发
+            // 只显示一条，验收=滚动区不再成对重复）；计数/分母走去重集合。
+            String lastShown = null;
+            java.util.List<String> shown = new java.util.ArrayList<>();
+            for (String p : pkgs) {
+                if (!p.equals(lastShown)) { shown.add(p); lastShown = p; }
+            }
+            synchronized (NPM_SEEN_PKGS) {
+                NPM_SEEN_PKGS.clear(); NPM_SEEN_PKGS.addAll(seen);
+                NPM_DONE_PKGS.clear(); NPM_DONE_PKGS.addAll(done);
+                npmParseDenom = NPM_SEEN_PKGS.size();
+                npmParseCount = NPM_DONE_PKGS.size();
+                if (reify) npmReifySeen = true;        // reify 出现=解析段定型（标志只升不降）
+            }
+            npmCurPkg = shown.isEmpty() ? "" : shown.get(shown.size() - 1);
             synchronized (CHK_LOCK) {
-                int n = Math.min(pkgs.size(), 5);
                 for (int i = 0; i < CHK_NPM_TAIL.length; i++) {
-                    int src = pkgs.size() - 1 - i;
-                    CHK_NPM_TAIL[i] = (src >= 0 ? "解析 " + pkgs.get(src) : ""); // vc123：去掉计数后缀
+                    int src = shown.size() - 1 - i;
+                    CHK_NPM_TAIL[i] = (src >= 0 ? "解析 " + shown.get(src) : ""); // vc123：去掉计数后缀
                 }
             }
         } catch (Throwable ignore) {
@@ -3675,6 +3938,16 @@ public class MainActivity extends Activity {
     }
 
     private static String extractPkgFromUrl(String line) {
+        // 诊断定案（12-19）B 方案：npm 解析段主体是 `silly fetch manifest <pkg>@<ver>`，
+        // 没有 URL；从 "silly fetch manifest " 之后截到 '@' 之前即为包名（scoped 包
+        // 形如 @scope/name@ver——取最后一个 '@' 之前）。只放这一种，placeDep 格式不规整不碰。
+        int fm = line.indexOf("silly fetch manifest ");
+        if (fm >= 0) {
+            String rest = line.substring(fm + "silly fetch manifest ".length()).trim();
+            int at = rest.lastIndexOf('@');
+            String pkg = (at > 0) ? rest.substring(0, at) : rest.split("\\s")[0];
+            return pkg.replaceAll("\\s", "");
+        }
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("https?://[^\\s]+").matcher(line);
         if (!m.find()) return "";
         try {
@@ -3769,11 +4042,22 @@ public class MainActivity extends Activity {
                                 tail = " · 落盘 " + fmtMb(diskBytes) + " / " + fmtMb(NPMDISK_BASE)
                                         + "（" + pct + "%）";
                             } else if (npmParseCount > 0) {
-                                int pct = (int) Math.min(100, npmParseCount * 100L / NPMPARSE_TOTAL);
-                                tail = " · 解析依赖中 " + npmParseCount + " / ~" + NPMPARSE_TOTAL
-                                        + "（" + pct + "%，已等 " + sec + "s）";
+                                // vc129（生产壳同刀）动态分母三分支——
+                                //  reify 未现（分母仍在长）→ 纯计数"已解析 N 个包"不带百分比；
+                                //  reify 已现（段末定型）→ 真百分比 N/M（M=去重观察集规模）；
+                                //  兜底 M<=N（含 M=0）→ 退纯计数，绝不显示虚假百分比。
+                                int n = npmParseCount, m = npmParseDenom;
+                                if (npmReifySeen && m > n) {
+                                    tail = " · 解析依赖中 " + n + " / " + m
+                                            + "（" + (n * 100 / m) + "%，已等 " + sec + "s）";
+                                } else {
+                                    tail = " · 已解析 " + n + " 个包（已等 " + sec + "s）";
+                                }
                             } else {
-                                tail = " · 解析依赖中·已等 " + sec + "s";
+                                // 诊断定案（12-19）A 方案：npm 解析段前 972 行全是
+                                // silly fetch manifest/http cache/placeDep（不产 http fetch GET），
+                                // 只有秒表在跳、滚动区空。count==0 时明确写"正在解析依赖"。
+                                tail = " · 正在解析依赖（已进行 " + sec + "s）";
                             }
                         } else {
                             tail = " · " + sec + "s"
@@ -3801,7 +4085,10 @@ public class MainActivity extends Activity {
                     boolean inParsePhase = npmDiskBytes == 0L; // 落盘尚未开始=解析段
                     boolean anyTail = false;
                     for (String ln : CHK_NPM_TAIL) { if (ln != null && !ln.isEmpty()) { anyTail = true; break; } }
-                    boolean hasTail = inParsePhase && anyTail; // 仅解析段且有条目才显示
+                    // 诊断定案（12-19）A 方案：RUN 且 count==0（一行日志都还没解析出来）
+                    // 也显示一行"正在获取依赖清单…"，滚动区不再是空白。
+                    boolean parsePending = inParsePhase && "RUN".equals(CHK_STATE[0]) && npmParseCount == 0;
+                    boolean hasTail = inParsePhase && (anyTail || parsePending);
                     if (hasTail) {
                         int fromT = sb.length();
                         sb.append("\n──── 解析日志（实时）────");
@@ -3812,6 +4099,16 @@ public class MainActivity extends Activity {
                             if (ln == null || ln.isEmpty()) continue;
                             int f0 = sb.length();
                             sb.append("\n  ").append(ln);
+                            sb.setSpan(new android.text.style.ForegroundColorSpan(
+                                    Color.parseColor("#9FB4C7")), f0, sb.length(),
+                                    android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+                        }
+                        if (!anyTail && parsePending) {
+                            // 滚动区无日志条目但解析仍在进行（npm 解析段日志未落地）——
+                            // 显式一行"正在获取依赖清单…"，避免空滚动区只跳秒表。
+                            int f0 = sb.length();
+                            sb.append("\n  正在获取依赖清单…（已进行 "
+                                    + ((System.currentTimeMillis() - CHK_T0[0]) / 1000) + "s）");
                             sb.setSpan(new android.text.style.ForegroundColorSpan(
                                     Color.parseColor("#9FB4C7")), f0, sb.length(),
                                     android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -4277,6 +4574,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // vc12x：撤探针心跳，防 handler 持有 Activity 泄漏 / 销毁后回调
+        if (mAuthProbeRunnable != null) {
+            mAuthProbeHandler.removeCallbacks(mAuthProbeRunnable);
+            mAuthProbeRunnable = null;
+        }
         if (mWebView != null) mWebView.destroy();
         super.onDestroy();
     }
