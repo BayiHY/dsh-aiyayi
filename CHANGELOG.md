@@ -5,6 +5,10 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.32.9（2026-12-19）
+- **修复编辑单条记忆时可能改错条目、正文被劈开拼接的问题**。此前 line 与 match 同传时实际是"行号优先、匹配被忽略、行号失配就退化成全库子串搜索"，子串命中的条目可能与指定行号无关；现在行号是严格定向（越界/非条目行直接拒绝，不再子串兜底），line 与 match 同传改为双因子校验（该行必须真的含匹配片段），并可带内容哈希前缀（expect/expect_sha256_prefix）防行号漂移。多行条目仍整块替换、续行不残留；超长条目在预览里提示改用整条重写。批量编辑同样支持逐条哈希对账，任一失配整批不动。
+- 升级后需重启 DSH 生效；无破坏性变更，原有 match-only / line-only 用法不变。
+
 ## 1.32.7（2026-12-19）
 - **修复插件整行失效导致无法使用的问题**：1.32.6 新增的「会话尾巴查看」（memory_organize 的 session-tail 动作）输出 schema 里，可空字段（title / lastActive / agentPreset / tail）用了 `type: ['string', 'null']` 数组写法，触发引擎 JSON Schema 校验器拒绝——校验器只认单个 `type` 字符串、联合类型必须写成 `oneOf`。后果是该插件整行被判定 fiberPhase:failed，客户端插件与全部预设一起失效，升级后引擎起不来。本次已按校验器口径把四个字段改为 `oneOf: [{ type: 'string' }, { type: 'null' }]`，并通过引擎真实校验器（`assertSupportedJsonSchema`）回归验证；同批自查确认包内已无任何 `type: [` 数组写法。升级后需重启 DSH 生效；无功能变化，纯缺陷修复。
 - 版本口径（PATCH）：纯修 schema 写法缺陷，无新功能类目/新使用场景，按 RELEASE.md 步骤③正本口径走 PATCH。
