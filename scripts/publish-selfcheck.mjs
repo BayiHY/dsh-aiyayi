@@ -58,10 +58,13 @@ if (trackedDirty.length) {
 // ── 打包（dry-run 拿清单）──
 // --ignore-scripts：跳过 prepack——否则打包脚本输出混进 stdout，--json 解析必炸；
 // tgz 由上面的前置步骤保证已在盘上，真 publish 时 prepack 照常执行（幂等重建）。
+// Windows 坑（1.33.0 发版实测）：spawn/exec 不带 shell 时 'npm' 解析不到 npm.cmd
+// （PATHEXT 语义 spawnSync 不管），ENOENT 假报——这里按平台补 .cmd 后缀。
+const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 const tmp = mkdtempSync(join(tmpdir(), 'aiyayi-selfcheck-'))
 let packInfo
 try {
-  const out = execFileSync('npm', ['pack', '--json', '--dry-run', '--ignore-scripts', '--pack-destination', tmp], {
+  const out = execFileSync(npmCmd, ['pack', '--json', '--dry-run', '--ignore-scripts', '--pack-destination', tmp], {
     cwd: PKG_ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
   })
   const arr = JSON.parse(out)
