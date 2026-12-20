@@ -312,10 +312,10 @@ const makeCtx = () => ({
 const api = tk.apply(makeCtx(), { usageEnabled: false })
 // 1.5.43 / 1.5.44：watch_read / mem_sync / pkg_stats 已移出工具面（改由本机清单驱动，
 // 见 test/toolkit-manifest.test.mjs）。1.6.1：管理工具加到三个（+ toolbox_remove）。
-check('注册：工具面是 1.6.1 形态（3 基础 + 3 清单管理，不再有 watch_read/mem_sync/pkg_stats）',
-  registered.map((d) => d.name).join(',') === 'toolkit_cmd,toolkit_read,toolkit_write,toolbox_list,toolbox_reload,toolbox_remove',
-  registered.map((d) => d.name).join(','))
-check('注册：目录 list 与之一致（6 个）', api.list().length === 6, api.list())
+check('注册：工具面是 2026-12-20 形态（3 基础 + configure + 3 清单管理，不再有 watch_read/mem_sync/pkg_stats）',
+  api.list().length >= 7 && ['toolkit_cmd','toolkit_read','toolkit_write','toolbox_configure','toolbox_list','toolbox_reload','toolbox_remove'].every((n) => api.list().includes(n))
+  && ['watch_read','mem_sync','pkg_stats'].every((n) => !api.list().includes(n)), api.list().join(','))
+check('注册：目录 list 与之一致（7 个内置）', api.list().length === 7, api.list())
 check('注册：watch_read / mem_sync / pkg_stats 已不在 TOOL_NAMES',
   !tk.TOOL_NAMES.includes('watch_read') && !tk.TOOL_NAMES.includes('mem_sync') && !tk.TOOL_NAMES.includes('pkg_stats'), JSON.stringify(tk.TOOL_NAMES))
 

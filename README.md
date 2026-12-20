@@ -103,6 +103,7 @@ npm 包内置五个同步小工具（下表）；另有**本机工具清单** `<
 | `toolkit_write` | 同步 | 受限写入（记忆根白名单，64KB，原子写 + .bak） | `{ok, path, bytes, backupPath, ...}` |
 | `toolbox_list` | 同步 | 巡检本机工具清单（每条：name / enabled / mode / script 在不在 / 是否已注册 / 不注册的原因） | `{ok, exists, path, root, error, tools:[...], problems}` |
 | `toolbox_reload` | 同步 | 重读清单：注销全部旧清单工具、按当前文件重新注册 | `{ok, exists, path, removed, registered, skipped, problems, hint, error}` |
+| `toolbox_configure` | 同步 | 受限配置现有条目（enabled / description / timeoutMs / mode / env / requires / capabilities；拒收新建条目与 script/params 改动）并立即重载 | `{ok, exists, path, entry, changed, applied, reload, problems, hint, error}` |
 
 ## 文件
 

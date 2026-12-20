@@ -207,7 +207,7 @@ check('注册：mode:sync 的正常注册（sync 支持后的新语义）', name
 check('注册：脚本不存在的不注册', !names.includes('gone_tool'), names.join(','))
 check('注册：包内不再有 mem_sync / watch_read / pkg_stats', !names.includes('mem_sync') && !names.includes('watch_read') && !names.includes('pkg_stats'), names.join(','))
 check('注册：清单工具在 own-tools 里被动态放行', (await import(libUrl('own-tools.js'))).isOwnTool('on_tool') === true)
-check('注册：TOOL_NAMES 只剩 3+3', tk.TOOL_NAMES.join(',') === 'toolkit_cmd,toolkit_read,toolkit_write,toolbox_list,toolbox_reload,toolbox_remove', tk.TOOL_NAMES.join(','))
+check('注册：TOOL_NAMES 只剩 3+1+3（configure 2026-12-20 入列）', tk.TOOL_NAMES.join(',') === 'toolkit_cmd,toolkit_read,toolkit_write,toolbox_configure,toolbox_list,toolbox_reload,toolbox_remove', tk.TOOL_NAMES.join(','))
 check('注册：目录 list 与注册面一致', api.list().join(',') === names.join(','), api.list().join(','))
 
 /* 3b. 清单 JSON 坏掉：必须报回会话（不许静默） */

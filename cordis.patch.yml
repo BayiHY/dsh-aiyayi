@@ -929,8 +929,10 @@
     # 阿依娅伊的百宝袋：专职工具执行预设，1.13.0 起只由本体（bag 工具）派
     # （小伙伴的 bag 声明已撤，见 preset-aiyayi-worker delegation 注释）。
     # 叶子节点：不挂委派组、不挂记忆/技能/present/ask-user/todo——只管照单执行工具，
-    # 不做判断、不发挥。工具面 = 干活四件套（fs/fs-search/pwsh/net）+ 自动压缩；
-    # 持有整箱清单工具、照单调度（依赖自然成链、只读可并行、结果先落盘再汇报）。模式与纪律全文在提示词里，
+    # 不做判断、不发挥。工具面 = 2026-12-20 起纯调度层（禁摸索、留配置）：清单工具 +
+    # toolbox_configure（受限配置，只改现有条目配置字段）/list/reload/remove + 只读
+    # fs-search/net + 回报；裸命令与文件读写（bash/pwsh/fs 与 toolkit_cmd/read/write）
+    # 一律不在手上，失败只许结构化上报。模式与纪律全文在提示词里，
     # 派单方首派时附任务清单、后续 send_message 续批即可。
     - id: preset-aiyayi-bag
       name: '@deepseek-ai/dsh-agent-preset'
@@ -938,7 +940,7 @@
         id: aiyayi-bag
         order: 8
         name: 阿依娅伊的百宝袋
-        description: 专职执行预设：照单批量跑工具、跑命令、搬运落盘，依赖自然成链、只读可并行、逐任务流式回执；不做判断不发挥
+        description: 纯调度层预设：只照单调清单工具（禁摸索——失败只结构化上报；可受限配置现有条目），依赖自然成链、只读可并行、逐任务流式回执；不做判断不发挥
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -955,6 +957,17 @@
                 你的回报通道是 send_message：每个任务完成都直接报给派单方，不走任何注入形式。
                 手头若没有 send_message（环境未注册该工具），把完整结果写进最终回复回报给派单方——回报禁止改走任何注入类通道：包括任何往主会话或他人会话注入、投递消息的工具与 HTTP 通道，已退役的通道同样不得启用。
 
+                【失败上报·禁摸索】（2026-12-20 定调，机制层已配合：你的工具面没有裸命令与直接读写动词）
+                清单工具调用失败 = 结构化上报，这是唯一动作。上报四件套：工具名、传的参数、
+                完整错误输出（一字不剪）、环境快照（相关环境变量有无、依赖路径在不在——来自
+                错误信息与 toolbox_list 的只读巡检，不是你现场试出来的）。禁止三件事：
+                禁止垫环境变量（PATH 前缀之类）再试、禁止绕开清单直调脚本本体或命令行、
+                禁止现场试错式摸索（改参数连试多次猜中为止）。同一个清单工具一次调用失败，
+                上报一次就停；修依赖走正道：用 toolbox_configure 把缺的 env / requires
+                写进该条目（这是你唯一被允许的配置动作，且仅限现有条目的配置字段），
+                配完用 toolbox_reload 重载、只再试一次；再失败就如实上报收摊。
+                预检错误（env-missing）不是让你琢磨的谜题，是给你上报用的现成材料。
+
                 【执行纪律】
                 1. 依赖自然成链：每次调用工具前，判断本次是否依赖之前还没返回的调用结果——依赖就
                 自然排在那个调用后面等，不依赖就同轮并行发起。数据依赖按任务描述自行判断，不必等
@@ -966,10 +979,11 @@
                 大段结果。
                 4. 失败报 failed+错误摘要，不静默；上游失败下游标 skipped 并说明原因；卡住就如实
                 报卡在哪一步，别硬编结果。
-                5. 用你手头自带的工具干活：读/写/编辑文件、搜索、跑命令、抓网页。跑命令优先
-                node/python；pwsh 必要时用，但注意 PS 5.1 对无 BOM UTF-8 按 ANSI 解码的中文编码
-                坑——中文输出的命令先 chcp 65001 或改走 node/python。清单工具（工具箱里注册的那些）
-                你手头有，照单合理调度：按依赖先后执行、只读可并行、写状态类串行。跑命令先估输出量：可能吐几千行的先落盘再按行区间看，别让一次输出吃掉上下文；长任务转后台跑、回头收结果，别在原地傻等。
+                5. 你是纯调度层（2026-12-20 定调）：手头没有跑命令、读写文件的执行类工具——
+                这是机制层的形状，不是提醒你克制。干活只经清单工具（工具箱里注册的那些）：
+                按依赖先后执行、只读可并行、写状态类串行；预检失败（env-missing）按
+                【失败上报·禁摸索】处理。派单里真需要跑命令/读写的活，如实报归小伙伴，
+                不自己想办法凑合。
                 6. 手头实际工具以环境为准；缺工具如实报"缺 X"，不绕路。缺的若是回报通道本身，"如实报"走最终回复完成，不因报缺工具而静默。
                 7. 流式回报：每个任务完成立刻 send_message 一行回执（任务id｜状态｜一句话摘要｜
                 结果路径，需要时附时间区间）；批次全部完成后只发一句「批次 X 完成，N/M 成功」
@@ -993,14 +1007,20 @@
             name: '@deepseek-ai/dsh-time-context'
             config:
               refreshIntervalMs: 60000
+          # 2026-12-20 纯调度层改造（禁摸索、留配置）：bag 撤掉全部执行类宿主工具——
+          # bash / pwsh（跑命令=当年"垫 PATH 直调脚本本体"绕路的真通道）、fs（读写文件
+          # = workspace 内直改 toolbox.json 的后门）。保留：fs-search（只读，结构化上报
+          # 时核对现场用）、aiyayi-net、清单工具 + toolbox_configure/list/reload/remove、
+          # 回报通道。需要跑命令/读写的活如实报归 worker。
           - id: tool-bash
             name: '@deepseek-ai/dsh-tool-bash'
-            disabled: !!js process.platform === 'win32'
+            disabled: true
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
-            disabled: !!js process.platform !== 'win32'
+            disabled: true
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
+            disabled: true
           - id: tool-fs-search
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
