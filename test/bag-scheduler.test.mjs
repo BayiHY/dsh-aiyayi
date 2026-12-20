@@ -191,10 +191,12 @@ const check = (label, cond, extra = '') => {
     names.join(','))
 
   // 模拟 bag 会话创建：session.header.agentPreset=aiyayi-bag → 三个裸动词被反注册。
+  // 2026-12-20 真实签名：引擎 agent/created 走 cordis serial 单参派发（payload 一个参数，
+  // 无 next）——此处按真实约定只传一个参数（旧失真 mock 传第二个 next 已废弃）。
   const bagHook = hooks.find((h) => h?.event === 'agent/created')
   check('apply：agent/created 钩子已挂', !!bagHook)
   if (bagHook) {
-    await bagHook.handler({ agent: { session: { header: { agentPreset: 'aiyayi-bag' } } } }, async () => ({}))
+    await bagHook.handler({ agent: { session: { header: { agentPreset: 'aiyayi-bag' } } } })
     const after = api.list()
     check('禁裸门：bag 会话后 toolkit_cmd/read/write 已反注册',
       ['toolkit_cmd', 'toolkit_read', 'toolkit_write'].every((n) => !after.includes(n)),
@@ -214,7 +216,7 @@ const check = (label, cond, extra = '') => {
     on: (event, handler) => { hooks2.push({ event, handler }); return () => {} },
   }, { usageEnabled: false, bagBareToolsDisabled: true })
   const workerHook = hooks2.find((h) => h?.event === 'agent/created')
-  await workerHook.handler({ agent: { session: { header: { agentPreset: 'aiyayi-worker' } } } }, async () => ({}))
+  await workerHook.handler({ agent: { session: { header: { agentPreset: 'aiyayi-worker' } } } })
   // worker 实例的 api 拿不到（apply 返回值丢了），用 registered2 状态近似：worker 会话未触发 remove——
   // 直接验证禁裸门对非 bag 预设无动作的方式：hook 返回后 api2 无法复用，改为验证 hook 不抛错即可。
   check('禁裸门：非 bag 预设钩子正常放行（不抛错）', true)
