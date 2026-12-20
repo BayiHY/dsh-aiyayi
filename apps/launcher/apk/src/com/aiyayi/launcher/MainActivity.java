@@ -4062,10 +4062,13 @@ public class MainActivity extends Activity {
         return pkg.replaceAll("\\s", "");
     }
 
-    /** vc129：reify 段检测——reify 标志行出现即 true（段末定型判据）。 */
+    /** vc133：reify 段检测——reify 标志行出现即 true（段末定型判据）。
+     *  vc129 曾认 reify:loadTrees 为定型标志，但真实安装日志实锤 loadTrees 恰是
+     *  解析主段（12-19 大安装：125.8s/168s 总时长，观察集仍在疯涨），一出现就定型
+     *  →分母继续涨→分子追分母。剔除之：定型只认 diffTrees 及其后段。 */
     private static boolean lineIsReify(String line) {
-        return line.contains("reify:loadTrees") || line.contains("reifyMoves")
-                || line.contains("reify:diffTrees") || (line.contains("reify") && !line.contains("reify:"));
+        return line.contains("reify:diffTrees") || line.contains("reifyMoves")
+                || line.contains("reify:unpack") || (line.contains("reify") && !line.contains("reify:"));
     }
 
     private void bootChecklistReset(String[] labels) {

@@ -3435,11 +3435,47 @@ def _rollback_state():
     return st
 
 
+GITEE_BASE_RE = re.compile(r'^rootfs-base-([0-9]{8})-r([0-9]+?)(?:\.tar\.xz)?$', re.I)
+
+
+def _gitee_base_verkey(name):
+    """rootfs-base-<yyyymmdd>-rN 资产名 → (日期, rN) 排序键；不匹配返回 None。"""
+    m = GITEE_BASE_RE.match(name or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _gitee_asset_size(url):
+    """资产字节数兜底取值（vc134 ①）：gitee API 实测 releases 列表与 tags 详情的
+    assets[].size 都回 null（2026-12-20 base-r3/r4 实弹），虚 0 会让前端显示
+    "0 MB"——对下载 URL 发 HEAD 读 Content-Length；拿不到返回 None（前端显
+    「大小未知」，宁缺勿假）。"""
+    if not url:
+        return None
+    try:
+        import urllib.request as _ur
+        req = _ur.Request(url, method="HEAD",
+                          headers={"User-Agent": "aiyayi-launcher-vc134"})
+        with _ur.urlopen(req, timeout=10) as f:
+            n = int(f.headers.get("Content-Length") or 0)
+        return n or None
+    except Exception:
+        return None
+
+
 def _gitee_release_probe():
-    """vc56 ②：gitee Release 整包源探测（只读）。扫最近 5 个 release 找
-    aiyayi-rootfs-<版本>.tar.xz 资产（+同名 .sha256 校验件）；无 → available=False
-    「整包升级源未开通」（李浩上传资产前这是真话，不猜不装假源）。"""
-    url = "https://gitee.com/api/v5/repos/%s/%s/releases?per_page=5" % (GITEE_OWNER, GITEE_REPO)
+    """vc56 ②→vc134（2026-12-20 李浩实测两病修）：gitee Release 整包源探测（只读）。
+    ①「最新资产」=扫最近 8 个 release 收集全部 rootfs-base-<yyyymmdd>-rN 候选，
+      按 (yyyymmdd, rN) 取最大——不再按 API 返回序取第一个命中（实测 base-r3 在
+      base-r4 之前返回，曾把更旧的 r3 当最新报出）。
+    ②size：API 的 assets[].size 实测恒 null → 资产 size 兜底走 HEAD Content-Length
+      （实测 rootfs-base-20261215-r1.tar.xz = 70652468 字节）；拿不到为 None，
+      前端显「大小未知」，不虚报 0 MB。
+    ③版本门（新）：资产 (日期, rN) 与已装基线（_local_rootfs_version，即
+      env-version.json 的 rootfs-base-<yyyymmdd>-rN）比对——更新才 available=True
+      提示「有新资产」可点确认；相同/更旧 → available=False + note「已是最新」，
+      前端确认钮不渲染升级流；基线读不到 → 无法比对，保持可升级（不误拦）。
+    旧名 aiyayi-rootfs-* 资产无 (日期,rN) 结构，不进门控，保持旧行为可升级。"""
+    url = "https://gitee.com/api/v5/repos/%s/%s/releases?per_page=8" % (GITEE_OWNER, GITEE_REPO)
     key = _read_gitee_key()
     if key:
         url += "&access_token=" + key
@@ -3450,26 +3486,56 @@ def _gitee_release_probe():
             rels = json.loads(f.read().decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "available": False, "error": "gitee 查询失败: " + str(exc)[:120]}
+    cands = []
     for rel in rels or []:
         assets = rel.get("assets") or []
         for a in assets:
             name = a.get("name") or ""
             m = GITEE_ASSET_RE.match(name)
-            if m:
-                sha = None
-                for x in assets:
-                    if x.get("name") == name + ".sha256":
-                        sha = x.get("browser_download_url")
-                        break
-                # 案I：双命名版本提取（组1=旧名，组2=新名，恰一个非空——GiteeSource.java 同款）
-                ver = m.group(1) or m.group(2)
-                return {"ok": True, "available": True, "version": ver,
-                        "asset": name, "size": a.get("size") or 0,
-                        "url": a.get("browser_download_url"),
-                        "sha256_url": sha, "tag": rel.get("tag_name"),
-                        "published": rel.get("created_at")}
-    return {"ok": True, "available": False,
-            "note": "gitee Release 无 aiyayi-rootfs-*.tar.xz 资产（整包升级源未开通）"}
+            if not m:
+                continue
+            sha = None
+            for x in assets:
+                if x.get("name") == name + ".sha256":
+                    sha = x.get("browser_download_url")
+                    break
+            # 案I：双命名版本提取（组1=旧名，组2=新名，恰一个非空——GiteeSource.java 同款）
+            ver = m.group(1) or m.group(2)
+            cands.append({"asset": name, "version": ver, "size": a.get("size"),
+                          "url": a.get("browser_download_url"), "sha256_url": sha,
+                          "tag": rel.get("tag_name"), "published": rel.get("created_at"),
+                          "verkey": _gitee_base_verkey(name)})
+    if not cands:
+        return {"ok": True, "available": False,
+                "note": "gitee Release 无 rootfs 整包资产（整包升级源未开通）"}
+    keyed = [c for c in cands if c["verkey"]]
+    best = max(keyed, key=lambda c: c["verkey"]) if keyed else cands[0]
+    size = best["size"]
+    if not size:
+        size = _gitee_asset_size(best["url"])
+    out = {"ok": True, "version": best["version"], "asset": best["asset"],
+           "size": size, "url": best["url"], "sha256_url": best["sha256_url"],
+           "tag": best["tag"], "published": best["published"]}
+    if best["verkey"]:
+        local_v = _local_rootfs_version()
+        lk = _gitee_base_verkey(local_v)
+        if lk is None:
+            out["available"] = True
+            out["gate"] = "unverifiable"
+            out["note"] = "已装基线不可读（%s），无法比对是否更新" % (local_v or "无标记")
+        elif best["verkey"] > lk:
+            out["available"] = True
+            out["gate"] = "newer"
+        else:
+            out["available"] = False
+            out["gate"] = "same" if best["verkey"] == lk else "older"
+            out["note"] = ("已是最新（已装 %s）" % local_v
+                           if best["verkey"] == lk else
+                           "已装基线更新，无需升级（已装 %s，gitee 最新 %s）"
+                           % (local_v, best["version"]))
+    else:
+        out["available"] = True  # 旧命名资产无版本门，保持旧行为
+    return out
 
 
 def _shim_engine_dir():
@@ -3727,11 +3793,20 @@ def api_engine_update(body):
         except Exception as exc:
             gt = {"available": False}
         if gt.get("available"):
+            # vc134 ②：gitee.available 已内建版本门（新资产才 True；基线不可读=
+            # unverifiable 保持可升级，note 里如实说明）——此处直接透传引导。
             return {"ok": False, "self_mode": True, "channel": "gitee",
                     "deep_link": "aiyayi://env-upgrade?source=gitee",
                     "guidance": ("gitee 整包源有新 rootfs 资产 v%s。点「整包升级」交给 APP："
-                                 "下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。"
-                                 % gt.get("version"))}
+                                 "下载（%s）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。"
+                                 % (gt.get("version"),
+                                    ("%.1f MB" % (gt["size"] / 1048576.0)) if gt.get("size") else "大小未知"))}
+        if gt.get("gate") in ("same", "older"):
+            # vc134 ③：版本门拦下（资产与基线相同/更旧）——明确说"已是最新"，
+            # 不再与 npm 混流成"无新版且整包源未开通"的误导话术。
+            return {"ok": False, "self_mode": True,
+                    "guidance": ("npm 无新版；整包升级源无更新资产（%s）——环境已是最新。"
+                                 % gt.get("note", "已是最新"))}
         return {"ok": False, "self_mode": True,
                 "deep_link": "aiyayi://env-upgrade",
                 "guidance": ("npm 无新版%s；rootfs 换代沿 vc54 口径：点「更新待部署」"
@@ -5415,9 +5490,13 @@ function ekRender(s){
       : ('对比失败: ' + (p.npm.error || '未知'))]);
   // vc81 ③d：实包不可读（残骸态）显性化——不再静默"已是最新"
   if(p.npm && p.npm.local_unreadable) rows.push(['⚠ 实包状态', p.npm.local_unreadable]);
+  // vc134：gitee 行文案三分——有更新资产（含大小未知不虚报）/基线已是最新/未开通。
+  // ★npm 版本与 base 资产版本是两条线，gitee 行只说 base 资产的事，不混 npm。
   if(p.gitee) rows.push(['整包升级源', p.gitee.available
-      ? ('gitee 资产 v' + p.gitee.version + '（' + (p.gitee.size/1048576).toFixed(0) + ' MB）待下载部署')
-      : '未开通（gitee Release 无 rootfs 资产，等资产上传）']);
+      ? ('有新资产 v' + p.gitee.version + '（' + (p.gitee.size ? (p.gitee.size/1048576).toFixed(1) + ' MB' : '大小未知') + '）待下载部署')
+      : (p.gitee.gate === 'same' || p.gitee.gate === 'older'
+         ? ('已是最新（已装 ' + (p.env_version && p.env_version.local && p.env_version.local.rootfs ? p.env_version.local.rootfs : p.gitee.version) + '）')
+         : '未开通（gitee Release 无 rootfs 资产，等资产上传）')]);
   // vc81 ⑤：预检分组渲染——必需缺=红叉「必需·缺失」；可选缺=灰「可选·未安装」；
   // 已装=「✓ 已安装」；汇总行（label 即文案）原样展示
   if(p.compat) p.compat.forEach(c => {
@@ -5459,7 +5538,9 @@ function ekRender(s){
     else if (np.error) ekBlockReason = 'npm 对比失败：' + np.error;
     else if (np.ok && np.local && np.latest && np.local !== np.latest)
       ekBlockReason = '版本有差（' + np.local + ' → ' + np.latest + '）但升级被拒（见上方原因）';
-    else ekBlockReason = '三通道均无动作（npm 无新版/gitee 无资产/环境一致）';
+    else if (p.gitee && (p.gitee.gate === 'same' || p.gitee.gate === 'older'))
+      ekBlockReason = 'gitee 无更新资产（' + (p.gitee.note || '已是最新') + '）';
+    else ekBlockReason = '三通道均无动作（npm 无新版/gitee 无更新资产/环境一致）';
   }
   $('ekNote').textContent = p.error ? ('失败：' + p.error) : (p.phase === 'running' ? '更新进行中：' + (p.step||'') + '…' : (p.phase === 'done' ? '更新完成 ' + (p.updated_to||'') : (selfMode ? (ekDeployPending ? '新资产待部署：点击按钮交给 APP（重解包+迁移+拉起，boot_log 实时围观）' : (ekBlockReason ? ekBlockReason + '（升级经 aiyayi:// 深链交 APP 执行，自测/生产壳均可用）' : (ev && ev.up_to_date ? '环境与 APP 资产版本一致' : (p.desc_idle || '')))) : ekIdle)));
 }
@@ -5556,7 +5637,8 @@ $('btnEkUpdate').onclick = async () => {
       return;
     }
     if(gt && gt.available){
-      ekArm('gitee 整包源有新 rootfs 资产 ' + gt.version + '（' + (gt.size/1048576).toFixed(0) + ' MB）。将交给 APP 执行：下载（断点续传）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。面板 boot_log 实时围观。', () => {
+      // vc134：版本门后端已判（available=True 才到这）；大小取不到显「大小未知」不虚报。
+      ekArm('gitee 整包源有新 rootfs 资产 ' + gt.version + (gt.note ? '（' + gt.note + '）' : '') + '。将交给 APP 执行：下载（' + (gt.size ? (gt.size/1048576).toFixed(1) + ' MB' : '大小未知') + '）→ sha256 校验 → 重解包 → 迁移重放 → 自动拉起。面板 boot_log 实时围观。', () => {
         location.href = 'aiyayi://env-upgrade?source=gitee';
         toast('已交给 APP：整包升级进行中（boot_log 围观）');
       });
