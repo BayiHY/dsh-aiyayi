@@ -133,8 +133,9 @@ function seed() {
   writeFileSync(join(root, 'memories', '我', '杂记.md'), '- 杂记：无。', 'utf8')
   // 孤儿档案：目录树有、索引无行
   writeFileSync(join(root, 'memories', '事情', '孤儿档案.md'), '- 孤儿：无人认领。', 'utf8')
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
+  __testing?.clearSharedBaseline?.()
 }
-
 const read = (file) => readFileSync(file, 'utf8')
 const noTmpLeft = (dir) => readdirSync(dir).filter((name) => name.includes('.tmp-')).length === 0
 const bakFiles = (dir) => readdirSync(dir).filter((name) => name.endsWith('.bak-20261201-195405') || /\.bak-\d{8}-\d{6}(-\d+)?$/.test(name))
@@ -667,6 +668,7 @@ seed()
     '- [2026-12-08 00:54] 占位',
     '- [2026-12-08 00:56] 正常条目：不动它。',
   ].join('\n'), 'utf8')
+  __testing.clearSharedBaseline() // 1.34.5：重写 fixture=外部换血，丢基线再写
   const before = read(target)
   // 失配样本：一个片段不存在 → 整体不动
   const aborted = await call({ action: 'edit', matches: ['继续', '收口，给你交总账：', '不存在的片段xyz'], content: '接上的正文：结论 A。' })
@@ -686,6 +688,7 @@ seed()
     '- [2026-12-08 00:54] 占位',
     '- [2026-12-08 00:56] 正常条目：不动它。',
   ].join('\n'), 'utf8')
+  __testing.clearSharedBaseline() // 1.34.5：重写 fixture=外部换血，丢基线再写
   const batch = await call({ action: 'edit', matches: ['00:50] 继续', '交总账：', '占位'], content: '接上的正文：这是接骨后的完整结论。', confirm: true })
   check('PC1 批量 → done:true 且逐条报 3 条', batch.done === true && batch.detail.includes('3/3'), batch.detail.slice(0, 400))
   const after = read(target)

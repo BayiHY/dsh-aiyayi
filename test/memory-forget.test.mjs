@@ -122,7 +122,10 @@ const ALL_FILES = [
   () => join(root, 'memories', '用户', '口味.md'),
 ]
 
+const { clearSharedBaseline: forgetClearBaseline } = await import(libUrl('index.js')).then((m) => m.__testing)
+
 function seed() {
+  forgetClearBaseline()
   writeFileSync(fileOf.core(), CORE, 'utf8')
   mkdirSync(join(root, 'memories', '事情'), { recursive: true })
   mkdirSync(join(root, 'memories', '用户'), { recursive: true })
@@ -131,6 +134,7 @@ function seed() {
   writeFileSync(fileOf.plugin(), PLUGIN, 'utf8')
   writeFileSync(fileOf.taste(), TASTE, 'utf8')
 }
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
 
 const read = (file) => readFileSync(file, 'utf8')
 const countOf = (file, needle) => read(file).split(/\r?\n/).filter((line) => line.includes(needle)).length

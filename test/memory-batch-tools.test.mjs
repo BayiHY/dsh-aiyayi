@@ -34,7 +34,7 @@ const root = join(sandbox, 'root')
 mkdirSync(join(root, 'memories'), { recursive: true })
 process.env.AIYAYI_HOME = root
 
-const { apply } = await import(libUrl('index.js'))
+const { apply, __testing: batchTesting } = await import(libUrl('index.js'))
 const { __testing: homeTesting, coreFile } = await import(libUrl('home.js'))
 
 // 指路文件搬进沙盘：真机上的 location.json 指向真实记忆根，不隔离就会被它接管。
@@ -72,7 +72,8 @@ apply({
 })
 
 const organize = tools.get('memory_organize')
-const batchDelete = (args) => organize.execute({ action: 'batch-delete', ...args })
+// 1.34.1 预演闸后既有用例要真落刀，统一带 confirm:true（与 edit/forget 包装同款）。
+const batchDelete = (args) => organize.execute({ action: 'batch-delete', confirm: true, ...args })
 const annotate = (args) => organize.execute({ action: 'annotate', ...args })
 const triage = (args) => organize.execute({ action: 'triage', ...args })
 
@@ -114,6 +115,8 @@ const writeFixtures = () => {
   const expDir = join(root, 'memories', '事情')
   mkdirSync(expDir, { recursive: true })
   writeFileSync(join(expDir, '经验.md'), FIX.experience, 'utf8')
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
+  batchTesting?.clearSharedBaseline?.()
 }
 
 const readCore = () => readFileSync(coreFile(), 'utf8')

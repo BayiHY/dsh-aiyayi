@@ -95,8 +95,9 @@ function seed() {
   writeFileSync(rulesFile_(), RULES_SEED, 'utf8')
   writeFileSync(indexFile_(), '<!-- 索引 -->\n事情/经验：单向沉淀\n<!-- /索引 -->\n', 'utf8')
   writeFileSync(experienceFile(), EXPERIENCE, 'utf8')
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
+  __testing?.clearSharedBaseline?.()
 }
-
 const read = (file) => readFileSync(file, 'utf8')
 /** 规则文件按空行切段（与 appendRulesParagraph 的去重口径一致），返回 trim 后的段数组。 */
 const blocks = (text) => text.split(/\n\s*\n/).map((block) => block.trim()).filter((block) => block.length > 0)

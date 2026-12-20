@@ -22,7 +22,7 @@ const root = join(sandbox, 'root')
 mkdirSync(join(root, 'memories'), { recursive: true })
 process.env.AIYAYI_HOME = root
 
-const { apply } = await import(libUrl('index.js'))
+const { apply, __testing: readDocsTesting } = await import(libUrl('index.js'))
 const { __testing: homeTesting, coreFile, treeDir } = await import(libUrl('home.js'))
 
 homeTesting.setPointerPath(join(sandbox, 'pointer', 'location.json'))
@@ -73,8 +73,9 @@ function seed() {
   writeFileSync(join(root, 'memory.md'), CORE_BASE, 'utf8')
   writeFileSync(join(root, 'rules.md'), '# 规则\n\n先验证，再动手。\n', 'utf8')
   writeFileSync(join(root, 'index.md'), '<!-- 索引 -->\n事情/经验：单向沉淀\n<!-- /索引 -->\n', 'utf8')
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
+  readDocsTesting?.clearSharedBaseline?.()
 }
-
 const read = (file) => readFileSync(file, 'utf8')
 
 /* schema 校验器（与 memory-clean 同一套口径） */

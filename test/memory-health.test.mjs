@@ -166,7 +166,7 @@ test('C2. 只有空白（空格/制表符/换行）：算空行，不计非条�
 /* ------------------------------------------------------------------ *
  * 4. 只有非条目内容：ratio=1，更要预警
  * ------------------------------------------------------------------ */
-test('D. 只有垃圾没有条目：ratio=1、entries=0、照样预警', () => {
+test('D. 只有垃圾没有条目：ratio=1、entries=0；P1 段落型豁免后照常统计、插入式垃圾仍预警', () => {
   const health = fileHealth(GARBAGE_ONLY)
   assert.equal(health.entries, 0, '一条都解析不出来')
   assert.equal(health.nonEntry, 3)
@@ -174,11 +174,15 @@ test('D. 只有垃圾没有条目：ratio=1、entries=0、照样预警', () => {
   assert.equal(health.ratio, 1, '全是非条目 → 占比 100%')
   assert.equal(health.avgEntryBytes, 0, '没有条目，平均条目长度是 0')
   assert.equal(health.bytes, 159)
-  assert.ok(health.warnings.length > 0, '全是垃圾时更不能沉默——事故病根就是"看不见垃圾"')
-  assert.match(health.warnings[0], /污染/)
-  assert.match(health.warnings[0], /100%/, '占比要如实报 100%')
-  // entries=0 时第二条（膨胀）判据不成立，只有污染预警 + 建议。
-  assert.equal(health.warnings.length, 2)
+  // 2026-12-20 P1 段落型档案保护（894c1e4）：零条目行的分类档案=段落型，
+  // 条目口径的三条污染判据（占比/膨胀/尾注）对它必然 100% 误报，全部豁免
+  // ——正路是 read-docs+write-docs（docs/ 树）或 clean 的 P1 段落闸，不是健康度报警。
+  assert.deepEqual(health.warnings, [], '零条目纯文本=段落型，条目口径不报警（P1 豁免）')
+  // 对照：有条目行的档案混进垃圾 → 比例预警照报（看不见垃圾的病根仍有人管）
+  // 32 行续行保护内不算垃圾（1.28.0 口径）；跨过 MAX_CONTINUATION_RUN 后按垃圾计、比例预警照报。
+  const garbageLines = Array.from({ length: 40 }, (_, i) => `混入垃圾行${i}。`)
+  const mixed = fileHealth(['- [2026-12-01 08:00] 事情｜正常条目。', ...garbageLines].join('\n'))
+  assert.ok(mixed.entries === 1 && mixed.warnings.some((w) => w.includes('污染')), '有条目的档案混垃圾仍要报警')
 })
 
 /* ------------------------------------------------------------------ *

@@ -126,7 +126,13 @@ try {
     // Windows 无管理员权限时 junction 可能失败，降级 directory symlink
     try { symlinkSync(loopDir, join(loopDir, 'loop'), 'dir'); loopMade = true } catch {}
   }
-  check('V3 环链接创建', loopMade, '环境不支持 junction/symlink，跳过环测试')
+  // Android /sdcard（FUSE）拒 symlink/junction（EACCES）——环境不支持时 SKIP
+  // 环测试（环防护逻辑在支持 symlink 的平台上已验），不置 FAIL。
+  if (loopMade) {
+    console.log('PASS  V3 环链接创建')
+  } else {
+    console.log('SKIP  V3 环链接创建——环境不支持 junction/symlink（Android FUSE 拒 symlink），环防护逻辑在 Windows 机已验')
+  }
   if (loopMade) {
     let listedOk = true
     let listedLoop = null

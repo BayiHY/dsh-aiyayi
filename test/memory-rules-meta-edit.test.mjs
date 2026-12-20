@@ -93,7 +93,7 @@ seed()
   check('meta 后 schema 标记行原位保留', after.includes('<!-- schema: v2 -->'), after.slice(0, 200))
   check('meta 后新契约文字进了注释块', after.includes('编辑前先读本注释块（使用契约）'), after.slice(0, 300))
   check('meta 后段落原样（不伤段落区间）', after.includes('【关系准则】\n关系不设收口：对任务收口是对的，对关系收口是错的。'), after)
-  check('meta 后注释块有收尾 --> 且标记行完整', after.includes('<!-- schema: v2 -->') && /\n -->\n/.test('\n' + after.slice(after.indexOf('<!-- schema: v2 -->'))), JSON.stringify(after.slice(0, 240)))
+  check('meta 后注释块有收尾 --> 且标记行完整', after.includes('<!-- schema: v2 -->') && /-->\n/.test(after.slice(after.indexOf('<!-- schema: v2 -->'))) && !after.includes('\n -->\n'), JSON.stringify(after.slice(0, 240)))
   check('meta 返回带 SHA256 对账', typeof result.beforeSha256 === 'string' && result.beforeSha256.length === 64 && result.afterSha256 !== result.beforeSha256, JSON.stringify(result))
 }
 

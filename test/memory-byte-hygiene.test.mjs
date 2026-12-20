@@ -24,7 +24,7 @@ const root = join(sandbox, 'root')
 mkdirSync(join(root, 'memories', '事情'), { recursive: true })
 process.env.AIYAYI_HOME = root
 
-const { apply } = await import(libUrl('index.js'))
+const { apply, __testing: byteHygTesting } = await import(libUrl('index.js'))
 const { __testing: homeTesting, coreFile } = await import(libUrl('home.js'))
 
 homeTesting.setPointerPath(join(sandbox, 'pointer', 'location.json'))
@@ -80,8 +80,9 @@ function seed(withNul = false) {
   ])
   writeFileSync(target(), dirty)
   return dirty
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
+  __testing?.clearSharedBaseline?.()
 }
-
 /* ================================================================== *
  * 1. PE 检测层：tree/read/check 的健康度报 binary 污染
  * ================================================================== */
@@ -157,6 +158,7 @@ seed(false)
   const editErr = await call({ action: 'edit', path: '事情/经验', match: '第二条', content: '脏内容\u0000结尾', confirm: true }).then(() => null, (e) => e)
   check('PG edit 带NUL → 拒收报错（写明计数与来源提示）', editErr !== null && /写入被拒：内容含 NUL\/控制字节/.test(editErr.message) && editErr.message.includes('二进制粘贴'), String(editErr?.message))
   check('PG edit 拒收后文件没动', !readFileSync(target(), 'utf8').includes('脏内容'), 'file mutated')
+  byteHygTesting.clearSharedBaseline() // 1.34.5：脏写被 PG 闸拦下后基线态已不可靠，清后再写
   const editOk = await call({ action: 'edit', path: '事情/经验', match: '第二条', content: '干净中文改写内容', confirm: true })
   check('PG edit 正常中文不受影响', editOk.done === true && readFileSync(target(), 'utf8').includes('干净中文改写内容'), editOk.detail?.slice(0, 60))
   // remember

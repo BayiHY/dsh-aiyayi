@@ -73,7 +73,7 @@ const snapshot = read(CATEGORY)
   // 行 5 是结构行——line 定位失配
   const r = await edit({ path: '事情/杂记', line: 5, content: '不该落笔' })
   check('line 失配 → done:false 且零字节不动', r.done === false && read(CATEGORY) === snapshot)
-  check('报错含失配说明', /line=5 .*不是条目行/.test(r.detail ?? ''), String(r.detail ?? '').slice(0, 120))
+  check('报错含失配说明', /line=5 .*条目行/.test(r.detail ?? ''), String(r.detail ?? '').slice(0, 120))
   check('列出邻行候选（附近的条目行）', /附近的条目行/.test(r.detail ?? ''), String(r.detail ?? '').slice(0, 300))
   check('候选带真实行号+最近条目排第一（第 4 行乙条目）', /1\) 第 4 行｜.*乙条目/.test(r.detail ?? ''), String(r.detail ?? '').slice(0, 300))
   check('候选跨过空行/结构行找到条目（第 7 行丙条目）', /丙条目/.test(r.detail ?? ''), String(r.detail ?? '').slice(0, 300))

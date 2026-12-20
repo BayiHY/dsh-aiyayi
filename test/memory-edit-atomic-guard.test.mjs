@@ -84,8 +84,9 @@ function seed() {
   writeFileSync(coreFile(), CORE_BASE, 'utf8')
   writeFileSync(join(root, 'rules.md'), '# 规则\n\n', 'utf8')
   writeFileSync(join(root, 'index.md'), '<!-- 索引 -->\n事情/杂记：x\n事情/杂记二：y\n<!-- /索引 -->\n', 'utf8')
-}
-const read = (file) => readFileSync(file, 'utf8')
+  // 1.34.5 并发契约：fixture 重写=模拟外部换血，重写后丢跨调用基线（有基线才拦写）。
+  __testing?.clearSharedBaseline?.()
+}const read = (file) => readFileSync(file, 'utf8')
 
 /* ------------------------------------------------------------------ *
  * 1. 原子写单元：atomicWrite 无 .tmp 残留、内容逐字节正确

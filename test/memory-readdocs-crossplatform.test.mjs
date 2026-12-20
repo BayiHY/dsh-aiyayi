@@ -42,12 +42,18 @@ console.log('\n=== 0. 归一化/树内判断纯函数矩阵（POSIX 形状为 mo
 const { apply, __testing } = await import(libUrl('index.js'))
 const { normalizeAbsPath, isInsideNormalizedDir } = __testing
 
-// win32 形状（本机真实执行）
-check('win32：反斜杠统一成正斜杠', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs') === 'd:/阿依娅伊/记忆/docs', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs'))
-check('win32：盘符大写→小写（仅盘符，路径其余部分不动）', normalizeAbsPath('D:/X') === 'd:/X' && normalizeAbsPath('F:/阿依娅伊') === 'f:/阿依娅伊')
-check('win32：混合分隔符归一', normalizeAbsPath('D:\\阿依娅伊/记忆\\docs/x') === 'd:/阿依娅伊/记忆/docs/x', normalizeAbsPath('D:\\阿依娅伊/记忆\\docs/x'))
-check('win32：中文原样保留（不 encode 不转义）', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs\\shared') === 'd:/阿依娅伊/记忆/docs/shared')
-check('win32：折叠 // 与 /./（resolve 语义）', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs\\.\\shared') === 'd:/阿依娅伊/记忆/docs/shared', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs\\.\\shared'))
+// win32 形状（本机真实执行）：这些用例只在本机=Windows 时成立（resolve 语义
+// 是平台相关的），非 win32 平台（如 Android proot）跳过，不算 FAIL。
+const isWin32 = process.platform === 'win32'
+const win32Check = (label, cond, extra = '') => {
+  if (isWin32) return check(label, cond, extra)
+  console.log(`SKIP  ${label}——非 win32 平台（${process.platform}），win32 形状用例跳过`)
+}
+win32Check('win32：反斜杠统一成正斜杠', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs') === 'd:/阿依娅伊/记忆/docs', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs'))
+win32Check('win32：盘符大写→小写（仅盘符，路径其余部分不动）', normalizeAbsPath('D:/X') === 'd:/X' && normalizeAbsPath('F:/阿依娅伊') === 'f:/阿依娅伊')
+win32Check('win32：混合分隔符归一', normalizeAbsPath('D:\\阿依娅伊/记忆\\docs/x') === 'd:/阿依娅伊/记忆/docs/x', normalizeAbsPath('D:\\阿依娅伊/记忆\\docs/x'))
+win32Check('win32：中文原样保留（不 encode 不转义）', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs\\shared') === 'd:/阿依娅伊/记忆/docs/shared')
+win32Check('win32：折叠 // 与 /./（resolve 语义）', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs\\.\\shared') === 'd:/阿依娅伊/记忆/docs/shared', normalizeAbsPath('D:\\阿依娅伊\\记忆\\docs\\.\\shared'))
 
 // POSIX 形状（mock：win32 进程手工喂 POSIX 形状字符串，resolve 不会改它——
 // win32 的 resolve 把 /foo 当当前盘根的相对路径展开，POSIX 形状仅在真实 POSIX
@@ -57,9 +63,9 @@ check('POSIX（mock）：树内子路径=树内', isInsideNormalizedDir('/root/.
 check('POSIX（mock）：兄弟目录不误吞（/docs2 ≠ /docs）', isInsideNormalizedDir('/sdcard/docs2/x', '/sdcard/docs') === false)
 check('POSIX（mock）：前缀同串但更长路径不误吞', isInsideNormalizedDir('/sdcard/1/dsh/aiyayi-memory/docsx/y', '/sdcard/1/dsh/aiyayi-memory/docs') === false)
 check('POSIX（mock）：等于目录本身=树内（列目录场景）', isInsideNormalizedDir('/sdcard/1/dsh/aiyayi-memory/docs', '/sdcard/1/dsh/aiyayi-memory/docs') === true)
-check('win32：兄弟目录不误吞（d:/docs2 ≠ d:/docs）', isInsideNormalizedDir('d:/docs2/x', 'd:/docs') === false)
-check('win32：树内判断（中文根）', isInsideNormalizedDir('d:/阿依娅伊/记忆/docs/shared/methodology/x.md', 'd:/阿依娅伊/记忆/docs') === true)
-check('win32：树外判断', isInsideNormalizedDir('e:/别处/docs/x.md', 'd:/阿依娅伊/记忆/docs') === false)
+win32Check('win32：兄弟目录不误吞（d:/docs2 ≠ d:/docs）', isInsideNormalizedDir('d:/docs2/x', 'd:/docs') === false)
+win32Check('win32：树内判断（中文根）', isInsideNormalizedDir('d:/阿依娅伊/记忆/docs/shared/methodology/x.md', 'd:/阿依娅伊/记忆/docs') === true)
+win32Check('win32：树外判断', isInsideNormalizedDir('e:/别处/docs/x.md', 'd:/阿依娅伊/记忆/docs') === false)
 
 /* ------------------------------------------------------------------ *
  * 1. 沙盘全链路：Windows 中文根名（与真库同形状）
