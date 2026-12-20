@@ -5,6 +5,11 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.34.4（2026-12-20）
+- **修复：`toolbox_list` 输出 schema `requires` 改可选**：1.34.2 把 `requires` 写进了 required 数组，但引擎真身值校验器对每个成功结果逐字段验——无 requires 声明的清单条目是常态，真机 34 条目调用即全炸 missing required "requires"。本次移出 required，并在 shape 层真正透传 requires 标位（此前 schema 声明了但 shape 输出里没有该字段）。新增 `test/toolbox-list-value.test.mjs` 引擎真身值校验回归（10 项）。
+- **修复：`toolbox_configure` 输出 `applied` 类型 oneOf 修正**：1.34.2 误写成 `type:"string"`，实际产出是字段值对象（成功）或 null（校验失败），schema 静态 assert 能过、运行时一调就炸；引擎不支持 type 数组，改用 oneOf（object | null）。
+- 升级后需重启 DSH 生效（lib 静态注册）；无破坏性变更。
+
 ## 1.34.3（2026-12-20）
 - **修复：agent/created 钩子签名（1.34.2 派发链断裂根因，已 deprecate 1.34.2）**：cordis 的 serial 仅支持单参回调，1.34.2 误用 (agent, next) 双参签名，任何会话创建即抛 TypeError、子智能体派发链整体断裂。本次改回 serial 单参签名，并以 `test/bag-hook-signature.test.mjs` 锁真实签名回归（16 断言）。
 - **重应用：百宝袋改造为"禁摸索、留配置"纯调度层**（背景：清单工具失败后自己垫 `PATH=…` 前缀直调脚本本体绕路成功——活跑通了但通道仍是坏的，绕路决策还是它自主发挥的）。机制层与提示词层双保险：
