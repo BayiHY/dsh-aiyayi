@@ -5,13 +5,15 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
-## 未发布（2026-12-20 工作区，版本号待定——建议 minor，理由见下）
-- **百宝袋改造为"禁摸索、留配置"纯调度层**（背景：清单工具失败后自己垫 `PATH=…` 前缀直调脚本本体绕路成功——活跑通了但通道仍是坏的，绕路决策还是它自主发挥的）。机制层与提示词层双保险：
+## 1.34.3（2026-12-20）
+- **修复：agent/created 钩子签名（1.34.2 派发链断裂根因，已 deprecate 1.34.2）**：cordis 的 serial 仅支持单参回调，1.34.2 误用 (agent, next) 双参签名，任何会话创建即抛 TypeError、子智能体派发链整体断裂。本次改回 serial 单参签名，并以 `test/bag-hook-signature.test.mjs` 锁真实签名回归（16 断言）。
+- **重应用：百宝袋改造为"禁摸索、留配置"纯调度层**（背景：清单工具失败后自己垫 `PATH=…` 前缀直调脚本本体绕路成功——活跑通了但通道仍是坏的，绕路决策还是它自主发挥的）。机制层与提示词层双保险：
   - **bag 工具面撤掉全部执行类宿主工具**：bash / pwsh / fs 改 disabled（跑命令=垫 PATH 绕路的真通道，文件读写=直改清单的后门），保留只读 fs-search 与 net；需要执行类操作的活如实上报归 worker。
   - **aiyayi-toolkit 新增 bag 会话禁裸门**（`bagBareToolsDisabled`，默认开）：aiyayi-bag 预设的会话激活时自动反注册 `toolkit_cmd / toolkit_read / toolkit_write` 三个裸动词；清单工具与配置/巡检类工具不受影响；worker 与本体工具面零变化。
   - **新工具 `toolbox_configure`**：受限清单配置——只允许改**现有条目**的 `enabled / description / timeoutMs / mode / env / requires / capabilities`，拒收新建条目与 `script / params / args / cwd / name` 改动（防把任意命令从清单后门放回来）；任何校验失败都不改文件、不重载。这是补依赖的正道出口：把缺的 env / requires 修进清单再重载，而不是现场垫环境变量。
   - **清单条目新增 `requires` 依赖预检声明**：`{"env":"KEY"}` / `{"envPrefix":"PATH","contains":"/x/bin"}` / `{"path":"…","mode":"exists"|"dir"}` 三种检查；调用前（spawn 之前）逐项核，缺件返回结构化 env-missing 错误（缺什么 + 修法提示），**不启动工具进程**；声明结构非法拒注册该条目（fail-close）。`toolbox_list` 每行新增 requires 标位。
   - **bag 预设文案定死失败上报格式**：清单调用失败=结构化上报四件套（工具名/参数/完整错误输出/环境快照）；禁止垫环境变量、禁止绕开清单直调、禁止现场试错；修依赖只走 toolbox_configure→reload→至多重试一次的正道。
+- **记忆工具 P1/P5 合并改动随包**：段落型档案保护（P1）与定位串引号/全半角归一化重试（P5）并入正式版（底本见 mem_organize_hotfix 热载副本沙盘，13 项全绿）。
 - 升级后需重启 DSH 生效（preset 与 lib 均为静态注册）；无破坏性变更——worker / 本体工具面不变，清单不带 requires 的条目行为不变。
 
 ## 1.34.1（2026-12-20）

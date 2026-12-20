@@ -1,6 +1,6 @@
 {
   "name": "dsh-aiyayi",
-  "version": "1.34.2",
+  "version": "1.34.3",
   "license": "MIT",
   "author": "巴依浩爷 (bayihy)",
   "keywords": [
@@ -44,6 +44,7 @@
   },
   "files": [
     "lib/",
+ "!lib/*.bak*",
     "assets/",
     "manuals/",
     "skills",
