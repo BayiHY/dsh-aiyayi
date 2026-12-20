@@ -3727,9 +3727,10 @@ public class MainActivity extends Activity {
     //    NPM_SEEN_PKGS）——解析段实时增长，reify 出现即定型；
     //  · 分子 = 已完成元数据请求的去重包名数（http fetch GET 的 URL 抽名，NPM_DONE_PKGS；
     //    12-19 实测定型时 done=727 vs seen=728，语义成立）；
-    //  · reify 未出现（分母仍在长）→ 显示"已解析 N 个包"纯计数不带百分比；
-    //    reify 出现（段末定型）→ 真百分比 N/M；兜底 M<=N 或 M=0 → 退纯计数，
-    //    绝不显示虚假百分比。
+    //  · reify 未出现（分母仍在长）→ 双计数"已完成 N / 已发现 M 个依赖"（vc131，
+    //    不显示百分比——0.4.95 实弹证实观察集解析段全程增长、分母不定型，
+    //    百分比全程"分子追分母"观感跳动）；reify 出现（段末定型，分母=全树已死）
+    //    → 真百分比 N/M；兜底 M<=N 或 M=0 → 退纯计数，绝不显示虚假百分比。
     private static final String[] CHK_NPM_TAIL = {"", "", "", "", ""};
     private static final long NPMDISK_BASE = 699L * 1024L * 1024L;
     private static final java.util.HashSet<String> NPM_SEEN_PKGS = new java.util.HashSet<>(); // 解析行观察集（分母源）
@@ -3737,6 +3738,16 @@ public class MainActivity extends Activity {
     private static volatile int npmParseCount = 0;                      // 分子快照（render 免锁读）
     private static volatile int npmParseDenom = 0;                      // 分母快照（render 免锁读）
     private static volatile boolean npmReifySeen = false;               // reify 段已开始（分母定型标志，只升不降）
+    // vc130（生产壳同刀）分母稳定检测：观察集连续 STABLE_SECONDS 无新增包名 → 视为
+    //  分母定型。★vc131 订正：0.4.95 实弹证实解析段观察集持续增长、分母物理上不定型，
+    //  解析段百分比已放弃、改双计数——此检测逻辑保留不删（内部状态无害，未来可用），
+    //  不再作为进百分比的依据（render 百分比分支只认 reify 实锤）。
+    //  npmParseStable 同轮内只升不降（防日志抖动回退）；新一轮 install（观察集收缩）
+    //  才重置。lastNewPkgAt=观察集最近一次规模变化时刻，0=尚无。
+    private static final long STABLE_SECONDS = 15000L;                  // 观察集无新增毫秒阈值（15s）
+    private static volatile long npmLastNewPkgAt = 0L;                  // 最近一次新增包名时间戳（0=无）
+    private static volatile boolean npmParseStable = false;             // 分母已定型（同轮只升不降）
+    private static int npmLastSeenSize = 0;                             // 上一拍观察集规模（poller 持锁读写）
     private static volatile String npmCurPkg = "";
     private static volatile long npmDiskBytes = 0L;
 
@@ -3859,7 +3870,9 @@ public class MainActivity extends Activity {
                 String pkg = extractPkgFromUrl(line);
                 if (pkg.isEmpty()) return;
                 synchronized (NPM_SEEN_PKGS) {
-                    NPM_SEEN_PKGS.add(pkg);
+                    // vc130（生产壳同刀）：hook 见到的 fetch 行也并入分母——新包名则刷新
+                    // lastNewPkgAt（分母仍在动的证据；定型判定统一由 poller 出）。
+                    if (NPM_SEEN_PKGS.add(pkg)) npmLastNewPkgAt = System.currentTimeMillis();
                     if (NPM_DONE_PKGS.add(pkg)) npmParseCount = NPM_DONE_PKGS.size(); // 新完成 +1
                     npmParseDenom = NPM_SEEN_PKGS.size();
                 }
@@ -3925,6 +3938,24 @@ public class MainActivity extends Activity {
                 npmParseDenom = NPM_SEEN_PKGS.size();
                 npmParseCount = NPM_DONE_PKGS.size();
                 if (reify) npmReifySeen = true;        // reify 出现=解析段定型（标志只升不降）
+                // vc130（生产壳同刀）分母稳定检测：观察集非空时，比上一拍新增包名 →
+                // 刷新 lastNewPkgAt；此后每拍若无新增且静止满 STABLE_SECONDS → 分母
+                // 定型（npmParseStable 同轮只升不降，防日志抖动回退）。与 reify 兜底
+                // 取先到；首拍/观察集空/日志不可读 → 不定型，保持纯计数兜底，永不虚报。
+                // 观察集收缩=新一轮 install 开跑（log 换新文件）→ 重置定时与定型态。
+                if (!seen.isEmpty()) {
+                    long nowMs = System.currentTimeMillis();
+                    if (seen.size() > npmLastSeenSize) {
+                        npmLastNewPkgAt = nowMs;               // 新增包名=分母仍在长
+                    } else if (seen.size() < npmLastSeenSize && npmLastNewPkgAt > 0L) {
+                        npmLastNewPkgAt = nowMs;               // 新一轮：重置
+                        npmParseStable = false;
+                    }
+                    if (npmLastNewPkgAt > 0L && nowMs - npmLastNewPkgAt >= STABLE_SECONDS) {
+                        npmParseStable = true;
+                    }
+                }
+                npmLastSeenSize = seen.size();
             }
             npmCurPkg = shown.isEmpty() ? "" : shown.get(shown.size() - 1);
             synchronized (CHK_LOCK) {
@@ -4042,16 +4073,24 @@ public class MainActivity extends Activity {
                                 tail = " · 落盘 " + fmtMb(diskBytes) + " / " + fmtMb(NPMDISK_BASE)
                                         + "（" + pct + "%）";
                             } else if (npmParseCount > 0) {
-                                // vc129（生产壳同刀）动态分母三分支——
-                                //  reify 未现（分母仍在长）→ 纯计数"已解析 N 个包"不带百分比；
-                                //  reify 已现（段末定型）→ 真百分比 N/M（M=去重观察集规模）；
-                                //  兜底 M<=N（含 M=0）→ 退纯计数，绝不显示虚假百分比。
+                                // vc131（生产壳同刀）双计数诚实显示（0.4.95/vc130 实弹订正）：
+                                //  解析段观察集持续增长、分母物理上不定型（npm idealTree 建完
+                                //  才有总数），百分比全程"分子追分母"观感跳动——解析段放弃
+                                //  百分比。· reify 未现 → "已完成 N / 已发现 M 个依赖"双真实
+                                //  计数（N=完成集 http fetch GET 去重，M=观察集 manifest+
+                                //  placeDep 去重），不显示百分比；· reify 已现 → 分母=全树
+                                //  已死，保留真百分比 N/M。兜底 M<=N（含 M=0/日志不可读）
+                                //  → 退纯计数，绝不虚报。
                                 int n = npmParseCount, m = npmParseDenom;
+                                // 百分比分支只认 reify 实锤（npmReifySeen=lineIsReify()
+                                // 在 poller 的累计打点）；vc130 的 15s 稳定检测保留不删，
+                                // 不再作为进百分比的依据。
                                 if (npmReifySeen && m > n) {
                                     tail = " · 解析依赖中 " + n + " / " + m
                                             + "（" + (n * 100 / m) + "%，已等 " + sec + "s）";
                                 } else {
-                                    tail = " · 已解析 " + n + " 个包（已等 " + sec + "s）";
+                                    tail = " · 解析依赖中 · 已完成 " + n + " / 已发现 " + m
+                                            + " 个依赖（已等 " + sec + "s）";
                                 }
                             } else {
                                 // 诊断定案（12-19）A 方案：npm 解析段前 972 行全是

@@ -1567,6 +1567,131 @@ def engine_halfdead_check():
             "fired": fired, "cooldown_left": max(0, int(_HALFDEAD_COOLDOWN - (time.time() - _HALFDEAD["fired_at"]))),
             "probe": st, "deep_link": "aiyayi://engine-start"}
 
+
+# ===== vc132（2026-12-20）：引擎就绪门后端——三连探真就绪判定 =====
+# 背景（ws-ready-diag 坐实）：引擎重启后 TCP/HTTP 先活、aiyayi 预设插件树未挂完，
+# 此时进 DSH 建 session 报 agent-preset/invalid，刷新才好；半死窗口（TCP通/HTTP冻）
+# 由件C覆盖。本探针=第三层门：进 iframe 前判"引擎真就绪"。
+# auth 机制（2026-12-20 实弹标定 3090 活引擎）：API 有 cookie 门，token 只经 /?token=
+# 换 cookie（Bearer 头 / query 直打 API 均 401）——所以探针先拿账本 token 自换 cookie，
+# 不依赖浏览器 cookie（进 DSH 前浏览器可能还没有 dsh-auth cookie）。
+# 三连探判据（全部只读零副作用；探针 workspaceId 不存在，绝不可能真建会话）：
+#   ① POST /api/session/create payload={args:{request:{workspaceId:"__probe_not_exist__"}}}
+#      → 期望 200+result.error.code=workspace/not-found（=registry 活）。
+#      注意：args 内层必须叫 request；workspaceId+cwd 双写会被拒 gateway/bad-request。
+#   ② POST /api/agentPresets/list payload={args:{}} → 200 ok:true（=预设树挂载完）。
+#   ③ POST /api/session/list payload={args:{_request:{}}} → 200 ok:true（=持久层活）。
+# 半死短路：件C 已判 halfdead 直接早退（reason=halfdead），不白耗 3×timeout。
+# seed 401=账本 token 失效（引擎重启轮换未重报）→ reason=unauthorized，前端走
+# /api/instance_url 重读账本（vc94 同源）后重探一轮。
+_READY_PROBE_TIMEOUT = 2.0   # 单探秒级超时；半死态由 halfdead 短路兜底，不放长
+_READY_PROBE_PATHS = (
+    ("/api/session/create", {"request": {"workspaceId": "__probe_not_exist__"}}),
+    ("/api/agentPresets/list", {}),
+    ("/api/session/list", {"_request": {}}),
+)
+
+def api_engine_ready(handler=None):
+    """vc132 就绪门：GET /api/engine/ready。返回 {ok, ready, reason[], status{}, halfdead}。"""
+    import http.client as _hc
+    ck = ""
+    try:
+        if handler is not None:
+            ck = handler.headers.get("Cookie", "") or ""
+    except Exception:
+        ck = ""
+    tok = ""
+    try:
+        _rt = _mig_runtime_url()
+        if _rt and _rt.get("token"):
+            tok = _rt.get("token")
+    except Exception:
+        tok = ""
+    out = {"ok": True, "ready": False, "reason": [], "status": {},
+           "halfdead": engine_halfdead_check()}
+    if out["halfdead"].get("halfdead"):
+        out["reason"].append("halfdead")
+        return out                      # 半死态：前端直接显示恢复中，等探针过了才放行
+    if tok:
+        try:
+            _c = _hc.HTTPConnection("127.0.0.1", SELF_ENGINE_PORT, timeout=_READY_PROBE_TIMEOUT)
+            _c.request("GET", "/?token=" + tok)
+            _r = _c.getresponse()
+            _r.read()
+            _sc = _r.getheader("Set-Cookie") or ""
+            _seed_st = _r.status
+            _c.close()
+            out["status"]["seed"] = str(_seed_st)
+            if _seed_st in (401, 403):
+                out["reason"].append("unauthorized")   # 账本 token 已失效（轮换未重报）
+                return out
+            _m = re.match(r"\s*([^=;\s]+)=([^;]*)", _sc)
+            if _m:
+                ck = _m.group(1) + "=" + _m.group(2)
+        except Exception as _e:
+            out["status"]["seed"] = "net:" + _e.__class__.__name__
+            out["reason"].append("seed:net")
+            return out
+    for _p, _args in _READY_PROBE_PATHS:
+        _label = _p.rsplit("/", 1)[-1]
+        try:
+            _c = _hc.HTTPConnection("127.0.0.1", SELF_ENGINE_PORT, timeout=_READY_PROBE_TIMEOUT)
+            _c.request("POST", _p, body=json.dumps({
+                "type": "client-request",
+                "rpcId": "ready-probe-%s-%d" % (_label, int(time.time() * 1000)),
+                "method": _p[len("/api/"):],
+                "payload": {"args": _args}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Cookie": ck})
+            _r = _c.getresponse()
+            _raw = _r.read(65536)
+            _c.close()
+            if _r.status in (401, 403):
+                out["status"][_label] = str(_r.status)
+                out["reason"].append(_label + ":unauthorized")
+                continue
+            try:
+                _j = json.loads(_raw.decode("utf-8", "replace"))
+            except Exception:
+                out["status"][_label] = "%d non-json" % _r.status
+                out["reason"].append(_label + ":non-json")
+                continue
+            _code = ""
+            try:
+                _code = _j["result"]["error"]["code"]
+            except Exception:
+                _code = ""
+            out["status"][_label] = ("%d %s" % (_r.status, _code)) if _code else str(_r.status)
+            if _r.status != 200:
+                out["reason"].append(_label + ":http-" + str(_r.status))
+            else:
+                # 实弹标定（2026-12-20 3090）：成功应答={"type":"server-response","result":{...}}，
+                # 顶层无 ok 字段；业务失败藏在 result.ok=false+result.error.code。
+                # 收紧：顶层 ok=false=网关层失败；result 缺失=no-result；result.ok=false
+                # 且 code 不在白名单（探针三连的合法拒绝形状）=未就绪。
+                _top_ok = _j.get("ok")
+                _res = _j.get("result") if isinstance(_j.get("result"), dict) else None
+                _res_ok = _res.get("ok") if _res else None
+                if _top_ok is False:
+                    out["reason"].append(_label + ":" + (_code or "gateway"))
+                elif _res is None:
+                    out["reason"].append(_label + ":no-result")
+                elif _res_ok is False and not (
+                        _label == "create" and _code in (
+                            "gateway/arguments-invalid", "gateway/bad-request", "workspace/not-found")):
+                    out["reason"].append(_label + ":" + (_code or "biz"))
+                if _label == "agentPresets" and _res_ok is not False:
+                    try:   # 简报判据：默认预设 aiyayi 在列=预设树挂载完（挂载中途可能 ok:true 但清单缺项）
+                        _ps = _res["value"]["presets"]
+                        if not any(_pp.get("id") == "aiyayi" for _pp in _ps):
+                            out["reason"].append("agentPresets:no-aiyayi")
+                    except Exception:
+                        out["reason"].append("agentPresets:no-presets")
+        except Exception as _e:
+            out["status"][_label] = "net:" + _e.__class__.__name__
+            out["reason"].append(_label + ":net")
+    out["ready"] = not out["reason"]
+    return out
+
 def api_status():
     reap_active()
     cfg = load_config()
@@ -3913,6 +4038,10 @@ body.view-console #viewDsh{display:none}
   <span style="font-size:13px">🚨 引擎半死（TCP 通但 HTTP 无响应）——聊天页会一直打不开。</span>
   <button id="btnHdFix" style="margin-left:8px;background:#ff6b6b;border:none;color:#1a0505;border-radius:8px;padding:6px 12px;font-weight:600">点此修复</button>
 </div>
+
+<div id="readyBanner" style="display:none;background:#2a1f10;border:1px solid #e8b56b;color:#ffe8c2;border-radius:10px;padding:10px 12px;margin:0 0 12px">
+  <span id="readyMsg" style="font-size:13px">引擎恢复中（探活未过）——就绪后自动进入</span>
+</div>
 <div class="card">
   <a class="btn dsh" id="btnDsh" href="#">进入 DSH →</a>
   <p class="note">进入全屏标签视图：每个标签一台设备的 DSH 界面（同机内嵌、跨机 ↗ 外开；标签随远程主机自动增删）。实例停止时置灰。</p>
@@ -4654,6 +4783,64 @@ $('btnTtsTry').onclick = async () => {
 // 67 版此钮走 aiyayi://read 深链=Java 侧 target=runtime 独立链，主入口通它不通）。
 // 兜底预案（李浩 16:12 授权）：装机实测若此钮仍异常，下批直接删钮回归纯测试页。
 $('btnTtsOpen').onclick = async (e) => { e.preventDefault(); await dshOpenLocal(false); };
+// ===== vc132（2026-12-20）：引擎就绪门（进 DSH 前先探引擎真就绪）=====
+// 背景（ws-ready-diag 坐实）：引擎重启后 TCP/HTTP 先活、aiyayi 预设插件树未挂完，
+// 此时进 DSH 建 session 报 agent-preset/invalid，刷新才好。就绪门=拉 iframe 前先调
+// /api/engine/ready（壳后端三连探：session/create 期望 workspace/not-found=registry 活、
+// agentPresets/list=预设树挂载完、session/list=持久层活；半死态短路报 halfdead）。
+// 三态：ready=放行；未过=显示「引擎恢复中」+3s 短轮询（上限 60s）过了自动进；
+// 60s 超时=放行但提示可能要刷新（选择权还给用户，不锁死）。
+// 401 语义（账本 token 失效）走既有 /api/instance_url 重读账本（vc94 同源）后重探一轮，
+// 仍不过落恢复中流程（既有 stale 引导文案在 dshOpenLocal 上游已覆盖）。
+async function dshReadyProbe(){
+  const t0 = Date.now();
+  const ctl = new AbortController();
+  const tmr = setTimeout(() => ctl.abort(), 15000);
+  let j;
+  try {
+    const r = await fetch('/api/engine/ready', { cache:'no-store', signal: ctl.signal });
+    j = await r.json();
+  } catch(e) {
+    return { ready:false, reasons:['probe-net:' + (e && e.message || e)], ms:Date.now()-t0, status:{} };
+  } finally { clearTimeout(tmr); }
+  return { ready: !!(j && j.ready), reasons: (j && j.reason) || [], ms:Date.now()-t0, status: (j && j.status) || {} };
+}
+let _readyGateBusy = false;
+async function dshReadyGate(){
+  if (_readyGateBusy) return false;   // 并发自锁：连点不叠门
+  _readyGateBusy = true;
+  const bar = $('readyBanner'), msg = $('readyMsg');
+  try {
+    let res = await dshReadyProbe();
+    // 401 语义 → 账本 token 可能已轮换：重读一次账本再探一轮
+    const unauth = String((res.status && res.status.seed) || '').indexOf('401') === 0
+                || res.reasons.join(':').indexOf('unauthorized') >= 0;
+    if (!res.ready && unauth) {
+      try {
+        const jj = await jfetch('/api/instance_url');
+        if (jj && jj.ok && jj.url) {
+          vcLedgerUrl = jj.url;
+          const loc = TABS.find(t => t.id === 'local');
+          if (loc) { loc.url = jj.url; loc.same = isSameMachine(jj.url); }
+          res = await dshReadyProbe();
+        }
+      } catch(e2) { /* 账本也没就绪：落恢复中流程 */ }
+    }
+    if (res.ready) { if (bar) bar.style.display = 'none'; return true; }
+    if (!bar || !msg) return false;   // 无横幅元素（不该发生）：不放行，保原状
+    bar.style.display = '';
+    msg.textContent = '引擎恢复中（探活未过：' + (res.reasons.join(' / ') || '未知') + '）——就绪后自动进入';
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      await new Promise(r2 => setTimeout(r2, 3000));
+      const re = await dshReadyProbe();
+      if (re.ready) { bar.style.display = 'none'; toast('引擎已就绪，继续进入 DSH'); return true; }
+      msg.textContent = '引擎恢复中（探活未过）…约 ' + Math.max(0, Math.round((deadline - Date.now()) / 1000)) + 's 后放行（可能需要刷新）';
+    }
+    msg.textContent = '引擎探活 60s 未过——已放行进入，若建不了会话请稍后刷新';
+    return 'timeout';
+  } finally { _readyGateBusy = false; }
+}
 async function dshOpenLocal(quiet){
   if (!instRunning) { if(!quiet) toast('实例未运行：先「启动实例」再打开'); return false; }   // 置灰拦截保留
   // vc37：自家环境活性现查（instance_url 默认分支已 3090 优先，runtime_alive 如实带出）
@@ -4680,6 +4867,8 @@ async function dshOpenLocal(quiet){
           const loc = TABS.find(t => t.id === 'local');
           if (loc) { loc.url = j2.url; loc.same = isSameMachine(j2.url); }
           instRuntimeAlive = true;
+          const _rg = await dshReadyGate();   // vc132 就绪门：重启窗口路径同样不放行未就绪引擎
+          if (_rg !== true && _rg !== 'timeout') return false;
           navigate('dsh');
           if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);
           return true;
@@ -4690,6 +4879,8 @@ async function dshOpenLocal(quiet){
     }
     if(!quiet) toast('实例地址获取失败：'+msg); return false;
   }
+  const _rg = await dshReadyGate();     // vc132 就绪门：探活未过不放行（恢复中等待，60s 超时放行）
+  if (_rg !== true && _rg !== 'timeout') return false;
   vcLedgerUrl = url;            // vc129：对账器基准同步——刚现查的地址别再当"变化"重复换址
   navigate('dsh');              // SPA 路由：进 DSH 页（iframe 池常驻不销毁）
   if(TABS.length) tabActivate(TABS.find(t => t.id === 'local') ? 'local' : TABS[0].id);  // 默认激活自家环境标签
@@ -5572,6 +5763,8 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 self._send_json(api_plugin_check())
             elif path == "/api/engine/status":
                 self._send_json(api_engine_status())
+            elif path == "/api/engine/ready":
+                self._send_json(api_engine_ready(self))
             elif path == "/api/engine/check":
                 self._send_json(api_engine_check())
             elif path == "/api/engine/restart/state":
