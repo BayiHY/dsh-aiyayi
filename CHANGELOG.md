@@ -5,6 +5,11 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.34.5（2026-12-21）
+- **新增 `find-docs` 动作：docs/ 树文档检索**——找记忆文档不再靠猜文件名（找"台账写法"猜名三次失败的直接解法）。三层匹配：文件名 > 首行标题 > 全文内容；多词空格分隔 = AND 语义、单词内支持子串、日期锚点（如 20261204）直接可用；内容命中带前后各 1 行摘录（单文件最多 3 处）；候选带相对/绝对路径、字节数、行数、标题与命中方式，按文件名>标题>全文排序、同权重按大小升序。硬边界与 read-docs 同一（只搜记忆根 docs/ 树内 .md，跳过 .bak-*），输出末尾固定提示"元数据仅供决策，精读用 read-docs"。配套：read-docs 的 path 不带 .md 时自动补全重试。
+- **`edit` 新增 `fragment:true` 片段替换**——长条目改一句不再整条重打（整条替换重打 2KB 条目掉内容的直接修法）。match 定位条目、content 替换条目内那一截片段，条目其余字节与时间戳不动；护栏：片段在条目内命中多次拒绝列候选、替换后整条为空拒绝、默认预览（旧/新片段+上下文）confirm:true 才落笔、SHA 前后对账；超长条目用 fragment 不再弹"建议 forget+remember"警告。缺省 false = 整条替换，既有用法零变化。
+- **写动词跨调用并发保护**——双引擎共享记忆根的竞争窗口闸门：进程内记住"每个文件最近一次读到的 SHA256"（read / read-docs / 各写动词的预览都会记），真写前校验：有基线且盘上已被外部改过 → 拒绝写（报当前 SHA 与"重新 read 后重试"指引）；本会话没读过 → 放行不拦（mem_sync 等外部批量变更不受影响）。覆盖 edit/forget/move/batch-delete/annotate/rules-edit/rules-forget/index-edit/clean/write-docs 全部写动词；与 1.30.9 的动作内对账（assertUnchangedSince）互补——内层防"同一动作读取→落笔"，外层防"上一动作读取→本动作落笔"。
+- 升级后需重启 DSH 生效（lib 静态注册）；无破坏性变更——find-docs 为全新动作，fragment 缺省关闭，并发保护只拦"读过之后被外部改"的窗口、没读过不拦。
 ## 1.34.4（2026-12-20）
 - **修复：`toolbox_list` 输出 schema `requires` 改可选**：1.34.2 把 `requires` 写进了 required 数组，但引擎真身值校验器对每个成功结果逐字段验——无 requires 声明的清单条目是常态，真机 34 条目调用即全炸 missing required "requires"。本次移出 required，并在 shape 层真正透传 requires 标位（此前 schema 声明了但 shape 输出里没有该字段）。新增 `test/toolbox-list-value.test.mjs` 引擎真身值校验回归（10 项）。
 - **修复：`toolbox_configure` 输出 `applied` 类型 oneOf 修正**：1.34.2 误写成 `type:"string"`，实际产出是字段值对象（成功）或 null（校验失败），schema 静态 assert 能过、运行时一调就炸；引擎不支持 type 数组，改用 oneOf（object | null）。
