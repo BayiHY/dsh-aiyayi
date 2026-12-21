@@ -52,7 +52,7 @@ public final class PanelWatchdog {
     /** 重启冷却：刚重启过 60s 内不再判死（拉起+3s 存活确认+首探给足窗口）。 */
     static final long RESTART_COOLDOWN_MS = 60_000L;
     /** 自家面板端口（=GuestSetup.PANEL_PORT，静态常量直引避免运行时耦合）。 */
-    static final int PANEL_PORT = 3091;   // selftest 变体
+    static final int PANEL_PORT = 3093;   // selftest 变体（2026-12-21 看门狗误杀链修：探自家 3093 面板，原 3091=生产壳实例）
 
     // ---- vc85 ⑦：TTS 桥副盯（52123）——桥中途死能拉回。 ----
     /** TTS 桥端口（edge-tts 晓晓桥，proot 共享网络栈，APP 侧可达）。 */
