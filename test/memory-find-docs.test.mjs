@@ -85,42 +85,50 @@ writeFileSync(join(root, 'docs', 'notes.txt'), '台账写法线索在 txt 里（
   const r = await run({ action: 'find-docs', query: '台账写法' })
   check('①文件名命中：有候选', Array.isArray(r.candidates) && r.candidates.length > 0, r.detail)
   const first = r.candidates[0]
-  check('①文件名命中：第一名是 manuals 台账手册', first?.relPath === 'docs/manuals/20261204-台账写法手册.md', first?.relPath)
-  check('①文件名命中：matchedBy=filename', first?.matchedBy === 'filename', first?.matchedBy)
-  check('①文件名命中：绝对路径=absPath', typeof first?.absPath === 'string' && first.absPath.endsWith('20261204-台账写法手册.md'), first?.absPath)
-  check('①文件名命中：字节数/行数/标题齐', first?.bytes > 0 && first?.lines === 5 && first?.title === '台账写法手册', JSON.stringify({ bytes: first?.bytes, lines: first?.lines, title: first?.title }))
+  check('①文件名命中：第一名是 manuals 台账手册', first?.path === 'docs/manuals/20261204-台账写法手册.md', first?.path)
+  check('①文件名命中：命中方式=文件名（折进 content/preview）', first?.content?.includes('命中方式：文件名') && first?.preview?.includes('[文件名]'), JSON.stringify({ content: first?.content, preview: first?.preview }))
+  check('①文件名命中：绝对路径=file', typeof first?.file === 'string' && first.file.endsWith('20261204-台账写法手册.md'), first?.file)
+  check('①文件名命中：字节数/行数/标题齐（折进 content）', first?.content?.includes('5 行') && first?.content?.includes('标题：台账写法手册') && /\d+B/.test(first?.content || ''), JSON.stringify(first?.content))
   check('①文件名命中：末尾带精读口径句', r.detail.includes('精读用 read-docs'), r.detail)
+  // 1.34.5 值校验回归闸：每个候选必须恰好是声明的 7 字段（无 relPath/absPath/bytes 等内部字段），
+  // 且顶层不再吐未声明的 total——这正是结构测试绿、真机值校验炸的那一层。
+  const DECLARED = ['path', 'file', 'line', 'time', 'kind', 'content', 'preview']
+  check('①值校验闸：候选字段恰好=声明的 7 个', r.candidates.every((c) => {
+    const keys = Object.keys(c).sort()
+    return keys.length === DECLARED.length && DECLARED.every((k) => keys.includes(k))
+  }), JSON.stringify(r.candidates.map((c) => Object.keys(c))))
+  check('①值校验闸：顶层无未声明的 total', !Object.hasOwn(r, 'total'), JSON.stringify(Object.keys(r)))
 }
 
 /* ---------------- 场景②：标题命中 ---------------- */
 {
   const r = await run({ action: 'find-docs', query: '管家计划' })
-  const hit = r.candidates.find((item) => item.relPath === 'docs/projects/分期规划.md')
+  const hit = r.candidates.find((item) => item.path === 'docs/projects/分期规划.md')
   check('②标题命中：找到管家计划文档', !!hit, r.detail)
-  check('②标题命中：matchedBy=title', hit?.matchedBy === 'title', hit?.matchedBy)
-  check('②标题命中：标题=# 后内容', hit?.title === '管家计划', hit?.title)
+  check('②标题命中：命中方式=标题（折进 content/preview）', hit?.content?.includes('命中方式：标题') && hit?.preview?.includes('[标题]'), JSON.stringify({ content: hit?.content, preview: hit?.preview }))
+  check('②标题命中：标题=# 后内容（折进 content）', hit?.content?.includes('标题：管家计划'), hit?.content)
 }
 
 /* ---------------- 场景③：内容命中（多词 AND + 摘录） ---------------- */
 {
   const r = await run({ action: 'find-docs', query: '引用网 证据链' })
-  const hit = r.candidates.find((item) => item.relPath === 'docs/shared/methodology/方法纪律.md')
+  const hit = r.candidates.find((item) => item.path === 'docs/shared/methodology/方法纪律.md')
   check('③内容命中：多词 AND 找到引用网纪律', !!hit, r.detail)
-  check('③内容命中：matchedBy=content', hit?.matchedBy === 'content', hit?.matchedBy)
-  check('③内容命中：摘录带前后行', hit?.excerpts?.length > 0 && typeof hit.excerpts[0].before === 'string' && typeof hit.excerpts[0].after === 'string', JSON.stringify(hit?.excerpts))
-  check('③内容命中：摘录行号>0', hit?.excerpts?.[0]?.line >= 1, hit?.excerpts?.[0]?.line)
+  check('③内容命中：命中方式=全文（折进 content/preview）', hit?.content?.includes('命中方式：全文') && hit?.preview?.includes('[全文]'), JSON.stringify({ content: hit?.content, preview: hit?.preview }))
+  check('③内容命中：摘录带前后行（折进 content）', hit?.content?.includes('【') && hit?.content?.includes('】'), JSON.stringify(hit?.content))
+  check('③内容命中：line=首个摘录行号>0', Number.isInteger(hit?.line) && hit.line >= 1, hit?.line)
 }
 
 /* ---------------- 场景④：日期锚点（YYYYMMDD 子串） ---------------- */
 {
   const r = await run({ action: 'find-docs', query: '20261204' })
-  check('④日期锚点：文件名里的日期串命中', r.candidates.some((item) => item.relPath === 'docs/manuals/20261204-台账写法手册.md'), r.detail)
+  check('④日期锚点：文件名里的日期串命中', r.candidates.some((item) => item.path === 'docs/manuals/20261204-台账写法手册.md'), r.detail)
 }
 
 /* ---------------- 场景⑤：无命中 ---------------- */
 {
   const r = await run({ action: 'find-docs', query: '不存在的词根xyzq' })
-  check('⑤无命中：候选为空', r.candidates?.length === 0 && r.total === 0, JSON.stringify({ c: r.candidates?.length, t: r.total }))
+  check('⑤无命中：候选为空且无 total', r.candidates?.length === 0 && !Object.hasOwn(r, 'total'), JSON.stringify({ c: r.candidates?.length, keys: Object.keys(r) }))
   check('⑤无命中：详情带口径提示句', r.detail.includes('精读用 read-docs'), r.detail)
 }
 
@@ -131,7 +139,7 @@ writeFileSync(join(root, 'docs', 'notes.txt'), '台账写法线索在 txt 里（
   check('附加：limit 夹取不炸（99→内部上限）', r1.done === true, r1.detail)
   // path 限定子目录
   const r2 = await run({ action: 'find-docs', query: '台账写法', path: 'manuals' })
-  check('附加：path 限定子目录后命中', r2.candidates.every((item) => item.relPath.startsWith('docs/manuals/')), JSON.stringify(r2.candidates?.map((c) => c.relPath)))
+  check('附加：path 限定子目录后命中', r2.candidates.every((item) => item.path.startsWith('docs/manuals/')), JSON.stringify(r2.candidates?.map((c) => c.path)))
   // path 穿越
   let crossingRejected = false
   try { await run({ action: 'find-docs', query: '台账', path: '../memories' }) } catch { crossingRejected = true }
@@ -142,7 +150,7 @@ writeFileSync(join(root, 'docs', 'notes.txt'), '台账写法线索在 txt 里（
   check('附加：空 query 被拒（带修法提示）', emptyQueryRejected)
   // .bak 与非 .md 不进候选
   const r3 = await run({ action: 'find-docs', query: '台账' })
-  check('附加：.bak-* 与非 .md 不进候选', !r3.candidates.some((item) => item.relPath.includes('.bak-') || item.relPath.endsWith('.txt')), JSON.stringify(r3.candidates?.map((c) => c.relPath)))
+  check('附加：.bak-* 与非 .md 不进候选', !r3.candidates.some((item) => item.path.includes('.bak-') || item.path.endsWith('.txt')), JSON.stringify(r3.candidates?.map((c) => c.path)))
 }
 
 /* ---------------- read-docs .md 容错（同批修法） ---------------- */
