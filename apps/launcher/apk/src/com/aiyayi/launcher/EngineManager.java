@@ -393,6 +393,275 @@ public final class EngineManager {
         } catch (Exception e) { return ""; }
     }
 
+
+    // ================= cred-patch 20261222（凭据库修复传导，方案②改良版） =================
+    // 修正案背景（2026-12-22 钉死）：rootfs-base 镜像是骨架形态（无 /opt/dsh/node_modules），
+    // 引擎库=新用户首启 npm 现装——cred-patch 资产不能随镜像带，改走安装链挂钩落位。
+
+    /** 补丁标记（proot 逻辑路径；盘上={rootfs}/opt/dsh/.cred-patch-20261222）。 */
+    static final String CRED_PATCH_FLAG = ".cred-patch-20261222";
+    /** 已知漏洞版 md5（2026-12-21 改前原版；命中才覆盖）。 */
+    static final String CP_VULN1 = "5b602034e68923296ad2766662a9b284";
+    static final String CP_VULN2 = "347067599fc578dd43a6fd5f096b8387";
+    /** 修复版 md5（cred-patch-20261222.tar.gz 包内，/opt/dsh 实测同值）。 */
+    static final String CP_FIX1 = "da140a1bc2618a5bfefc81c4e2c0f9d1";
+    static final String CP_FIX2 = "e664d49883cc5aec4d3f734260d340b2";
+    /** 资产直链（gitee 主 + gitcode 备；.sha256 伴随件同目录）。 */
+    static final String CP_URL_GITEE =
+            "https://gitee.com/BayiHY/dsh-aiyayi/releases/download/base-r4/cred-patch-20261222.tar.gz";
+    static final String CP_URL_GITCODE =
+            "https://gitcode.com/BayiHY/dsh-aiyayi/releases/download/base-r4/cred-patch-20261222.tar.gz";
+    static final String CP_SHA_URL_GITEE =
+            "https://gitee.com/BayiHY/dsh-aiyayi/releases/download/base-r4/cred-patch-20261222.tar.gz.sha256";
+    static final String CP_SHA_URL_GITCODE =
+            "https://gitcode.com/BayiHY/dsh-aiyayi/releases/download/base-r4/cred-patch-20261222.tar.gz.sha256";
+
+    /** 入口：rootfs 下引擎凭据库补丁幂等落位。任何异常只 log 不抛（绝不阻断拉起/升级主链）。 */
+    static void applyCredPatchIfNeeded(Context ctx, File rootfs) {
+        try {
+            if (rootfs == null || !rootfs.isDirectory()) return;
+            File engineDir = new File(rootfs, "opt/dsh");
+            if (!engineDir.isDirectory()) return; // 骨架态：无 /opt/dsh，等升级链装出后再补
+            if (new File(engineDir, CRED_PATCH_FLAG).isFile()) return; // 幂等闸
+            File t1 = new File(engineDir,
+                    "node_modules/@deepseek-ai/dsh-credentials-local/lib/index.js");
+            File t2 = new File(engineDir,
+                    "node_modules/@deepseek-ai/dsh-host-authentication-token/lib/index.js");
+            // 引擎包都不在位：npm 还没装（首启未装/守卫待执行），下次拉起再试
+            if (!t1.isFile() || !t2.isFile()) return;
+            String m1 = cpMd5(t1), m2 = cpMd5(t2);
+            boolean v1 = CP_VULN1.equals(m1), v2 = CP_VULN2.equals(m2);
+            boolean f1 = CP_FIX1.equals(m1), f2 = CP_FIX2.equals(m2);
+            if (f1 && f2) { // 已是修复版（如本机人工修过）：只补标记
+                if (cpWriteFlag(engineDir)) BootLogFeed.log("INFO",
+                        "[cred-patch] 20261222 凭据库已是修复版——补标记，跳过覆盖");
+                return;
+            }
+            if (!v1 && !v2) { // 两目标皆非漏洞版（混态/上游变了）：不覆盖不写标记，真话
+                BootLogFeed.log("INFO", "[cred-patch] 20261222 目标文件非已知漏洞版（"
+                        + cpShort(m1) + "/" + cpShort(m2) + "）——跳过覆盖（不弄坏新引擎），标记未写");
+                return;
+            }
+            // 至少一个目标=漏洞版：下载补丁包并三态覆盖（v1/f1、v2/f2 逐文件独立判定）
+            BootLogFeed.stage("[cred-patch] 20261222 下载凭据库补丁（发现漏洞版 md5 "
+                    + (v1 ? "credentials-local" : "") + (v1 && v2 ? "+" : "") + (v2 ? "host-token" : "")
+                    + "）");
+            File patch = cpDownload(ctx);
+            if (patch == null) {
+                BootLogFeed.fail("[cred-patch] 20261222 补丁下载失败——本轮跳过，下次拉起重试（不阻断拉起）");
+                return;
+            }
+            int done = 0;
+            String[] names = {"node_modules/@deepseek-ai/dsh-credentials-local/lib/index.js",
+                              "node_modules/@deepseek-ai/dsh-host-authentication-token/lib/index.js"};
+            File[] targets = {t1, t2};
+            int hits = 0;
+            for (File t : targets) { String m = cpMd5(t); if (CP_VULN1.equals(m) || CP_VULN2.equals(m)) hits++; }
+            java.io.ByteArrayOutputStream[] outs = new java.io.ByteArrayOutputStream[2];
+            int[] states = new int[2]; // 0=无 1=覆盖 2=跳过
+            for (int i = 0; i < 2; i++) {
+                String m = cpMd5(targets[i]);
+                if (CP_VULN1.equals(m) || CP_VULN2.equals(m)) states[i] = 1;
+                else if (CP_FIX1.equals(m) || CP_FIX2.equals(m)) states[i] = 2;
+                else {
+                    states[i] = 0;
+                    BootLogFeed.log("INFO", "[cred-patch] 20261222 " + names[i]
+                            + " 非已知版（" + cpShort(m) + "）——跳过该文件");
+                }
+            }
+            cpExtractTo(patch, names, targets, states);
+            for (int i = 0; i < 2; i++) {
+                if (states[i] == 1) {
+                    String got = cpMd5(targets[i]);
+                    if ((i == 0 && CP_FIX1.equals(got)) || (i == 1 && CP_FIX2.equals(got))) {
+                        done++;
+                        BootLogFeed.ok("[cred-patch] 20261222 已覆盖 " + names[i] + "（md5 复核=修复版）");
+                    } else {
+                        BootLogFeed.fail("[cred-patch] 20261222 覆盖后 md5 复核未过（" + cpShort(got)
+                                + "）——保守起见不写标记，下次拉起重试");
+                    }
+                }
+            }
+            //noinspection ResultOfMethodCallIgnored
+            patch.delete(); // 缓存即抛（下次需要再下，26KB 成本可忽略）
+            if (done > 0 && cpWriteFlag(engineDir)) {
+                BootLogFeed.ok("[cred-patch] 20261222 完成（覆盖 " + done + " 文件）——账本硬上限 256+写盘自愈已就位（重启后生效）");
+            } else if (done == 0) {
+                BootLogFeed.fail("[cred-patch] 20261222 本轮零文件覆盖（md5 复核或跳过）——不写标记，下次拉起重试");
+            }
+        } catch (Throwable t) {
+            BootLogFeed.fail("[cred-patch] 20261222 异常（不阻断主链）：" + t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : ": " + t.getMessage()));
+        }
+    }
+
+    /** 下载补丁包到 filesDir 缓存（gitee→gitcode 回退 + .sha256 伴随件校验）。 */
+    private static File cpDownload(Context ctx) {
+        String[][] pairs = { {CP_URL_GITEE, CP_SHA_URL_GITEE}, {CP_URL_GITCODE, CP_SHA_URL_GITCODE} };
+        File cache = new File(ctx.getFilesDir(), "cred-patch-cache");
+        if (!cache.isDirectory()) cache.mkdirs();
+        File dst = new File(cache, "cred-patch-20261222.tar.gz");
+        for (String[] p : pairs) {
+            try {
+                String want = cpHttpGetText(p[1]); // 先拉 .sha256 伴随件（96B）
+                if (want == null) continue;
+                want = want.trim().split("\\s+")[0].toLowerCase();
+                if (!want.matches("[0-9a-f]{64}")) continue;
+                byte[] data = cpHttpGet(p[0]);
+                if (data == null || data.length < 1000) continue;
+                String got = cpMd5Bytes2Sha(data);
+                if (!want.equals(got)) continue; // sha 不匹配=判废，试下一源
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(dst);
+                fo.write(data);
+                fo.close();
+                return dst;
+            } catch (Throwable ignore) { /* 双源逐个失败静默，外层报"下载失败" */ }
+        }
+        return null;
+    }
+
+    /** 从补丁包抽文件覆盖（Java 侧 GZIP+tar 流式抽条；状态数组控制覆盖/跳过）。 */
+    private static void cpExtractTo(File patch, String[] names, File[] targets, int[] states) throws Exception {
+        java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(
+                new java.io.BufferedInputStream(new java.io.FileInputStream(patch), 1 << 16));
+        byte[] hbuf = new byte[512];
+        int nread;
+        while ((nread = cpReadFully(gz, hbuf)) > 0) {
+            if (nread < 512) break;
+            String name = cpCstr(hbuf, 0, 100);
+            String pname = name.startsWith("./") ? name.substring(2) : name;
+            while (pname.startsWith("/")) pname = pname.substring(1);
+            long size = cpOctal(hbuf, 124, 12);
+            int idx = -1;
+            for (int i = 0; i < names.length; i++) if (names[i].equals(pname)) idx = i;
+            boolean need = idx >= 0 && states[idx] == 1;
+            if (!need) {
+                long skip = ((size + 511L) / 512L) * 512L;
+                if (size > 0 && skip > 0) cpSkipFully(gz, skip);
+                continue;
+            }
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            long left = size;
+            while (left > 0) {
+                int n = gz.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) break;
+                bo.write(buf, 0, n);
+                left -= n;
+            }
+            long skip = ((size + 511L) / 512L) * 512L - size;
+            if (skip > 0) cpSkipFully(gz, skip);
+            byte[] content = bo.toByteArray();
+            // 落位：先写 .credpatch-tmp 同目录再原子 rename（覆盖失败不动原文件）
+            File tmp = new File(targets[idx].getParentFile(), targets[idx].getName() + ".credpatch-tmp");
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(tmp);
+            fo.write(content);
+            fo.close();
+            if (!tmp.renameTo(targets[idx])) {
+                throw new Exception("rename 失败: " + targets[idx].getName());
+            }
+        }
+        gz.close();
+    }
+
+    /** 标记写入（原子）。 */
+    private static boolean cpWriteFlag(File engineDir) {
+        try {
+            File f = new File(engineDir, CRED_PATCH_FLAG);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
+            fo.write(("cred-patch-20261222 applied " + new java.util.Date() + "\n").getBytes("UTF-8"));
+            fo.close();
+            return true;
+        } catch (Throwable t) { return false; }
+    }
+
+    // ---- 小工具（cp 前缀防撞名） ----
+    private static String cpShort(String md5) { return md5 == null ? "null" : md5.substring(0, 8) + "…"; }
+
+    private static String cpMd5(File f) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+        java.io.InputStream in = new java.io.BufferedInputStream(new java.io.FileInputStream(f), 1 << 16);
+        byte[] b = new byte[1 << 15];
+        int n;
+        while ((n = in.read(b)) > 0) md.update(b, 0, n);
+        in.close();
+        return cpHex(md.digest());
+    }
+
+    private static String cpMd5Bytes2Sha(byte[] d) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        md.update(d);
+        return cpHex(md.digest());
+    }
+
+    private static String cpHex(byte[] h) {
+        StringBuilder sb = new StringBuilder(h.length * 2);
+        for (byte x : h) sb.append(String.format("%02x", x));
+        return sb.toString();
+    }
+
+    private static byte[] cpHttpGet(String url) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(12_000);
+        c.setReadTimeout(30_000);
+        c.setRequestProperty("User-Agent", "aiyayi-launcher-credpatch");
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) { c.disconnect(); return null; }
+        java.io.InputStream in = new java.io.BufferedInputStream(c.getInputStream(), 1 << 16);
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        byte[] b = new byte[1 << 15];
+        int n;
+        while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+        in.close();
+        c.disconnect();
+        return bo.toByteArray();
+    }
+
+    private static String cpHttpGetText(String url) throws Exception {
+        byte[] d = cpHttpGet(url);
+        return d == null ? null : new String(d, "UTF-8");
+    }
+
+    private static int cpReadFully(java.io.InputStream in, byte[] buf) throws java.io.IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) break;
+            off += n;
+        }
+        return off;
+    }
+
+    private static void cpSkipFully(java.io.InputStream in, long count) throws java.io.IOException {
+        long left = count;
+        while (left > 0) {
+            long s = in.skip(left);
+            if (s <= 0) {
+                if (in.read() < 0) break;
+                left -= 1;
+            } else left -= s;
+        }
+    }
+
+    private static String cpCstr(byte[] h, int off, int len) {
+        int e = off;
+        int end = off + len;
+        while (e < end && h[e] != 0) e++;
+        return new String(h, off, e - off, java.nio.charset.StandardCharsets.US_ASCII);
+    }
+
+    private static long cpOctal(byte[] h, int off, int len) {
+        long v = 0;
+        for (int i = off; i < off + len; i++) {
+            byte c = h[i];
+            if (c == 0 || c == ' ') continue;
+            if (c < '0' || c > '7') break;
+            v = (v << 3) + (c - '0');
+        }
+        return v;
+    }
+    // ================= cred-patch 段结束 =================
+
     /**
      * vc40 ①：POST /api/runtime_announce 到 3091（APP 自报家门——token 不经文件权限
      * 雷区，3091 写 proot 内本地账本）。失败静默（3091 未起/网络抖动都不挡拉起链）。
@@ -532,6 +801,7 @@ public final class EngineManager {
                 BootLogFeed.resetSession();
                 BootLogFeed.ok("孤儿接管：引擎已在 3090 活着，token 从盘上恢复（未重新拉起）");
                 publishTokenSnapshot(); // vc128(ANR锁病修复)：快照发布（持锁单写者）
+                applyCredPatchIfNeeded(ctx, rootfs); // cred-patch：接管路径也补一刀（幂等，已有标记零成本）
                 return token;
             }
             // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
@@ -554,6 +824,7 @@ public final class EngineManager {
         // ---- r7 裁决①：引擎在位预检（bin.js 缺失=换代漏装依赖，直报人话+自动自愈）----
         guardStatusLine(rootfs); // r7 裁决②：守卫状态一行可见（已装/未装/缺失）
         checkEngineBin(ctx, rootfs, filesDir);
+        applyCredPatchIfNeeded(ctx, rootfs); // cred-patch 20261222：凭据库修复幂等落位（三态 md5 锚定，骨架态自动跳过）
         reapOrphanProots(ctx); // v0.5.6 案3：拉起前清自家 uid 孤儿 proot（3090 撞端口的因）
         BootLogFeed.ok("① 前置清扫完成（" + ((System.currentTimeMillis() - startedAt) / 1000) + "s 内）");
 
@@ -2201,6 +2472,7 @@ public final class EngineManager {
             NpmLedger.write(ctx, target, null);
             EngineLog.append(ctx, "[vc56] 引擎 npm 升级完成 " + target);
             BootLogFeed.ok("[vc56] 引擎 npm 升级完成 " + target + "（版本校验过）");
+            applyCredPatchIfNeeded(ctx, rootfs); // cred-patch 20261222：npm 定版装完即补（幂等，rc.4→修复版）
         } catch (Exception e) {
             // 回滚：备份 rename 回来（原子、秒级）
             BootLogFeed.fail("[vc56] 升级失败，自动回滚: " + e.getMessage());
