@@ -68,10 +68,20 @@ fi
 rm -rf "$BUILD"
 mkdir -p "$BUILD/classes" "$BUILD/gen" "$BUILD/lib-staging"
 
+# ---- 系统 jar 目录探测（2026-12-21 voice-ph2：本 proot /usr/share/java 不存在，
+#       buildtoolchain 正本包里有备料；环境脚本已挂 BTC_HOME 时优先用缓存）----
+SYSJAR="/usr/share/java"
+[ -f "$SYSJAR/xz-1.9.jar" ] || {
+  for _c in "${BTC_HOME:-}/usr/share/java" "/sdcard/1/dsh/tools/buildtoolchain/package/usr/share/java"; do
+    [ -n "$_c" ] && [ -f "$_c/xz-1.9.jar" ] && { SYSJAR="$_c"; break; }
+  done
+}
+echo "[i] 系统 jar 目录: $SYSJAR"
+
 # ---- lib 依赖集齐（apt 三件 + bc 三件；vc42：bc 走 apt /usr/share/java 实位——
 #      /root/.dsh/apk-surgery 是旧世界路径，本 proot 无此目录；对齐 launcher vc41 版）----
-for j in /usr/share/java/xz-1.9.jar /usr/share/java/commons-compress-1.25.0.jar \
-         /usr/share/java/bcprov.jar /usr/share/java/bcpkix.jar /usr/share/java/bcutil.jar \
+for j in "$SYSJAR/xz-1.9.jar" "$SYSJAR/commons-compress-1.25.0.jar" \
+         "$SYSJAR/bcprov.jar" "$SYSJAR/bcpkix.jar" "$SYSJAR/bcutil.jar" \
          "$PROJ/lib/libadb-android-3.1.1.jar" "$PROJ/lib/spake2-android-2.2.1.jar" \
          "$PROJ/lib/conscrypt-android-2.5.2.jar" "$PROJ/lib/androidx-annotation-1.9.1.jar"; do
   [ -f "$j" ] || { echo "[FATAL] 缺依赖 jar：$j" >&2; exit 1; }
@@ -83,16 +93,17 @@ LIBCP="${LIBCP#:}"
 # dx 多输入合流（jar 空格分隔）；xz-1.9 带 META-INF/versions/9/module-info.class dx 不认，
 # 重打包剔除后进 dex。bc 三件用 apk-surgery jdk15to18 变体本就无 module-info。
 XZ_DEX_JAR="$BUILD/lib-staging/xz-1.9-nomodule.jar"
-python3 - "$XZ_DEX_JAR" <<'PYXZ'
+SYSJAR="$SYSJAR" python3 - "$XZ_DEX_JAR" <<'PYXZ'
 import zipfile, sys
-src = zipfile.ZipFile("/usr/share/java/xz-1.9.jar")
+import os
+src = zipfile.ZipFile(os.path.join(os.environ["SYSJAR"], "xz-1.9.jar"))
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as out:
     for n in src.namelist():
         if n.startswith("META-INF/versions/"):
             continue
         out.writestr(n, src.read(n))
 PYXZ
-DX_LIBS="$XZ_DEX_JAR /usr/share/java/commons-compress-1.25.0.jar /usr/share/java/bcprov.jar /usr/share/java/bcpkix.jar /usr/share/java/bcutil.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
+DX_LIBS="$XZ_DEX_JAR $SYSJAR/commons-compress-1.25.0.jar $SYSJAR/bcprov.jar $SYSJAR/bcpkix.jar $SYSJAR/bcutil.jar $PROJ/lib/libadb-android-3.1.1.jar $PROJ/lib/spake2-android-2.2.1.jar $PROJ/lib/conscrypt-android-2.5.2.jar $PROJ/lib/androidx-annotation-1.9.1.jar"
 
 # ---- 0.5 变体一致性校验（防包名改写复发：manifest package vs 源码 package 声明）----
 # v0.2.0-alpha 首装秒崩根因=manifest package 改了但 33 个 .java 的 package 声明还是

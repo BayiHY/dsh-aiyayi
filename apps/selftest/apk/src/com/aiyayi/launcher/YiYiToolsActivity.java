@@ -6,6 +6,7 @@ import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -196,6 +197,19 @@ public class YiYiToolsActivity extends Activity {
         cardC.addView(tvPort3090, vp(0, dp(2), 0, dp(8)));
         cardC.addView(portRow(3091));
         cardC.addView(tvPort3091, vp(0, dp(2), 0, dp(4)));
+
+        // ================= E 免提收音（二期段2 · voice-ph2 2026-12-21）=================
+        // 熄屏常驻收音 FGS：说话 → 能量 VAD 断句 → POST 8737 /asr（三层闸）→ /deliver 投主会话。
+        // 权限：RECORD_AUDIO 是 dangerous，首次开启时系统弹授权。
+        LinearLayout cardE = card(root, "E · 免提收音（熄屏免提语音，二期段2）");
+        cardE.addView(text("开启后常驻收音（通知栏可见），说话自动断句识别并投进主会话。首次开启会弹麦克风授权。需要 8737 ASR 服务在跑（proot 侧）。",
+                12, SUB, Typeface.NORMAL), vp(0, 0, 0, dp(6)));
+        cardE.addView(button("开启免提收音", new View.OnClickListener() {
+            public void onClick(View v) { startVoiceFgs(); }
+        }), vp(0, 0, 0, 0));
+        cardE.addView(button("停止免提收音", new View.OnClickListener() {
+            public void onClick(View v) { stopVoiceFgs(); }
+        }), vp(0, dp(8), 0, dp(4)));
 
         // ================= D shell 沙盒 =================
         LinearLayout cardD = card(root, "D · shell 沙盒（白名单只读命令）");
@@ -683,5 +697,52 @@ public class YiYiToolsActivity extends Activity {
 
     void toast(String s) {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    // ================= E 区·免提收音（二期段2）=================
+    static final int REQ_MIC = 9101;
+
+    /** 开启免提收音：先查 RECORD_AUDIO（dangerous 权限未授先弹系统框），授权后 startForegroundService。 */
+    void startVoiceFgs() {
+        boolean granted;
+        if (Build.VERSION.SDK_INT >= 23) {
+            granted = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } else {
+            granted = true; // minSdk 26，此分支理论不可达
+        }
+        if (!granted) {
+            if (Build.VERSION.SDK_INT >= 23) {
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                toast("等待麦克风授权…");
+            }
+            return;
+        }
+        Intent i = new Intent(this, VoiceFgsService.class);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(i);
+        } else {
+            startService(i);
+        }
+        toast("免提收音已开启（通知栏可见）");
+    }
+
+    void stopVoiceFgs() {
+        Intent i = new Intent(this, VoiceFgsService.class);
+        i.setAction("stop");
+        startService(i);
+        toast("免提收音停止指令已发");
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_MIC) {
+            if (grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                startVoiceFgs(); // 授权后继续走原链
+            } else {
+                toast("麦克风授权被拒，免提收音开不了");
+            }
+        }
     }
 }

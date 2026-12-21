@@ -94,6 +94,17 @@
                 android:value="环境修复/拉起期间的前台服务伞：防止系统冻结启动链"/>
         </service>
 
+        <!-- 二期段2·熄屏免提收音 FGS（voice-ph2 2026-12-21）：原生 AudioRecord 常驻收音，
+             段断句后 HTTP 投 proot 侧 8737（ASR/门禁/投递全在 proot）。壳层零模型依赖。
+             FGS type 沿用 specialUse（microphone type 是 API30+ 才有的，targetSdk 28 用 specialUse 语义
+             声明「用户授权的前台常驻收音」即可）。 -->
+        <service android:name=".VoiceFgsService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|dataSync">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="用户授权的前台常驻收音：免提语音说话即识别，段上送本机 ASR 服务"/>
+        </service>
+
         <!-- 开机恢复（一次性，非周期）：BOOT_COMPLETED + MY_PACKAGE_REPLACED -->
         <receiver android:name=".BootJob$Receiver" android:exported="false">
             <intent-filter>
