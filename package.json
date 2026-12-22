@@ -51,6 +51,7 @@
     "!skills/feishu-setup/scripts/logs",
     "examples",
     "tools/",
+    "!tools/__pycache__",
     "!tools/*.tmp",
     "cordis.patch.yml",
     "icon.svg",
