@@ -5524,11 +5524,13 @@ class LauncherHandler(BaseHTTPRequestHandler):
     server_version = "aiyayi-launcher/" + LAUNCHER_VERSION
 
     # ---- helpers ----
-    def _send_bytes(self, data, ctype, status=200, cache="no-store"):
+    def _send_bytes(self, data, ctype, status=200, cache="no-store", extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", cache)
+        for _hk, _hv in (extra_headers or {}).items():
+            self.send_header(_hk, _hv)
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -5714,6 +5716,15 @@ class LauncherHandler(BaseHTTPRequestHandler):
                 # proot 路线（案6b 根因：--kill-on-exit 退出时连带杀掉 nohup 桥，
                 # 报成功不办事）。返回前实探 /health（≥1s 等就绪），不实探不报成功。
                 self._send_json(api_tts_start())
+            elif path == "/api/asr/start":
+                # 2026-12-22 免提语音懒拉起：GUI 🎤 按钮探活 8737 失败时经此端点
+                # 在 proot 内拉起 asr_server.py（固定命令固定端口，幂等实探）。
+                # CORS：引擎 GUI 页（3090/3092）跨源调本面板，回执带 ACAO 才能读到；
+                # 端点只执行固定命令，无参数无副作用扩大，* 放行可接受（面板本 owner-only）。
+                self._send_bytes(
+                    json.dumps(api_asr_start(), ensure_ascii=False).encode("utf-8"),
+                    "application/json; charset=utf-8", 200, cache="no-store",
+                    extra_headers={"Access-Control-Allow-Origin": "*"})
             elif path == "/api/engine/update":
                 self._send_json(api_engine_update(self._read_body_json()))
             else:
@@ -6046,6 +6057,119 @@ def _tts_bridge_bootstrap():
         print("[aiyayi-launcher] TTS 桥自举：已后台拉起（/health 稍后可用）", flush=True)
     except Exception as _tts_exc:
         print("[aiyayi-launcher] TTS 桥自举失败（不挡启动）: %s" % _tts_exc, flush=True)
+
+
+# ======================================================================
+# 5.11 ASR 服务幂等拉起（2026-12-22 免提语音懒拉起工单）：
+#      POST /api/asr/start —— GUI 🎤按钮探活 8737 失败时经此端点在 proot 内拉起
+#      asr_server.py。8737 与引擎不同生命周期（引擎重启它即死），浏览器上下文无
+#      spawn 能力，而面板 python 常驻 proot 有完整子进程能力——故拉起动作落面板。
+#      安全边界：只拉固定命令（脚本固定路径 + 端口固定 8737），不接参数不接任意命令；
+#      与 TTS 桥端点同口径（本面板 owner-only，无独立 token 栅栏）。
+# ======================================================================
+
+ASR_PORT = 8737
+ASR_SCRIPT = "/sdcard/1/dsh/src/voice-freehands/asr_server.py"
+ASR_CWD = "/sdcard/1/dsh/src/voice-freehands"
+ASR_OUT = "/sdcard/1/dsh/src/voice-freehands/server.stdout"   # 既有日志文件，追加不覆盖
+
+
+def _asr_alive(timeout=1.5):
+    """GET /health 短超时探活：200=已在跑；连接失败/异常=未跑。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % ASR_PORT,
+                                    timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _asr_stale_pids():
+    """守卫在但 /health 不通：扫 /proc 找 asr_server.py 进程（端口占着没服务）。"""
+    pids = []
+    try:
+        for _pid in os.listdir("/proc"):
+            if not _pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % _pid, "rb") as f:
+                    _cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+                if "asr_server.py" in _cmd and "--port" in _cmd:
+                    pids.append(int(_pid))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return pids
+
+
+def api_asr_start():
+    """POST /api/asr/start：幂等拉起 8737 ASR 服务。
+    已活→零动作直接 ok（按钮侧零额外开销的快路径）；没活→后台拉起 + 实探 /health
+    （预热约 2s），实探通过才报 ok；秒死抓日志尾带真话。"""
+    # ① 幂等快路径：/health 200 → 服务已在跑，零动作
+    if _asr_alive():
+        return {"ok": True, "state": "ok", "already": True,
+                "message": "ASR 服务已在运行（8737 /health 200）"}
+    # ② 清 stale：/proc 里有 asr_server.py 进程但 /health 不通（半死占口）→ 杀旧再拉
+    stale = _asr_stale_pids()
+    killed = 0
+    for pid in stale:
+        try:
+            os.kill(pid, 9)
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        time.sleep(0.5)  # 让端口/句柄收口
+    # ③ 拉（常驻面板 proot 内：本 python 即常驻进程，独立会话防面板退出连带）
+    if not os.path.isfile(ASR_SCRIPT):
+        return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
+                "message": "ASR 脚本缺失: " + ASR_SCRIPT}
+    outf = open(ASR_OUT, "a", encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(
+        ["/usr/local/bin/python3", ASR_SCRIPT, "--port", str(ASR_PORT)],
+        cwd=ASR_CWD,
+        stdin=subprocess.DEVNULL,
+        stdout=outf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    outf.close()  # 子进程已 dup 描述符，父侧即关不妨碍其写
+    # 秒死抓现场（import/模型加载崩溃 100ms~2s 内退出）：WNOHANG 收尸，日志尾带进回执
+    crash_tail = ""
+    try:
+        pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        if pid == proc.pid:
+            time.sleep(0.4)
+            try:
+                with open(ASR_OUT, "r", encoding="utf-8", errors="replace") as f:
+                    crash_tail = f.read()[-500:]
+                print("[aiyayi-launcher] ASR 秒死（exit=%s）尾: %s"
+                      % (status, crash_tail[-160:].replace("\n", " | ")), flush=True)
+            except Exception:
+                pass
+    except (ChildProcessError, OSError):
+        pass
+    # ④ 实探（最长 ~6s，预热 2s 足够）：不通=如实报 fail，绝不报成功
+    for i in range(6):
+        if crash_tail:
+            break
+        time.sleep(1.0)
+        if _asr_alive():
+            return {"ok": True, "state": "ok", "already": False, "stale_killed": killed,
+                    "message": "ASR 已拉起并实探通过（8737 /health 200，第 %d 秒）" % (i + 1)}
+    tail = ""
+    try:
+        with open(ASR_OUT, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-300:]
+    except Exception:
+        pass
+    err = crash_tail or tail
+    msg = ("ASR 秒死（启动崩溃，见 err 尾）" if crash_tail
+           else "拉起动作已执行（stale 清理 %d 个）但 6s 实探未通（8737 无 /health 200）" % killed)
+    return {"ok": False, "state": "down", "already": False, "stale_killed": killed,
+            "message": msg, "err": err, "out_tail": tail}
 
 
 # ======================================================================
