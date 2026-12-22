@@ -1813,6 +1813,38 @@ public final class EngineManager {
     }
 
     /**
+     * 2026-12-22：ASR 服务拉起钩子（PanelWatchdog 副盯 8737 判死后调）。
+     * 经一次性 proot 跑 rootfs 内 launcher.py --asr-heal（幂等：/health 通零动作、
+     * 哨兵防抖、脚本存在性检查——全在脚本内）；后台异步不阻塞看门狗线程。
+     * 铺位=GuestSetup.deployLauncher 正位 rootfs/root/workspace/aiyayi-launcher/launcher.py。
+     * @return 是否成功把钩子命令发出去（不保证服务起来；起来与否由看门狗下轮复探）
+     */
+    public static boolean runRootfsAsrHeal(Context ctx) {
+        try {
+            File script = new File(rootfsDir(ctx), "root/workspace/aiyayi-launcher/launcher.py");
+            if (!script.isFile()) return false;
+            final Context ctxF = ctx;
+            final String cmd = "/usr/local/bin/python3 "
+                    + "/root/workspace/aiyayi-launcher/launcher.py --asr-heal";
+            new Thread(new Runnable() { @Override public void run() {
+                try {
+                    ProotResult r = runInProot(ctxF, cmd, 60_000L);
+                    // ASR heal 链打印：幂等命中/拉起结果/秒死日志尾，全部进 EngineLog 可溯。
+                    String tail = (r.output == null ? "" : r.output.replace("\n", " | "));
+                    if (tail.length() > 800) tail = tail.substring(tail.length() - 800);
+                    EngineLog.append(ctxF, "[asr-heal] ASR 拉起钩子 proot rc=" + r.exitCode
+                            + (r.timedOut ? " (timeout)" : "") + " out=" + tail);
+                } catch (Throwable t) {
+                    EngineLog.append(ctxF, "[asr-heal] ASR 拉起钩子异常: " + t.getClass().getSimpleName());
+                }
+            } }, "asr-heal").start();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
      * 在自家 rootfs 的一次性 proot 里执行 shell 命令（阻塞，可超时）。
      * @param timeoutMs 超时毫秒；超时后进程组被销毁（proot --kill-on-exit 收口）
      */

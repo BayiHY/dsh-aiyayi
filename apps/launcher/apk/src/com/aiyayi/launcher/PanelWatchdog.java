@@ -173,6 +173,7 @@ public final class PanelWatchdog {
                         break;
                 }
                 watchTtsBridge(ctx); // vc85 ⑦：每轮顺带副盯 TTS 桥（不抢面板看门主责）
+                watchAsrBridge(ctx); // 2026-12-22：每轮顺带副盯 ASR 8737（引擎重启自动拉回）
                 try { Thread.sleep(INTERVAL_MS); } catch (InterruptedException ie) { return; }
             }
         } }, "panel-watchdog");
@@ -261,6 +262,88 @@ public final class PanelWatchdog {
     static boolean triggerTtsHeal(Context ctx) {
         try {
             return EngineManager.runRootfsTtsHeal(ctx);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    // ---- 2026-12-22：ASR 服务副盯（8737）——引擎重启后 ASR 自动拉回。 ----
+    /** ASR 服务端口（voice-freehands 免提语音，proot 共享网络栈，APP 侧可达）。 */
+    static final int ASR_PORT = 8737;
+    /** ASR 连续失败阈值：30s 周期 × 3 次 ≈ 90s 判死（对齐 TTS 桥口径）。 */
+    static final int ASR_FAIL_THRESHOLD = 3;
+    /** ASR 拉起冷却：60s 内不重复拉（对齐 TTS_HEAL_COOLDOWN_MS，防风暴）。 */
+    static final long ASR_HEAL_COOLDOWN_MS = 60_000L;
+    /** ASR 启动预算：拉起后给 python import + 模型加载的窗口（期间失败不累计）。 */
+    static final long ASR_STARTUP_WINDOW_MS = 30_000L;
+    /** 同因连续拉起无效的告警轮数阈值（对齐 TTS_HEAL_ALARM_ROUNDS）。 */
+    static final int ASR_HEAL_ALARM_ROUNDS = 4;
+    private static volatile int asrFails = 0;
+    private static volatile int asrHealRounds = 0;
+    private static volatile long lastAsrHealAt = 0;
+
+    /** ASR 8737 副盯：每轮跟 watchTtsBridge 同款判定——连续 3 次 /health 失败且已过
+     *  冷却 → 触发 rootfs 拉起钩子（launcher.py --asr-heal 幂等语义）。任何失败只落
+     *  日志，绝不影响面板看门主链。 */
+    static void watchAsrBridge(Context ctx) {
+        boolean alive = probeAsrBridge();
+        if (alive) {
+            if (asrFails >= ASR_FAIL_THRESHOLD) {
+                EngineLog.append(ctx, "[panel-wd] ASR " + ASR_PORT + " 恢复应答（此前连续失败 "
+                        + asrFails + " 次）");
+            }
+            if (asrHealRounds > 0) {
+                EngineLog.append(ctx, "[panel-wd][告警解除] ASR 已恢复（此前 " + asrHealRounds
+                        + " 轮拉起无效）——自动重拉恢复常态");
+            }
+            asrFails = 0;
+            asrHealRounds = 0;
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastAsrHealAt < ASR_STARTUP_WINDOW_MS
+                || now - lastAsrHealAt < ASR_HEAL_COOLDOWN_MS) return;
+        asrFails++;
+        if (asrFails == 1) {
+            EngineLog.append(ctx, "[panel-wd] ASR " + ASR_PORT + " /health 探活失败 #1");
+            return;
+        }
+        if (asrFails < ASR_FAIL_THRESHOLD) return;
+        EngineLog.append(ctx, "[panel-wd] 判定 ASR 死（" + ASR_PORT + " 连续 " + asrFails
+                + " 次失败 × " + (INTERVAL_MS / 1000) + "s）→ 触发 rootfs 拉起钩子"
+                + "（launcher.py --asr-heal：诊断→清 stale→拉→实探）");
+        boolean launched = triggerAsrHeal(ctx);
+        lastAsrHealAt = System.currentTimeMillis();
+        asrFails = 0;
+        asrHealRounds++;
+        EngineLog.append(ctx, "[panel-wd] ASR 拉起钩子触发" + (launched ? "完成（30s 启动窗内"
+                + "失败不累计，下轮复探" : "失败（python/proot 不可用？下轮冷却后再试）"));
+        if (asrHealRounds >= ASR_HEAL_ALARM_ROUNDS) {
+            BootLogFeed.fail("[panel-wd][告警] ASR 连续 " + asrHealRounds
+                    + " 轮拉起无效（8737 仍不通）——停自动重拉转人工。真因看 EngineLog "
+                    + "[asr-heal] 行 out= 尾（脚本/模型加载异常）；修复后恢复本告警自动解除");
+        }
+    }
+
+    /** ASR /health 真实 HTTP 探活（200=活；超时/拒连=死；同 probeTtsBridge 口径）。 */
+    static boolean probeAsrBridge() {
+        try {
+            java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                    new java.net.URL("http://127.0.0.1:" + ASR_PORT + "/health").openConnection();
+            c.setConnectTimeout(HTTP_TIMEOUT_MS);
+            c.setReadTimeout(HTTP_TIMEOUT_MS);
+            int code = c.getResponseCode();
+            c.disconnect();
+            return code == 200;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 触发 rootfs 内 ASR 拉起钩子：一次性 proot 跑 launcher.py --asr-heal（幂等）。 */
+    static boolean triggerAsrHeal(Context ctx) {
+        try {
+            return EngineManager.runRootfsAsrHeal(ctx);
         } catch (Throwable t) {
             return false;
         }

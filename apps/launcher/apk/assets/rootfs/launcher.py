@@ -6060,6 +6060,51 @@ def _tts_bridge_bootstrap():
 
 
 # ======================================================================
+# 5.11b ASR 服务自举（2026-12-22 根治"引擎重启 ASR 就死"工单）：
+#      面板 proot 常驻且独立于引擎生命周期，run() 开头幂等拉起 8737——引擎重启
+#      后 ASR 不再需要人工拉。幂等语义与 _tts_bridge_bootstrap 同款：
+#      /health 通→跳过；ASR_HEAL_SENTINEL 2 分钟内→跳过（防抖）；否则后台拉起。
+#      任何失败只落日志不挡面板启动（复用 api_asr_start 的失败日志口径）。
+# ======================================================================
+
+ASR_HEAL_SENTINEL = "/tmp/.ay-asr-heal-last"
+
+
+def _asr_bootstrap():
+    """幂等拉起 ASR 服务（127.0.0.1:8737）：已活→跳过；哨兵 2 分钟内→跳过（防抖，
+    复用 TTS_BRIDGE_SENTINEL 同款防抖口径）；否则经 api_asr_start 线程后台拉起
+    （start_new_session 脱面板进程树）。任何失败不挡启动。"""
+    try:
+        if _asr_alive():
+            return
+        try:
+            if time.time() - os.stat(ASR_HEAL_SENTINEL).st_mtime < 120:
+                return
+        except OSError:
+            pass
+        if not os.path.isfile(ASR_SCRIPT):
+            print("[aiyayi-launcher] ASR 自举跳过：脚本缺失 %s" % ASR_SCRIPT, flush=True)
+            return
+        with open(ASR_HEAL_SENTINEL, "a"):
+            os.utime(ASR_HEAL_SENTINEL, None)
+        # 后台线程跑 api_asr_start：拉起动作+实探都在子线程，不阻塞面板主链
+        threading.Thread(target=_asr_heal_worker, daemon=True).start()
+        print("[aiyayi-launcher] ASR 自举：已后台拉起（8737 /health 稍后可用）", flush=True)
+    except Exception as _asr_exc:
+        print("[aiyayi-launcher] ASR 自举失败（不挡启动）: %s" % _asr_exc, flush=True)
+
+
+def _asr_heal_worker():
+    """后台拉起 worker：api_asr_start 全链（诊断→清 stale→拉→实探）结果落日志。"""
+    try:
+        r = api_asr_start()
+        print("[aiyayi-launcher] ASR 自举结果: ok=%s already=%s msg=%s"
+              % (r.get("ok"), r.get("already"), r.get("message")), flush=True)
+    except Exception as _w:
+        print("[aiyayi-launcher] ASR 自举 worker 异常（不挡启动）: %s" % _w, flush=True)
+
+
+# ======================================================================
 # 5.11 ASR 服务幂等拉起（2026-12-22 免提语音懒拉起工单）：
 #      POST /api/asr/start —— GUI 🎤按钮探活 8737 失败时经此端点在 proot 内拉起
 #      asr_server.py。8737 与引擎不同生命周期（引擎重启它即死），浏览器上下文无
@@ -6227,6 +6272,7 @@ def api_tts_status():
 
 def run():
     _tts_bridge_bootstrap()
+    _asr_bootstrap()
     os.makedirs(LOGS_DIR, exist_ok=True)
     # vc80：备份正位目录随面板启动创建（此前全文无一处创建 BK_ROOT，备份动作必报
     # "备份正位不可用"）。备份属辅助功能，创建失败不阻断面板启动，记日志留痕。
@@ -6331,6 +6377,17 @@ if __name__ == "__main__":
             _pp.get("pip_rc"), _pp.get("pip_flags"), _pp.get("force_rc"),
             ",".join(_pp.get("recheck_fail") or []) or "-", _pp.get("note") or "-")
         print("[aiyayi-launcher] TTS heal pip报告: " + _pc[:260], flush=True)
+        sys.exit(0)
+    # 2026-12-22 ASR 自愈钩子（APP 侧 PanelWatchdog 副盯 8737 判死后经一次性 proot
+    # 调用：python3 launcher.py --asr-heal）。只跑幂等拉起就退——/health 通则零动作、
+    # 哨兵防抖、脚本存在性检查全在 _asr_bootstrap / api_asr_start 里；不进面板主链。
+    if len(sys.argv) > 1 and sys.argv[1] == "--asr-heal":
+        # 幂等快路径（_asr_alive 命中即 already）或实探拉起，结果落 stdout
+        # （APP 侧钩子把尾 800 字进 EngineLog，实探证据可溯）。
+        _r = api_asr_start()
+        print("[aiyayi-launcher] ASR heal: ok=%s %s" % (_r.get("ok"), _r.get("message")), flush=True)
+        if _r.get("out_tail"):
+            print("[aiyayi-launcher] ASR heal out_tail: " + _r["out_tail"][-200:], flush=True)
         sys.exit(0)
     # APK v0.5.0 钩子：同目录有 launcher-patch.py 就递 globals() 给它（APK 侧可选增强，
     # 如 stop 白名单放宽到本 launcher 拉起过的实例）。补丁缺失/报错都不挡面板启动。
