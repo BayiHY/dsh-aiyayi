@@ -13,3 +13,11 @@ build-mat/
 
 local.properties
 *.bak-*
+# voice-freehands 运行时产物（2026-12-23 源码纳入时补）
+voice-freehands/history/
+voice-freehands/server.log
+voice-freehands/server.stdout
+voice-freehands/*.part
+voice-freehands/*.pyc
+voice-freehands/speaker_refs/
+voice-freehands/speaker-profile.json.bak-*

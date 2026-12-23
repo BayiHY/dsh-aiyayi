@@ -1,0 +1,8 @@
+__pycache__/
+history/
+server.log
+server.stdout
+*.part
+*.pyc
+speaker_refs/
+speaker-profile.json.bak-*
