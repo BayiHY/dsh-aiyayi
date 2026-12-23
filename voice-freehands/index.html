@@ -1,0 +1,1537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>免提语音 · voice-freehands</title>
+<script src="/vendor/ort.min.js"></script>
+<script src="/vendor/vad.bundle.min.js"></script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, "PingFang SC", sans-serif;
+         background: #10141a; color: #dde3ea; min-height: 100vh;
+         display: flex; flex-direction: column; align-items: center; }
+  h1 { font-size: 17px; font-weight: 600; margin: 18px 0 4px; color: #9fb3c8; }
+  .sub { font-size: 12px; color: #5c6b7a; margin-bottom: 14px; }
+  /* 状态圆盘 */
+  #orb { width: 150px; height: 150px; border-radius: 50%; margin: 10px 0 18px;
+         display: flex; flex-direction: column; align-items: center; justify-content: center;
+         background: radial-gradient(circle at 50% 40%, #1c2530, #141a22);
+         border: 2px solid #2c3a49; cursor: pointer; user-select: none;
+         transition: box-shadow .25s, border-color .25s; }
+  #orb .big { font-size: 15px; font-weight: 600; }
+  #orb .small { font-size: 11px; color: #5c6b7a; margin-top: 4px; }
+  #orb.listening { border-color: #3fa66a; animation: pulse 2.2s ease-out infinite; }
+  #orb.speaking { border-color: #e05d5d; box-shadow: 0 0 34px rgba(224,93,93,.35); }
+  #orb.thinking { border-color: #c8a23f; }
+  /* 实时电平计（07:10 二轮真机反馈：静默收音黑箱，加电平/dB/speech 概率可视化） */
+  #meterWrap { width: min(360px, 84vw); margin: 0 0 14px; }
+  #meterBar { height: 10px; border-radius: 5px; background: #1a212b; border: 1px solid #2c3a49; overflow: hidden; }
+  #meterFill { height: 100%; width: 0%; background: linear-gradient(90deg, #3fa66a, #c8a23f 72%, #e05d5d); transition: width .06s linear; }
+  #meterInfo { display: flex; gap: 12px; justify-content: center; font-size: 11px; color: #8fa1b3; margin-top: 5px; font-family: monospace; }
+  #stateLine { text-align: center; font-size: 12px; color: #9fb3c8; margin-top: 6px; font-family: monospace; min-height: 16px; }
+  #stateLine.err { color: #ef8f8f; }
+  #stateLine.ok { color: #6fd39a; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(63,166,106,.25);} 70% { box-shadow: 0 0 0 26px rgba(63,166,106,0);} 100% { box-shadow: 0 0 0 0 rgba(63,166,106,0);} }
+  .row { display: flex; gap: 10px; align-items: center; margin: 2px 0 12px; }
+  button.btn { background: #1c2530; color: #dde3ea; border: 1px solid #2c3a49;
+               border-radius: 9px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
+  button.btn:active { background: #243040; }
+  label.tog { font-size: 12.5px; color: #8fa1b3; display: flex; align-items: center; gap: 5px; }
+  #log { width: min(560px, 92vw); flex: 1; overflow-y: auto; padding-bottom: 30px; }
+  .item { background: #161d26; border: 1px solid #232e3a; border-radius: 11px;
+          padding: 9px 12px; margin: 7px 0; font-size: 14.5px; line-height: 1.5;
+          word-break: break-all; }
+  .item .meta { font-size: 11px; color: #5c6b7a; margin-top: 5px; display: flex; gap: 8px; align-items: center; }
+  .tag { font-size: 10.5px; border-radius: 5px; padding: 1px 6px; }
+  .tag.ok { background: #1d3a2a; color: #6fd39a; }
+  .tag.err { background: #43201f; color: #ef8f8f; }
+  .tag.wait { background: #3a331d; color: #e0c46a; }
+  .tag.mute { background: #262c33; color: #7c8a99; }
+  .retry { font-size: 11px; color: #e0c46a; background: none; border: 1px solid #5c5326;
+           border-radius: 5px; padding: 1px 7px; cursor: pointer; }
+  #toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+           background: #2a1b1b; color: #f3b3b3; border: 1px solid #5c3030; padding: 9px 16px;
+           border-radius: 10px; font-size: 13px; display: none; max-width: 88vw; z-index: 9; }
+  #err { width: min(560px, 92vw); color: #ef8f8f; font-size: 12.5px; margin-bottom: 8px;
+         font-family: monospace; white-space: pre-wrap; display: none; }
+</style>
+</head>
+<body>
+<h1>免提语音</h1>
+<div class="sub" id="sub">初始化…</div>
+<div id="orb">
+  <div class="big" id="orbBig">开始免提</div>
+  <div class="small" id="orbSmall">点按授权麦克风</div>
+</div>
+<div id="meterWrap">
+  <div id="meterBar"><div id="meterFill"></div></div>
+  <div id="meterInfo"><span id="mDb">– dB</span><span id="mProb"></span><span id="mFps"></span><span id="mThr"></span><span id="mMode"></span></div>
+  <div id="stateLine">待机</div>
+</div>
+<div class="row">
+  <label class="tog"><input type="checkbox" id="autoDeliver">转写后自动投进主会话（刷新保留）</label>
+  <button class="btn" id="btnModelDir">模型目录</button>
+  <button class="btn" id="btnTest">投测试句</button>
+  <button class="btn" id="btnEnroll">声纹管理</button>
+  <button class="btn" id="btnGate">专注模式</button>
+  <label class="tog"><input type="checkbox" id="bargeinChk">插话模式（说完立刻打断当前回复，不等排队）</label>
+</div>
+
+<!-- 模型目录面板（2026-12-23 定案：两级候选=设置目录(自定义)/默认工作区目录(models/)；已装目录不在候选链，只做状态行） -->
+<div id="modelDirPage" style="display:none; width:min(560px,94vw); margin:10px 0 30px;">
+  <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+    <strong style="color:#9fb3c8;">模型目录</strong>
+    <button class="btn" id="mdClose" style="margin-left:auto;">返回语音</button>
+  </div>
+  <div style="font-size:12px; color:#8fa1b3; margin:6px 0; line-height:1.6;">当前生效目录：<strong id="mdActive" style="color:#e8eef4;">–</strong> · 齐装 <strong id="mdReady" style="color:#e8eef4;">–</strong></div>
+  <div style="font-size:11px; color:#8fa1b3; margin:4px 0 10px; line-height:1.6;" id="mdMissing"></div>
+  <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+    <button class="btn" id="mdPick" style="flex:none;">📁 选择手机目录</button>
+    <input id="mdCustom" placeholder="高级：手输绝对路径" style="flex:1; min-width:200px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:8px; font-size:13px;">
+    <button class="btn" id="mdUseCustom">用此目录</button>
+    <button class="btn" id="mdUseDefault">用默认目录</button>
+    <button class="btn" id="mdDownload" style="display:none;">下载缺失件</button>
+  </div>
+  <div id="mdBrowser" style="display:none; margin-top:10px; border:1px solid #2c3a49; border-radius:8px; padding:10px; background:#0b0f14;">
+    <div style="font-size:12px; color:#8fa1b3; margin-bottom:8px; word-break:break-all;">当前位置：<strong id="mdBrowPath" style="color:#e8eef4;">/sdcard</strong></div>
+    <div id="mdBrowList" style="max-height:260px; overflow-y:auto; display:flex; flex-direction:column; gap:2px;"></div>
+    <div style="display:flex; gap:8px; margin-top:10px;">
+      <button class="btn" id="mdBrowUp">上一级</button>
+      <button class="btn" id="mdBrowSelect" style="margin-left:auto;">✓ 选定当前目录</button>
+      <button class="btn" id="mdBrowClose">关闭</button>
+    </div>
+  </div>
+  <div style="font-size:11px; color:#8fa1b3; margin-top:8px; line-height:1.6;">切换前会校验八件模型齐装，不齐拒绝并提示缺几件。默认目录=工作区根下 models/（服务端自动推，PC 侧自动落对应位）。改完服务自动重启生效。</div>
+</div>
+
+<div id="speakerPage" style="display:none; width:min(560px,94vw); margin:10px 0 30px;">
+  <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+    <strong style="color:#9fb3c8;">声纹管理</strong>
+    <button class="btn" id="spClose" style="margin-left:auto;">返回语音</button>
+    <span id="spState" class="tag wait"></span>
+    <div id="gateTip" style="font-size:11px; color:#8fa1b3; margin-top:5px;"></div>
+  </div>
+  <div class="item" id="thrPanel">
+    <strong>门禁阈值</strong>
+    <div style="display:flex; gap:10px; align-items:center; margin-top:6px; flex-wrap:wrap;">
+      <input type="range" id="thrSlider" min="0.45" max="0.80" step="0.01" style="flex:1; min-width:160px;">
+      <input type="number" id="thrNum" min="0.45" max="0.80" step="0.01" style="width:76px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:6px 8px; font-size:13px;">
+      <button class="btn" id="thrApply" style="font-size:12px;">应用</button>
+    </div>
+    <div style="font-size:12px; color:#8fa1b3; margin-top:5px;">当前生效阈值 <strong id="thrCur" style="color:#e8eef4;">–</strong>（来自服务端）· 范围 0.45–0.80</div>
+    <div style="font-size:11px; color:#8fa1b3; margin-top:3px; line-height:1.5;">分数越高越严（可能拦掉自己压低的声音），越低越松（可能放进别人）。改完即时生效，不用重启。</div>
+    <div style="display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap;">
+      <strong style="color:#9fb3c8;">防静音线</strong>
+      <input type="range" id="egSlider" min="2" max="15" step="0.5" style="flex:1; min-width:120px;">
+      <input type="number" id="egNum" min="2" max="15" step="0.5" style="width:78px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:6px 8px; font-size:13px;">
+      <span style="font-size:11px; color:#8fa1b3;">dB（比背景高多少）</span>
+    </div>
+    <div style="font-size:11px; color:#8fa1b3; margin-top:3px; line-height:1.5;">比背景噪声高出 N dB 才判定为有内容（12:06 信噪比口径）。默认 6。实际判定线 = 当前噪声底 <strong id="nfDb" style="color:#e8eef4;">–</strong>dB + <strong id="nfN" style="color:#e8eef4;">–</strong>dB = <strong id="nfLine" style="color:#e8a0a0;">–</strong>dB，随环境动态调整。</div>
+    <div style="font-size:12px; color:#9fb3c8; margin-top:6px;">静音段已拦 <strong id="energyBlockedCount" style="color:#e8a0a0;">0</strong> 段（本页累计）· 朗读中检测段 <strong id="ttsLoopCount" style="color:#e8a0a0;">0</strong>（回录嫌疑）</div>
+    <div style="font-size:12px; color:#9fb3c8; margin-top:8px;">最近 5 条门禁分数（新的在上）</div>
+    <div id="spRecent" style="font-size:12px; color:#a9b9c9; margin-top:3px;"></div>
+  </div>
+  <div class="item">
+    <strong>注册（现场录）</strong>
+    <div style="display:flex; gap:8px; margin-top:6px; flex-wrap:wrap;">
+      <input id="spLabel" placeholder="样本标签（如 正常/压嗓）" style="flex:1; min-width:140px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:7px 10px; font-size:13px;">
+      <button class="btn" id="spRec">录 5 秒添加样本</button>
+    </div>
+    <div style="font-size:11px; color:#8fa1b3; margin-top:4px;">样本进 <span id="spRecWho">主人</span>（关注）。先授权麦克风。</div>
+    <div style="font-size:11px; color:#c9a76a; margin-top:4px; line-height:1.5;">注册要求：<strong>完整说一句话（≥5 秒、语速自然）</strong>。短词（Yeah./The. 这类）和环境音会污染声纹向量，导致门禁误放。</div>
+  </div>
+  <div class="item"><strong>说话人</strong> <button class="btn" id="spAddSp" style="font-size:11px;">+ 新说话人</button><div id="spSpeakers"></div></div>
+  <div class="item"><strong>历史样本审阅</strong>
+    <div style="font-size:11px; color:#8fa1b3;">滚动池最多 50 段/24h；候选池不滚动。归档=提向量+删原始音频。</div>
+    <div id="spHistory"></div>
+    <button class="btn" id="spClearHist" style="font-size:11px;">清空全部历史</button>
+  </div>
+  <div class="item">
+    <strong>排障选项</strong>
+    <div style="font-size:11px; color:#8fa1b3; margin-top:4px;">silero 判定异常时的手动兜底，正常情况不用碰。20s 自动兜底始终静默值守。</div>
+    <div style="margin-top:6px;"><button class="btn" id="btnMode">模式: silero</button></div>
+  </div>
+</div>
+
+<div id="err"></div>
+<div id="log"></div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const sub = $("sub"), orb = $("orb"), orbBig = $("orbBig"), orbSmall = $("orbSmall");
+const logBox = $("log"), toast = $("toast"), errBox = $("err");
+
+let myvad = null;        // silero VAD 实例（AudioNodeVAD）
+let micStream = null;    // getUserMedia 流（silero 共享 ctx 用）
+let sharedCtx = null;    // 共享 AudioContext（电平计 + VAD 同一条）
+let running = false;     // 免提开
+let speaking = false;    // 正在说话
+let pending = 0;         // 在途请求数（asr+deliver）
+let seq = 0;
+
+// ---------- 判定在增益之前（12:03 李浩定案）+ 段级 AGC（11:52 削波修复）----------
+// 诊断（11:52）：11:42-11:44 对话窗口 16 段峰值全部 0.0 dBFS（×6 固定增益顶爆，削波）——
+// 07:44 为躺床 -53dB 加的 ×6 在正常音量下过度放大。
+// 架构（12:03 定案，核心原则=**判定在增益前，阈值语义不随增益漂移**）：
+//   ①信号链：raw → silero（判人声）/ 防静音线（判段够不够响）/ 电平计 / 噪声底估计，全部吃原始信号
+//   ②AGC 只做"把已判为人声的段调到舒适音量"：段级数字增益（不实时改播放链，避免破坏 silero 判定）
+//   ③防静音线=**相对噪声底**判定：段 RMS 比当前噪声底高 ≥ energyGateDb（相对 dB，默认 8），
+//     不再用绝对 -48dBFS——无论环境多吵/多静，语义都是"比背景高 N dB"，拦/不拦看得懂
+//   ④目标：段峰值经增益后落在 [-24, -6] dBFS 窗口（上限防削波硬红线）
+let noiseFloorRawDb = -60;    // 原始麦噪声底估计（dB，非语音帧 EMA，α=0.05）
+let lastPeakRawDb = -60;      // 最近一帧 raw 峰值（显示用）
+let lastAgcGain = 1;          // 最近一次段级增益（显示用）
+let energyGateDb = 6;         // 防静音线：段 RMS 高出噪声底的相对 dB（默认 6，UI 可调 2~15，12:06 定案）
+let energyBlocked = 0;        // 被防静音线拦掉的段计数
+function agcUpdateFrame(rawPeakLinear, isSpeechFrame) {
+  const db = 20 * Math.log10(Math.max(rawPeakLinear, 1e-9));
+  lastPeakRawDb = db;
+  if (!isSpeechFrame) noiseFloorRawDb = noiseFloorRawDb * 0.95 + db * 0.05;  // 只用非语音帧学噪声底
+}
+// 段级增益：把段峰值(raw 口径)调到 [-24, -6] dBFS，clamp [0.2, 6]
+// ★段间平滑（12:31 反馈单）：相邻段增益指数平滑，每段最多 ±20%，避免段与段之间音量跳变
+let _agcPrevGain = null;      // 上一段增益（null=首段直接取目标）
+function agcGainForSegment(segPeakRawDb) {
+  let gHi = Math.pow(10, (-6 - segPeakRawDb) / 20);    // 防削波硬上限
+  let gLo = Math.pow(10, (-24 - segPeakRawDb) / 20);   // 保底进 silero/ASR 舒适区
+  let g = Math.min(Math.max(gLo, Math.min(gHi, 6)), 6);
+  g = Math.min(6, Math.max(0.2, g));
+  // 段间平滑：相对上一段最多 ±20%（指数逼近，首段除外）
+  if (_agcPrevGain !== null) {
+    const lo = _agcPrevGain * 0.8, hi = _agcPrevGain * 1.2;
+    g = Math.min(hi, Math.max(lo, g));
+  }
+  _agcPrevGain = g;
+  lastAgcGain = g;
+  return g;
+}
+function rmsPeakDb(f32) {
+  let peak = 0;
+  for (let i = 0; i < f32.length; i++) { const a = Math.abs(f32[i]); if (a > peak) peak = a; }
+  return 20 * Math.log10(peak || 1e-9);
+}
+// 防静音线（相对噪声底，12:03 定案）：段峰值相对噪声底 < energyGateDb → 静音垃圾，零痕迹丢弃
+function energyGateCheck(audioF32) {
+  const db = rmsPeakDb(audioF32);                    // 已是 raw 口径（判定在增益前）
+  const snr = db - noiseFloorRawDb;                  // 相对背景高出多少 dB
+  const need = Number(energyGateDb);
+  if (snr < need) {
+    energyBlocked++;
+    const el = $("energyBlockedCount");
+    if (el) el.textContent = energyBlocked;
+    setState2("静音段丢弃（比背景高 " + snr.toFixed(1) + "dB < " + need + "dB，已拦 " + energyBlocked + " 段）", "err");
+    showToast("静音垃圾拦掉：段比背景高 " + snr.toFixed(1) + "dB（需 ≥" + need + "dB）", 2600);
+    return false;
+  }
+  return true;
+}
+function loadEnergyGate() {
+  // 12:06 键兼容：旧键存的是绝对 dB（-55~-40），新语义是信噪比余量 N（2~15）——
+  // 旧值全部落在新范围外，判据自动挡住回默认 6，不会把 -48 误读成 N
+  const s = loadSettings();
+  if (typeof s.energyGateDb === "number" && s.energyGateDb >= 2 && s.energyGateDb <= 15) {
+    energyGateDb = s.energyGateDb;
+  }
+}
+// 管理页能量线控件（信噪比余量 N dB，12:06 口径；滑块 2~15 step 0.5）
+function initEnergyGateUi() {
+  const sl = $("egSlider"), nm = $("egNum");
+  if (!sl || !nm) return;
+  loadEnergyGate();
+  sl.min = 2; sl.max = 15; sl.step = 0.5; nm.min = 2; nm.max = 15; nm.step = 0.5;
+  sl.value = energyGateDb; nm.value = energyGateDb;
+  sl.oninput = () => { nm.value = sl.value; };
+  nm.oninput = () => { sl.value = nm.value; };
+  const commit = (v) => {
+    const t = parseFloat(v);
+    if (isNaN(t) || t < 2 || t > 15) return;
+    energyGateDb = t;
+    const s = loadSettings(); s.energyGateDb = t; saveSettings(s);
+    showToast("防静音线已调至 噪声底+" + t + "dB", 2200);
+    updateNoiseFloorDisplay();
+  };
+  sl.onchange = () => commit(sl.value);
+  nm.onchange = () => commit(nm.value);
+  updateNoiseFloorDisplay();
+}
+// 页面展示噪声底与当前判定线（12:03 李浩要看得懂为什么拦/不拦）
+function updateNoiseFloorDisplay() {
+  const a = $("nfDb"), b = $("nfLine"), c = $("nfN");
+  if (a) a.textContent = noiseFloorRawDb.toFixed(1);
+  if (c) c.textContent = Number(energyGateDb).toFixed(1);
+  if (b) b.textContent = (noiseFloorRawDb + Number(energyGateDb)).toFixed(1);
+}
+
+// ---------- 半双工防回环（12:44 蓝牙耳机回录单）----------
+// 根因：蓝牙 HFP 链路 AEC 失效/降级，TTS 朗读声从耳机扬声器漏进耳麦被回录——
+// 回录人声会过 silero→TenVAD→（交流模式）转写→投递 = 自问自答回环，还污染噪声底估计。
+// 信号源（查证）：3092 页面 TTS 客户端（dsh-aiyayi/lib/client.js）播放状态只在 3092 页面内，
+// 无对外广播——插件侧播放起止时 POST /tts-state 到本服务（同机跨端口，CORS 已放行），
+// 本页面轮询 GET /tts-state；30s 无心跳视为结束（服务端判定）。
+let ttsSpeaking = false;       // 当前是否朗读中
+let ttsPausedCapture = false;  // 朗读中已暂停采集
+let ttsLoopCount = 0;          // 朗读中检测到的段计数（第三层诊断）
+let ttsPollTimer = 0;
+async function pollTtsState() {
+  try {
+    const r = await fetch("/tts-state", { cache: "no-store" });
+    const j = await r.json();
+    const stale = (Date.now() / 1000) - (j.ts || 0) > 30;  // 30s 无心跳=已结束
+    const speaking = !!(j.speaking && !stale);
+    if (speaking !== ttsSpeaking) {
+      ttsSpeaking = speaking;
+      applyTtsHalfDuplex();
+    }
+  } catch (_) { /* 服务不可达不动采集 */ }
+}
+function applyTtsHalfDuplex() {
+  const track = micStream && micStream.getAudioTracks()[0];
+  if (ttsSpeaking && !ttsPausedCapture) {
+    ttsPausedCapture = true;
+    if (track) track.enabled = false;          // 硬静默：track 级断流（比 gain=0 彻底）
+    setState2("🔊 朗读中，收音暂停（防回录）", "warn");
+    if (myvad) { try { myvad.pause(); } catch (_) {} }   // VAD 一并停，防误断句
+  } else if (!ttsSpeaking && ttsPausedCapture) {
+    ttsPausedCapture = false;
+    if (track) track.enabled = true;
+    setState2("收音恢复", "");
+    if (myvad) { try { myvad.start(); } catch (_) {} }
+  }
+}
+function startTtsPoll() {
+  clearInterval(ttsPollTimer);
+  pollTtsState();
+  ttsPollTimer = setInterval(pollTtsState, 1000);   // 1s 轮询
+}
+function stopTtsPoll() {
+  if (ttsPollTimer) { clearInterval(ttsPollTimer); ttsPollTimer = 0; }
+  // 兜底：轮询停时若还在暂停态，恢复采集
+  if (ttsPausedCapture) { ttsPausedCapture = false; ttsSpeaking = false;
+    const track = micStream && micStream.getAudioTracks()[0];
+    if (track) track.enabled = true;
+    if (myvad) { try { myvad.start(); } catch (_) {} }
+  }
+}
+// 第三层诊断：朗读中收到的段（转写回调入口打点，回环证据）
+function ttsLoopMark() {
+  if (ttsSpeaking || ttsPausedCapture) {
+    ttsLoopCount++;
+    const el = $("ttsLoopCount");
+    if (el) el.textContent = ttsLoopCount;
+    console.warn("TTS-LOOP 段（回录嫌疑）:", ttsLoopCount);
+    return true;
+  }
+  return false;
+}
+
+function setState(cls, big, small) {
+  orb.className = cls; orbBig.textContent = big; orbSmall.textContent = small;
+}
+function showToast(msg, ms = 3200) {
+  toast.textContent = msg; toast.style.display = "block";
+  clearTimeout(showToast._t); showToast._t = setTimeout(() => toast.style.display = "none", ms);
+}
+// 状态机行：全链每环可见（07:16 五件套②）
+const stateLine = $("stateLine");
+function setState2(txt, cls) {
+  stateLine.textContent = txt;
+  stateLine.className = cls || "";
+}
+function showErr(msg) {
+  if (!msg) { errBox.style.display = "none"; return; }
+  errBox.style.display = "block"; errBox.textContent = msg;
+}
+function fmtClock() {
+  const d = new Date();
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") + ":" + String(d.getSeconds()).padStart(2, "0");
+}
+
+// ---------- 音频工具：线性插值重采样到 16k + WAV 编码 ----------
+function resampleTo16k(f32, srcRate) {
+  if (srcRate === 16000) return f32;
+  const nOut = Math.round(f32.length * 16000 / srcRate);
+  const out = new Float32Array(nOut);
+  const ratio = f32.length / nOut;
+  for (let i = 0; i < nOut; i++) {
+    const x = i * ratio;
+    const i0 = Math.floor(x), i1 = Math.min(i0 + 1, f32.length - 1);
+    out[i] = f32[i0] + (f32[i1] - f32[i0]) * (x - i0);
+  }
+  return out;
+}
+function encodeWav(f32, rate) {
+  const n = f32.length, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const wr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  wr(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); wr(8, "WAVE");
+  wr(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  wr(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+// ---------- 转写 + 投递 ----------
+
+// ---------- 吐段裁剪（2026-12-23 双层 VAD 架构：头尾静音切干净再 POST/落盘）----------
+// 起点=首个能量>阈值采样-0.2s 垫；终点=最后有效采样+0.3s 垫（防切字垫沿用 energyGateCheck 同族保守值）。
+// 返回 {audio, startSec, endSec}（裁剪后的相对切点，供波形/元数据）。
+function trimSegmentSilence(audioF32, srcRate) {
+  const TH = 500; // 线性 500/32768 ≈ -36dBFS，实测静音段 rms≈4-14、语音段 696-995，阈值富余
+  let first = -1, last = -1;
+  for (let i = 0; i < audioF32.length; i++) {
+    if (Math.abs(audioF32[i]) * 32768 > TH) { first = i; break; }
+  }
+  if (first === -1) return null; // 全静音段（理论被 energyGateCheck 拦，双保险）
+  for (let i = audioF32.length - 1; i >= 0; i--) {
+    if (Math.abs(audioF32[i]) * 32768 > TH) { last = i; break; }
+  }
+  // 自适应垫（李浩 10:03 观察短句垫占比高）：垫=min(固定值, 段长×比例)——
+  // 长段维持 0.2/0.3s 防切字，短段（<3s 人声）缩到 0.1/0.15s 降听感占比。
+  // 体检实证（100250-020）：垫内 RMS 9-121 全 << 500 阈值=纯静音，缩垫安全。
+  const speechLen = last - first;
+  const padHead = Math.min(speechLen * 0.05, srcRate * 0.2, first);
+  const padTail = Math.min(speechLen * 0.05, srcRate * 0.3, audioF32.length - 1 - last);
+  const padStart = Math.floor(padHead);
+  const padEnd = Math.floor(padTail);
+  const s = first - padStart, e = last + padEnd;
+  return { audio: audioF32.slice(s, e + 1), startSec: +(s / srcRate).toFixed(2), endSec: +((e + 1) / srcRate).toFixed(2) };
+}
+
+async function transcribe(audioF32, srcRate) {
+  const id = ++seq;
+  const durSec = audioF32.length / srcRate;
+  if (durSec < 1.2) { // 误触发治理①（07:54）：0.5→1.2s，真实说话起步 1s+，噪音尖峰 0.3-0.8s
+    setState2("未成句丢弃（" + durSec.toFixed(2) + "s < 1.2s）", "err");
+    showToast("未成句丢弃（" + durSec.toFixed(2) + "s）", 2200);
+    return;
+  }
+  setState2("断句完成 " + durSec.toFixed(1) + "s → 转写中…");
+  ttsLoopMark();   // 第三层诊断：朗读中收到的段计数（12:44 回环单）
+  const wav = encodeWav(resampleTo16k(audioF32, srcRate), 16000);
+  const item = addItem(id, "…", fmtClock(), "识别中", "wait");
+  pending++;
+  updateOrb();
+  try {
+    const hdrs = {};
+    if ($("bargeinChk") && $("bargeinChk").checked) hdrs["X-Voice-Wake"] = "1";
+    if (lastTrim && srcRate === 16000) {
+      hdrs["X-VAD-Start"] = String(lastTrim.startSec);
+      hdrs["X-VAD-End"] = String(lastTrim.endSec);
+    }
+    const r = await fetch("/asr", { method: "POST", body: wav, headers: hdrs });
+    const j = await r.json();
+    if (!r.ok) {
+      // 09:18 分型文案：门禁 403 场景化提示，别怼技术码
+      if (r.status === 403 && j.rejected === "tenvad") {
+        // 11:26 TenVAD 段结构复核（第二道人声检测器）：结构不完整/短伪段，零痕迹
+        item.querySelector(".txt").textContent = ""; // 中间态禁止：被拒段不显示任何转写/占位符
+        setTag(item, "err", "段结构复核未过");
+        setState2("这段语音结构不完整（可能断在中间/过短），已丢弃", "err");
+        return;
+      }
+      if (r.status === 403 && j.rejected === "voice") {
+        const hintMsg = j.hint === "deny_list"
+          ? "这个声音在禁言名单里"
+          : j.hint === "no_profile"
+            ? "声纹库里还没有登记，先去【声纹管理】注册吧"
+            : "这句听着不像你~ 可能是环境音或我没认出你的声线。若是你说的，去【声纹管理】多录几条样本，或把阈值调低";
+        const scoreTxt = (j.score !== undefined && j.score !== null) ? "（score=" + j.score + "）" : "";
+        item.querySelector(".txt").textContent = ""; // 中间态禁止：被拒段不显示任何转写/占位符
+        setTag(item, "err", "门禁拦截" + scoreTxt);
+        setState2(hintMsg + scoreTxt, "err");
+        showToast(hintMsg, 5200);
+        return;
+      }
+      if (r.status === 500) throw new Error("转写服务打了个盹，稍后再试");
+      throw new Error(j.error || ("HTTP " + r.status));
+    }
+    const text = (j.text || "").trim();
+    const speaker = j.speaker || "";
+    item.querySelector(".txt").textContent = (speaker ? "[" + speaker + "] " : "") + (text || "（未识别出内容）");
+    const meta = item.querySelector(".meta");
+    meta.dataset.text = text;
+    meta.dataset.speaker = speaker;
+    meta.querySelector(".asr").textContent = "ASR " + j.ms + "ms" +
+      (j.gateScore !== undefined ? " · 门禁 " + j.gateScore : "");
+    // 误触发治理②（07:54）：纯标点/≤1 个汉字的段直接丢弃不上墙不投递（单字幻觉如「我。」死在这）
+    const hanzi = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+    const stripped = text.replace(/[\s\p{P}\p{S}]/gu, "");
+    // 08:04 过渡刀：中英混拼短串（如「So很楚.」）=SenseVoice 非语音输入的 token 汤，丢弃
+    const latin = (text.match(/[A-Za-z]/g) || []).length;
+    if (hanzi <= 1 && stripped.length <= 1) {
+      setTag(item, "err", "内容过短丢弃");
+      setState2("内容过短丢弃（" + text.slice(0, 12) + "）", "err");
+      showToast("内容过短丢弃: " + text.slice(0, 12), 2200);
+      return;
+    }
+    if (latin >= 1 && hanzi <= 2 && text.length <= 8) {
+      setTag(item, "err", "疑似噪音丢弃");
+      setState2("疑似噪音丢弃（中英混拼: " + text.slice(0, 12) + "）", "err");
+      showToast("疑似噪音丢弃: " + text.slice(0, 12), 2200);
+      return;
+    }
+    setState2("出字: " + (text ? text.slice(0, 24) : "（空）"), text ? "ok" : "err");
+    if (!text) { setTag(item, "wait", "空结果"); return; }
+    // 08:08 加急止血：幻觉污染会话成本高于手敲一次——默认手动确认投递
+    // （autoDeliver 勾选框仍在，勾上=自动；默认不勾等声纹门禁验收后恢复自动）
+    if ($("autoDeliver").checked) { await doDeliver(item, text, meta.dataset.speaker); return; }
+    setTag(item, "wait", "待确认");
+    const btn = document.createElement("button");
+    btn.className = "retry"; btn.textContent = "发送";
+    btn.onclick = () => { btn.remove(); doDeliver(item, text, meta.dataset.speaker); };
+    const skip = document.createElement("button");
+    skip.className = "retry"; skip.textContent = "丢弃";
+    skip.onclick = () => { setTag(item, "mute", "已丢弃"); btn.remove(); skip.remove(); };
+    const meta2 = item.querySelector(".meta");
+    meta2.appendChild(btn); meta2.appendChild(skip);
+    showToast("出字待确认：点「发送」投递 / 「丢弃」放弃", 3600);
+  } catch (e) {
+    let msg = e.message || String(e);
+    if (e.name === "TypeError" || /fetch|network/i.test(msg)) msg = "ASR 服务离线，检查服务是否在跑";
+    if (/abort|timeout|timed?\s?out/i.test(msg)) msg = "这句转写超时了，再说一次试试";
+    setTag(item, "err", "转写失败: " + msg);
+    setState2("转写失败: " + msg, "err");
+    showToast("转写失败: " + msg);
+  } finally {
+    pending--; updateOrb();
+  }
+}
+
+async function doDeliver(item, text, speaker) {
+  setTag(item, "wait", "投递中…");
+  setState2("投递中: " + text.slice(0, 18) + "…");
+  try {
+    const r = await fetch("/deliver", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(speaker ? { text, speaker } : { text })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    setTag(item, "ok", "已投递 ✓");
+    setState2("已投递 ✓ " + text.slice(0, 16), "ok");
+  } catch (e) {
+    showToast("投递失败: " + e.message);
+    const meta2 = item.querySelector(".meta");
+    if (meta2) {
+      const btn = document.createElement("button");
+      btn.className = "retry"; btn.textContent = "重试";
+      btn.onclick = () => { btn.remove(); doDeliver(item, text, meta2.dataset.speaker); };
+      meta2.appendChild(btn);
+    }
+  }
+}
+
+function addItem(id, txt, clock, tagTxt, tagCls) {
+  const d = document.createElement("div");
+  d.className = "item";
+  d.innerHTML = '<div class="txt"></div><div class="meta"><span>' + clock +
+    '</span><span class="asr"></span><span class="tag"></span></div>';
+  d.querySelector(".txt").textContent = txt;
+  const tag = d.querySelector(".tag");
+  tag.className = "tag " + tagCls; tag.textContent = tagTxt;
+  d.dataset.id = id;
+  logBox.prepend(d);
+  return d;
+}
+function setTag(item, cls, txt) {
+  const tag = item.querySelector(".tag");
+  tag.className = "tag " + cls; tag.textContent = txt;
+}
+function updateOrb() {
+  if (!running) return;
+  if (speaking) setState("speaking", "说话中…", "松口自动断句发送");
+  else if (pending > 0) setState("thinking", "处理中…", pending + " 项在途");
+  else setState("listening", "免提中", "随时开口 · 说完自动发送");
+}
+
+// ---------- 实时电平计（共享 ctx 上的 AnalyserNode）----------
+const meterFill = $("meterFill"), mDb = $("mDb"), mProb = $("mProb"), mFps = $("mFps"), mThr = $("mThr"), mMode = $("mMode");
+let analyser = null, meterRAF = 0;
+const MIN_DB = -70, MAX_DB = -10;
+function startMeter() {
+  stopMeter();
+  if (!sharedCtx || !analyser) return;
+  const buf = new Float32Array(analyser.fftSize);
+  const tick = () => {
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    const db = rms > 1e-6 ? Math.max(MIN_DB, Math.min(MAX_DB, 20 * Math.log10(rms))) : MIN_DB;
+    const pct = Math.max(0, Math.min(100, (db - MIN_DB) / (MAX_DB - MIN_DB) * 100));
+    meterFill.style.width = pct.toFixed(1) + "%";
+    mDb.textContent = db <= MIN_DB ? "< -70 dB" : db.toFixed(0) + " dB";
+    if (db > dbPeakHold) { dbPeakHold = db; peakAt = Date.now(); }
+    mThr.textContent = mThr.textContent; // 阈值行不动
+    meterRAF = requestAnimationFrame(tick);
+  };
+  tick();
+}
+function stopMeter() {
+  cancelAnimationFrame(meterRAF);
+  meterRAF = 0;
+  meterFill.style.width = "0%";
+  mDb.textContent = "– dB"; mProb.textContent = ""; mThr.textContent = ""; mMode.textContent = "";
+}
+function showProb(p) { // 每帧喂入；两位小数恒显（0.03 也显），07:26 仪器轮
+  if (p !== undefined && p !== null) {
+    lastProb = p;
+    mProb.textContent = "speech " + Number(p).toFixed(2) + peakText();
+    if (p > probPeakHold) { probPeakHold = p; peakAt = Date.now(); }
+  }
+}
+let lastProb = 0, forceTimer = 0, frameCount = 0, fpsTimer = 0, aliveTimer = 0, agcTimer = 0;
+let startDebounce = null; // 防抖状态：{frames, timer}
+let lastTrim = null; // 最近段裁剪切点 {startSec, endSec}
+// 09:51 UI 卫生规则：幻觉/噪音段不出现在任何用户可见 UI，只留 server.log 运维日志。
+// 旧设计（localStorage 噪音样本集 vf-noise-samples）已废弃——页面加载时清一次旧键。
+(function purgeNoiseSamples() {
+  try { localStorage.removeItem("vf-noise-samples"); } catch (_) {}
+})();
+let probPeakHold = 0, dbPeakHold = MIN_DB, peakAt = 0; // 峰值保持 5s（07:44 仪器件）
+function notePeak() {
+  const now = Date.now();
+  if (now - peakAt > 5000) { probPeakHold = 0; dbPeakHold = MIN_DB; }
+  peakAt = now;
+}
+function peakText() {
+  const now = Date.now();
+  if (now - peakAt > 5000) return "";
+  return " 峰5s:" + dbPeakHold.toFixed(0) + "dB/p" + probPeakHold.toFixed(2);
+}
+function startFps() { // 帧率计：1s 窗口刷新（≈0=worklet 链断；>0 且 prob 恒 0=模型病）
+  stopFps();
+  frameCount = 0;
+  fpsTimer = setInterval(() => {
+    mFps.textContent = frameCount + " 帧/秒";
+    frameCount = 0;
+  }, 1000);
+}
+function stopFps() {
+  if (fpsTimer) clearInterval(fpsTimer);
+  fpsTimer = 0; frameCount = 0; mFps.textContent = "";
+}
+// vad-web 0.0.19 无 onError（bundle 0 命中）——异常捕获三件套兜住：
+// 未处理 rejection / window.onerror / console.error 里带 [VAD] 前缀的（vad-web 报错全走 console 且带前缀）
+window.addEventListener("unhandledrejection", (e) => {
+  const m = (e.reason && e.reason.message) || String(e.reason);
+  setState2("异步错误: " + m.slice(0, 90), "err");
+});
+window.onerror = (msg) => { setState2("页错误: " + String(msg).slice(0, 90), "err"); };
+(function () {
+  const orig = console.error;
+  console.error = function (...a) {
+    const s = a.map(x => (x && x.message) ? x.message : String(x)).join(" ");
+    if (s.indexOf("[VAD]") !== -1) setState2("VAD 错误: " + s.slice(0, 90), "err");
+    orig.apply(console, a);
+  };
+})();
+
+
+// ---------- 设置持久化+免提意图恢复（09:58 体验优化单）----------
+const VFS_KEY = "vf-settings";
+const VFINTENT_KEY = "vf-freehand-intent";
+function loadSettings() {
+  try { return JSON.parse(localStorage.getItem(VFS_KEY) || "{}") || {}; }
+  catch (_) { return {}; }
+}
+function saveSettings(obj) {
+  try { localStorage.setItem(VFS_KEY, JSON.stringify(obj)); } catch (_) {}
+}
+function loadIntent() { return localStorage.getItem(VFINTENT_KEY) === "1"; }
+function saveIntent(v) { try { localStorage.setItem(VFINTENT_KEY, v ? "1" : "0"); } catch (_) {} }
+
+// ---------- 模型目录（2026-12-23 定案：两级候选+状态行，重启带 AIYAYI_MODELS_DIR 生效）----------
+const VFMODELS_KEY = "vf-models-dir"; // localStorage 存自定义目录；空=用默认
+const VF_SERVICE_CMD = "cd /sdcard/1/dsh/src/voice-freehands && AIYAYI_MODELS_DIR=<目录> python3 asr_server.py --port 8737";
+function mdShow(msg, isErr) {
+  const el = $("mdMissing");
+  el.textContent = msg || "";
+  el.style.color = isErr ? "#e07070" : "#8fa1b3";
+}
+async function mdRefresh() {
+  try {
+    const j = await (await fetch("/health")).json();
+    $("mdActive").textContent = j.modelsRoot || "未知";
+    $("mdReady").textContent = j.ready && j.ready.length === 0 ? "8/8 ✓" : (j.modelCount || "–");
+    if (j.ready && j.ready.length) {
+      mdShow("未就绪 " + (8 - j.ready.length) + "/8，缺：" + j.ready.join("、") + "。可点「下载缺失件」自动补齐（进度可见，断点续传）。", true);
+      $("mdDownload").style.display = "";
+    } else { mdShow(""); $("mdDownload").style.display = "none"; }
+  } catch (e) { $("mdActive").textContent = "服务不通"; $("mdReady").textContent = "–"; mdShow("探活失败: " + e.message, true); }
+  $("mdCustom").value = localStorage.getItem(VFMODELS_KEY) || "";
+}
+// 一键下载缺失件（2026-12-23 李浩拍板"现在落地"）：开下→轮询 progress→全齐后自动 /models/apply 重启生效
+async function mdDownloadMissing() {
+  const btn = $("mdDownload");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/models/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const j = await r.json();
+    if (!j.ok) { mdShow("下载启动失败: " + (j.error || r.status), true); return; }
+    if (j.state === "ready") { mdShow("八件已齐"); await mdRefresh(); return; }
+    mdShow("下载中…", false);
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 1000));
+      let p;
+      try { p = await (await fetch("/models/download/progress")).json(); } catch (_) { continue; }
+      const cur = p.current ? " · 当前件 " + p.current.split("/").pop() + " " + (p.currentPct || 0) + "%" : "";
+      mdShow("下载 " + p.done + "/" + p.total + cur + (p.failed && p.failed.length ? " · 失败 " + p.failed.length + " 件" : ""), !!(p.failed && p.failed.length));
+      if (!p.running) break;
+    }
+    await mdRefresh();
+    const h = await (await fetch("/health")).json();
+    if (h.ready && h.ready.length === 0) {
+      mdShow("八件齐 ✓，重启服务生效…");
+      try { await fetch("/models/apply", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
+      for (let i = 0; i < 20; i++) {
+        await new Promise((res) => setTimeout(res, 1000));
+        try { const hh = await (await fetch("/health")).json(); if (hh.ok) break; } catch (_) {}
+      }
+      await mdRefresh();
+      mdShow("下载完成，服务已重启生效 ✓");
+    } else {
+      const p = await (await fetch("/models/download/progress")).json();
+      mdShow("仍有缺失/失败：" + ((p.failed || []).join("、") || "见服务日志") + "。可再点一次「下载缺失件」重试（断点续传）。", true);
+      btn.disabled = false;
+    }
+  } catch (e) { mdShow("下载失败: " + e.message, true); btn.disabled = false; }
+}
+$("mdDownload").addEventListener("click", mdDownloadMissing);
+
+// ---------- 目录点选浏览（2026-12-23 李浩定：选手机目录不手输；起点=/sdcard 根）----------
+let mdBrowCur = "/sdcard";
+async function mdBrowOpen(path) {
+  try {
+    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || "/sdcard"));
+    const j = await r.json();
+    if (!j.ok) { $("mdBrowList").innerHTML = '<div style="color:#e07070;font-size:12px;">' + (j.error || "读不了") + "</div>"; return false; }
+    mdBrowCur = j.path;
+    $("mdBrowPath").textContent = j.path;
+    const list = $("mdBrowList");
+    list.innerHTML = "";
+    (j.dirs || []).forEach((name) => {
+      const row = document.createElement("div");
+      row.textContent = "📁 " + name;
+      row.style.cssText = "padding:7px 10px; cursor:pointer; border-radius:6px; font-size:13px; color:#dde3ea; background:#10141a;";
+      row.addEventListener("click", () => mdBrowOpen(j.path === "/" ? "/" + name : j.path.replace(/\/$/, "") + "/" + name));
+      list.appendChild(row);
+    });
+    if (!(j.dirs || []).length) list.innerHTML = '<div style="color:#8fa1b3;font-size:12px;">（无子目录）</div>';
+    $("mdBrowUp").style.display = j.parent ? "" : "none";
+    return true;
+  } catch (e) {
+    $("mdBrowList").innerHTML = '<div style="color:#e07070;font-size:12px;">服务不通: ' + e.message + "</div>";
+    return false;
+  }
+}
+$("mdPick").addEventListener("click", async () => {
+  const box = $("mdBrowser");
+  box.style.display = box.style.display === "none" ? "block" : "none";
+  if (box.style.display === "block") await mdBrowOpen("/sdcard");
+});
+$("mdBrowUp").addEventListener("click", () => { if (mdBrowCur !== "/sdcard") mdBrowOpen(mdBrowCur.replace(/\/[^/]+$/, "") || "/sdcard"); });
+$("mdBrowSelect").addEventListener("click", () => {
+  $("mdCustom").value = mdBrowCur;
+  $("mdBrowser").style.display = "none";
+  mdShow("已选 " + mdBrowCur + "，点「用此目录」走校验切换");
+});
+$("mdBrowClose").addEventListener("click", () => { $("mdBrowser").style.display = "none"; });
+async function mdSwitch(dir) {
+  // 切换前八件齐装校验：走服务端同口径（前端 fetch /health 拿不到自定义目录的清单，
+  // 用一个轻量校验端点；端点不在时退回拒绝提示）。
+  mdShow("校验中…");
+  let j = null;
+  try {
+    const r = await fetch("/models/check?dir=" + encodeURIComponent(dir));
+    j = await r.json();
+  } catch (_) {}
+  if (!j || !j.ok) { mdShow("校验失败（服务不通或目录不可读）", true); return; }
+  if (j.missing && j.missing.length) {
+    mdShow("拒绝切换：该目录缺 " + j.missing.length + " 件——" + j.missing.join("、"), true);
+    return;
+  }
+  localStorage.setItem(VFMODELS_KEY, dir);
+  mdShow("齐装 ✓，重启服务生效…");
+  try {
+    await fetch("/models/apply", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir }) });
+  } catch (_) {}
+  // 重启后重新探活（重启带 AIYAYI_MODELS_DIR；服务端 apply 端点负责换环境变量重启）
+  for (let i = 0; i < 20; i++) {
+    await new Promise((res) => setTimeout(res, 1000));
+    try { const h = await (await fetch("/health")).json(); if (h.ok) break; } catch (_) {}
+  }
+  await mdRefresh();
+}
+$("btnModelDir").addEventListener("click", async () => {
+  $("modelDirPage").style.display = "block";
+  await mdRefresh();
+});
+$("mdClose").addEventListener("click", () => { $("modelDirPage").style.display = "none"; });
+$("mdUseCustom").addEventListener("click", () => {
+  const dir = ($("mdCustom").value || "").trim();
+  if (!dir) { mdShow("先填目录绝对路径", true); return; }
+  mdSwitch(dir);
+});
+$("mdUseDefault").addEventListener("click", () => {
+  // 切回默认：localStorage 清掉自定义，目录参数传空串=服务端回落默认
+  localStorage.removeItem(VFMODELS_KEY);
+  mdSwitch("");
+});
+
+// ---------- VAD 启停 ----------
+// 07:30 终审修复：MicVAD 内部自建 AudioContext 会被自动播放策略 suspended（0 帧实证）。
+// 改走 AudioNodeVAD 注入口（bundle 实证：static new(audioContext, options) + receive(sourceNode)，
+// worklet 内建 Resampler 自动 48k→16k），共享电平计那条已在 running 的 context。
+async function start() {
+  showErr("");
+  setState("thinking", "启动中…", "授权麦克风");
+  setState2("请求麦克风…");
+  try {
+    if (window.ort && ort.env && ort.env.wasm) {
+      ort.env.wasm.wasmPaths = "/vendor/";
+      ort.env.wasm.numThreads = 1; // 单线程，规避移动端 SharedArrayBuffer 依赖
+    }
+    // 1) 共享 AudioContext（点击手势链内创建，随用户手势激活）
+    sharedCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (sharedCtx.state === "suspended") { try { await sharedCtx.resume(); } catch (_) {} }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true,
+               autoGainControl: false }  // 12:31 反馈单：系统 AGC 关（与段级 AGC 打架会造成音量跳/杂），NS/EC 留着
+    });
+    micStream = stream;
+    // 2) 电平计（原始信号：dB 显示真实——12:03 判定在增益前）
+    analyser = sharedCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    const rawSource = sharedCtx.createMediaStreamSource(stream);
+    rawSource.connect(analyser);
+    // 3) 噪声底估计帧更新（12:03 定案：只用非语音帧学噪声底，AGC 不再实时改播放链）
+    const rawPeakBuf = new Float32Array(analyser.fftSize);
+    function agcTick() {
+      analyser.getFloatTimeDomainData(rawPeakBuf);
+      let pk = 0;
+      for (let i = 0; i < rawPeakBuf.length; i++) { const a = Math.abs(rawPeakBuf[i]); if (a > pk) pk = a; }
+      agcUpdateFrame(pk, lastProb >= 0.35);   // 非语音帧才更新噪声底
+      updateNoiseFloorDisplay();
+    }
+    clearInterval(agcTimer);
+    agcTimer = setInterval(agcTick, 100);          // 10 帧/秒
+    // 4) AudioNodeVAD：吃**原始信号**（12:03 定案——silero 判的是真实声音，不吃增益，
+    //    否则增益变化会漂移判定语义；躺床小音量由段级 AGC 在成段后补偿，不影响判定）
+    const sourceNode = rawSource;
+    setState2("VAD 引擎初始化中…");
+    const _t0 = performance.now();
+    myvad = await vad.AudioNodeVAD.new(sharedCtx, {
+      workletURL: "/vendor/vad.worklet.bundle.min.js",
+      modelURL: "/vendor/silero_vad.onnx",
+      // 07:16 校准链：0.5→0.45→0.35（躺床远距小音量，prob 常态过不了 0.5 线）
+      positiveSpeechThreshold: 0.35,
+      negativeSpeechThreshold: 0.2,
+      submitUserSpeechOnPause: true, // 120s 上限收口的实现通道：pause() 会 endSegment() 吐出缓冲音频（10s 常态收口已删，李浩 09:35 拍板）
+      onFrameProcessed: (probs) => {
+        frameCount++;
+        const p = probs && probs.isSpeech;
+        showProb(p);
+        lastProb = p;
+        // 防抖确认：连续 15 帧 prob≥0.5 → 确认真说话开始
+        if (startDebounce) {
+          if (p >= 0.5) startDebounce.frames++;
+          else startDebounce.frames = 0;
+          if (startDebounce.frames >= 15) {
+            clearTimeout(startDebounce.timer);
+            startDebounce = null;
+            speaking = true; updateOrb();
+            setState2("说话确认（防抖 15 帧）→ 收音中");
+            // 10s 强制收口窗已删（李浩 09:35 拍板"把 10 秒兜底去掉吧"）：
+            // 自然落判（onSpeechEnd）为唯一常态断句路径；防死锁底线=120s 绝对上限
+            // （prob 卡高位永不落的死锁保险，正常说话碰不到），超时同样走裁剪吐段。
+            clearTimeout(forceTimer);
+            forceTimer = setTimeout(() => {
+              if (speaking && myvad) {
+                try { myvad.pause(); myvad.start(); } catch (_) {}
+                setState2("120s 上限收口（防卡死保险触发）", "err");
+              }
+            }, 120000);
+          }
+        }
+      },
+      onSpeechStart: () => {
+        // 双层 VAD 架构（2026-12-23）：onSpeechStart 可能被环境噪误触发（080404 实录：
+        // 误触发后 7.77s 静音进段）。防抖确认：prob 连续 15 帧(~0.5s)≥0.5 才真 start，
+        // 确认后才起 10s 收口窗+置 speaking（真说话被误判期间不占缓冲起点）。
+        if (startDebounce) return; // 已在防抖中，等它收敛
+        startDebounce = { frames: 0, timer: setTimeout(() => { startDebounce = null; }, 700) };
+        setState2("检测到声音，防抖确认中…");
+      },
+      onSpeechEnd: (audio) => {
+        clearTimeout(forceTimer);
+        speaking = false; updateOrb();
+        // 双层 VAD：吐段先裁剪对齐（头尾静音切干净再走闸/转写/落盘，080404 实录修复）
+        const trimmed = trimSegmentSilence(audio, 16000);
+        if (!trimmed) { setState2("全静音段丢弃"); return; }
+        audio = trimmed.audio;
+        lastTrim = trimmed;
+        // 防静音线（12:03 定案：判定在增益前，段是原始信号，相对噪声底判 SNR）
+        if (!energyGateCheck(audio)) return;
+        // 段级 AGC（11:52 削波修复）：把段峰值调到 [-24,-6] dBFS 再送 ASR，
+        // 防削波硬上限，不破坏 silero 判定（段已断出，数字增益无实时链副作用）
+        const g = agcGainForSegment(rmsPeakDb(audio));
+        if (Math.abs(g - 1) > 0.01) {
+          try { for (let i = 0; i < audio.length; i++) audio[i] *= g; } catch (_) {}
+          setState2("段增益 ×" + g.toFixed(2) + " → 转写中…");
+        }
+        transcribe(audio, 16000);
+      },
+      onVADMisfire: () => {
+        clearTimeout(forceTimer);
+        speaking = false; updateOrb();
+        setState2("未成句丢弃（misfire：声音太短/prob 未过线）");
+      }
+    });
+    myvad.receive(sourceNode);
+    myvad.start();
+    running = true; updateOrb(); saveIntent(true);
+    startTtsPoll();   // 半双工防回环：轮询 TTS 播放状态（12:44 单）
+    mThr.textContent = "阈值 0.35/0.2 · 增益×6 · 段≥1.2s";
+    mMode.textContent = "silero";
+    startMeter();
+    startFps();
+    setState2("VAD 引擎就绪 (" + Math.round(performance.now() - _t0) + "ms) · ctx:" + sharedCtx.state + " · 收音中…");
+    sub.textContent = "silero VAD 运行中 · mic " + sharedCtx.sampleRate + "Hz · ctx:" + sharedCtx.state;
+    // 自动兜底：20s 内 prob 峰值 <0.10 = silero 判定弱，自动切能量模式（别让他卡死在死路上）
+    clearTimeout(aliveTimer);
+    probPeakHold = 0;
+    aliveTimer = setTimeout(() => {
+      if (running && mMode.textContent === "silero" && probPeakHold < 0.10) {
+        setState2("silero 判定弱（20s 峰值 " + probPeakHold.toFixed(2) + " < 0.10），自动切能量模式", "err");
+        switchToEnergy("自动");
+      }
+    }, 20000);
+  } catch (e) {
+    showErr("silero VAD 启动失败: " + (e && e.message || e) + "\n切换能量 VAD 兜底…");
+    setState2("silero 启动失败: " + (e && e.message || e).slice(0, 60), "err");
+    startEnergyVad();
+  }
+}
+
+// 手动/自动切能量模式：停 silero 链（保留收音流给能量路径自己重开）
+function switchToEnergy(reason) {
+  clearTimeout(aliveTimer);
+  if (myvad) { try { myvad.pause(); } catch (_) {} myvad = null; }
+  running = false; speaking = false;
+  stopFps();
+  mMode.textContent = "能量兜底";
+  startEnergyVad(reason === "手动" ? "" : reason);
+}
+// 09:12 双保险：确认框+切回链接（误切能量模式后一键回 silero，不用找按钮）
+function refreshModeButton() {
+  // 09:13 开关态可见性：按钮文案+颜色随模式变（能量=警示橙黄，silero=正常色）
+  const energy = mMode.textContent === "能量兜底";
+  const b = $("btnMode");
+  b.textContent = energy ? "模式: 能量（兜底）｜点切回" : "模式: silero｜点切能量";
+  b.style.background = energy ? "#4a3510" : "";
+  b.style.borderColor = energy ? "#c8a23f" : "";
+  b.style.color = energy ? "#f0c674" : "";
+}
+function switchBackSilero() {
+  stopEnergyVad();
+  myvad = null; // 强制走完整 start() 重建共享 ctx（能量模式可能关过它）
+  start();
+}
+$("btnMode").addEventListener("click", () => {
+  if (mMode.textContent === "能量兜底") { switchBackSilero(); return; }
+  if (!confirm("确定切到能量模式？正常情况请用 silero（确认=转能量兜底）")) return;
+  switchToEnergy("手动");
+});
+
+// ---------- 能量 VAD 兜底（silero 不可用时）----------
+// RMS 阈值 + 挂起计时；前 1s 采噪声底，thr=max(0.012, 底*3)。
+let energyStream = null, energyCtx = null;
+function stopEnergyVad() {
+  try { energyStream && energyStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+  try { energyCtx && energyCtx.close(); } catch (_) {}
+  energyStream = null; energyCtx = null;
+}
+async function startEnergyVad(reason) {
+  try {
+    energyCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    energyStream = stream;
+    const src = energyCtx.createMediaStreamSource(stream);
+    const proc = energyCtx.createScriptProcessor(4096, 1, 1);
+    let noiseFloor = 0.004, calibN = 0;
+    let inSpeech = false, hangover = 0, seg = [], preroll = [];
+    const PREROLL_SEC = 0.3, HANGOVER_FRAMES = 10; // 4096@16k≈256ms → 挂起≈2.5s 用 10 帧
+    proc.onaudioprocess = (ev) => {
+      const inp = ev.inputBuffer.getChannelData(0);
+      let sum = 0;
+      for (let i = 0; i < inp.length; i++) sum += inp[i] * inp[i];
+      const rms = Math.sqrt(sum / inp.length);
+      if (calibN < 4) { noiseFloor = Math.max(noiseFloor * 0.5 + rms * 0.5, 1e-5); calibN++; }
+      // 07:16 校准：实测峰值 ≈-40dB(RMS≈0.01)，旧阈值 0.012(-38.4dB) 高于峰值→永不触发。
+      // 降到 0.004(≈-48dB) 留 8dB 余量；噪声底×2 与固定值取高者（自适应保留）。
+      const thr = Math.max(0.004, noiseFloor * 2);
+      if (calibN <= 4) return; // 校准期不采集
+      if (!inSpeech) {
+        preroll.push(inp.slice());
+        const keep = Math.ceil(PREROLL_SEC * energyCtx.sampleRate / inp.length);
+        while (preroll.length > keep) preroll.shift();
+        if (rms > thr) {
+          inSpeech = true; speaking = true; updateOrb();
+          setState2("检测到说话 → 断句中…");
+          seg = preroll.flat(); preroll = [];
+        }
+      } else {
+        seg.push(inp.slice());
+        if (rms > thr) hangover = 0; else hangover++;
+        const maxFrames = Math.ceil(15 * energyCtx.sampleRate / inp.length);
+        if (hangover >= HANGOVER_FRAMES || seg.length >= maxFrames) {
+          inSpeech = false; speaking = false; updateOrb();
+          if (seg.length * inp.length > energyCtx.sampleRate * 0.4) {
+            const audio = new Float32Array(seg.flat());
+            seg = [];
+            if (!energyGateCheck(audio)) { seg = []; return; } // 防静音线同样把关（12:03 定案，原始信号）
+            transcribe(audio, energyCtx.sampleRate);
+          } else seg = [];
+        }
+      }
+    };
+    src.connect(proc); proc.connect(energyCtx.destination);
+    running = true; myvad = null; updateOrb();
+    mThr.textContent = "阈值 RMS 0.004(-48dB) · 段≥1.2s";
+    mMode.textContent = "能量兜底";
+    refreshModeButton();
+    startMeter();
+    setState2("能量模式收音中…（说话测一轮）" + (reason === "手动" ? "" : " · " + (reason || "自动切换")));
+    // 09:12 切回链接：当前模式大字提示+一键回 silero
+    const back = document.createElement("a");
+    back.href = "#"; back.textContent = "【切回 silero】";
+    back.style.cssText = "color:#6fd39a;text-decoration:underline;margin-left:8px;font-weight:600;";
+    back.onclick = (ev) => { ev.preventDefault(); switchBackSilero(); };
+    const stateLine2 = document.getElementById("stateLine");
+    stateLine2.appendChild(back);
+    sub.textContent = "能量 VAD 兜底运行 · mic " + energyCtx.sampleRate + "Hz（建议换 Chrome 重试 silero）";
+  } catch (e2) {
+    showErr("能量 VAD 也失败: " + (e2 && e2.message || e2) + "\n（检查麦克风权限/是否被占用）");
+    setState("", "开始免提", "点按重试");
+  }
+}
+function stop() {
+  if (myvad) { try { myvad.pause(); } catch (_) {} }
+  stopEnergyVad();
+  stopMeter();
+  stopFps();
+  if (agcTimer) { clearInterval(agcTimer); agcTimer = 0; }  // AGC 定时器随停收（11:52 修复单）
+  stopTtsPoll();   // 防回环轮询随停（12:44 单）
+  try { if (micStream) micStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+  try { if (sharedCtx && sharedCtx.close) sharedCtx.close(); } catch (_) {}
+  micStream = null; sharedCtx = null; analyser = null;
+  running = false; speaking = false; saveIntent(false);
+  setState("", "开始免提", "点按授权麦克风");
+  sub.textContent = "已暂停";
+}
+
+$("autoDeliver").addEventListener("change", (e) => {
+  const s = loadSettings(); s.autoDeliver = e.target.checked; saveSettings(s);
+});
+orb.addEventListener("click", () => { running ? stop() : start(); });
+$("btnTest").addEventListener("click", async () => {
+  const item = addItem(++seq, "免提语音测试句（无需回应）", fmtClock(), "投递中", "wait");
+  await doDeliver(item, "免提语音测试句（无需回应）");
+});
+
+// ---------- 声纹门禁 UI（三期提前，08:04 队首）----------
+// 注册=录 5s（复用当前收音链：silero 的共享 ctx 或能量 ctx，与识别同链同增益）
+async function enrollOnce(label) {
+  const ctx = sharedCtx || energyCtx;
+  if (!ctx) { showToast("先点「开始免提」授权麦克风，再注册声纹"); return; }
+  setState2("声纹注册中：请念一句话（5 秒）…");
+  showToast("声纹注册「" + label + "」：请自然念一句话，约 5 秒", 3600);
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+  });
+  const rec = new MediaRecorder(stream);
+  const chunks = [];
+  rec.ondataavailable = (e) => chunks.push(e.data);
+  const done = new Promise((res) => { rec.onstop = res; });
+  rec.start();
+  setTimeout(() => rec.stop(), 5000);
+  await done;
+  stream.getTracks().forEach(t => t.stop());
+  const blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
+  const buf = await blob.arrayBuffer();
+  // 解码 → 16k 单声道 f32 → wav → base64
+  const actx = new (window.AudioContext || window.webkitAudioContext)();
+  const audio = await actx.decodeAudioData(buf.slice(0));
+  const f32 = audio.getChannelData(0);
+  const wavBlob = encodeWav(resampleTo16k(new Float32Array(f32), audio.sampleRate), 16000);
+  try { actx.close(); } catch (_) {}
+  const b64 = await new Promise((res) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result).split(",", 2)[1]);
+    fr.readAsDataURL(wavBlob);
+  });
+  const r = await fetch("/speaker/enroll", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, wavB64: b64 })
+  });
+  const j = await r.json();
+  if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j.enrolled;
+}
+$("btnEnroll").addEventListener("click", async () => {
+  // 08:42 语义改造：不再直接触发注册录音，进声纹管理页
+  await refreshSpeakerPage();
+  $("speakerPage").style.display = "block";
+  document.getElementById("log").style.display = "none";
+});
+$("spClose").addEventListener("click", () => {
+  $("speakerPage").style.display = "none";
+  document.getElementById("log").style.display = "";
+});
+
+async function refreshSpeakerPage() {
+  try {
+    const st = await (await fetch("/speaker/state")).json();
+    const sp = $("spState");
+    sp.textContent = (st.enabled ? "专注模式" : "交流模式") + " · 阈值 " + Number(st.threshold).toFixed(2);
+    sp.className = "tag " + (st.enabled ? "ok" : "mute");
+    // 阈值面板：范围/当前值/回读（服务端权威）
+    const slider = $("thrSlider"), num = $("thrNum"), cur = $("thrCur");
+    if (slider) {
+      if (st.thresholdMin !== undefined) { slider.min = st.thresholdMin; num.min = st.thresholdMin; }
+      if (st.thresholdMax !== undefined) { slider.max = st.thresholdMax; num.max = st.thresholdMax; }
+      slider.value = st.threshold; num.value = st.threshold;
+      cur.textContent = Number(st.threshold).toFixed(2);
+      slider.oninput = () => { num.value = slider.value; };
+      num.oninput = () => { slider.value = num.value; };
+      slider.onchange = () => applyThreshold(slider.value);
+      num.onchange = () => applyThreshold(num.value);
+      if ($("spRecWho")) $("spRecWho").textContent = st.owner || "主人";
+    }
+    loadGateRecent();
+    initEnergyGateUi();  // 能量线控件（11:00 能量复核单）
+      const box = $("spSpeakers");
+      box.innerHTML = "";
+      // 08:59 分组视图重构：先人后样本——每人一张可折叠卡片（卡头=name/policy/样本数）
+      (st.speakers || []).forEach(s => {
+        const card = document.createElement("div");
+        card.style.cssText = "border:1px solid #232e3a;border-radius:10px;margin:7px 0;overflow:hidden;";
+        const head = document.createElement("div");
+        head.style.cssText = "display:flex;gap:8px;align-items:center;padding:8px 10px;background:#1a212b;cursor:pointer;flex-wrap:wrap;";
+        const nm = document.createElement("strong");
+        nm.textContent = s.name;
+        nm.style.cssText = "font-size:14px;color:#e8eef4;";
+        head.appendChild(nm);
+        // 10:24 改名单：名字旁「改」按钮 → 行内输入框+保存/取消，走 /speaker/set newName
+        const rn = document.createElement("button");
+        rn.className = "retry"; rn.textContent = "改"; rn.style.fontSize = "11px";
+        rn.onclick = (ev) => {
+          ev.stopPropagation();
+          if (head.querySelector(".rnRow")) return;  // 已在编辑态
+          const row = document.createElement("span");
+          row.className = "rnRow";
+          row.style.cssText = "display:inline-flex;gap:5px;align-items:center;";
+          const inp = document.createElement("input");
+          inp.value = s.name;
+          inp.style.cssText = "width:110px;background:#10141a;color:#dde3ea;border:1px solid #2c3a49;border-radius:8px;padding:4px 7px;font-size:12px;";
+          const ok = document.createElement("button");
+          ok.className = "retry"; ok.textContent = "存"; ok.style.fontSize = "11px";
+          const no = document.createElement("button");
+          no.className = "retry"; no.textContent = "取消"; no.style.fontSize = "11px";
+          ok.onclick = async (e2) => {
+            e2.stopPropagation();
+            const nn = inp.value.trim();
+            if (!nn || nn === s.name) { row.remove(); return; }
+            try {
+              const r = await fetch("/speaker/set", { method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: s.name, newName: nn }) });
+              const j = await r.json();
+              if (!r.ok) throw new Error(j.error || r.status);
+              showToast("已改名：" + s.name + " → " + nn + "（投递前缀即时生效）", 3200);
+              refreshSpeakerPage();
+            } catch (e3) { showToast("改名失败: " + e3.message); }
+          };
+          no.onclick = (e2) => { e2.stopPropagation(); row.remove(); };
+          row.append(inp, ok, no);
+          nm.replaceWith(row);
+          inp.focus();
+          inp.onkeydown = (e2) => { if (e2.key === "Enter") ok.click(); if (e2.key === "Escape") no.click(); };
+        };
+        head.appendChild(rn);
+        const cnt = document.createElement("span");
+        cnt.textContent = s.vectors.length + " 样本";
+        cnt.style.cssText = "font-size:11px;color:#a9b9c9;";
+        head.appendChild(cnt);
+        const pol = document.createElement("select");
+        ["focus", "deny"].forEach(p => {
+          const o = document.createElement("option");
+          o.value = p; o.textContent = p === "focus" ? "关注" : "禁言";
+          if (s.policy === p) o.selected = true;
+          pol.appendChild(o);
+        });
+        pol.className = "btn"; pol.style.fontSize = "12px"; pol.style.marginLeft = "auto";
+        pol.onclick = (ev) => ev.stopPropagation();
+        pol.onchange = async () => {
+          try {
+            const r = await fetch("/speaker/set", { method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: s.name, policy: pol.value }) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || r.status);
+            showToast(s.name + " → " + (pol.value === "focus" ? "关注" : "禁言") + " ✓", 2200);
+          } catch (e) { showToast("改策略失败: " + e.message); refreshSpeakerPage(); }
+        };
+        head.appendChild(pol);
+        const caret = document.createElement("span");
+        caret.textContent = "▸";
+        caret.style.cssText = "color:#a9b9c9;transition:transform .15s;";
+        head.appendChild(caret);
+        card.appendChild(head);
+        const body = document.createElement("div");
+        body.style.cssText = "padding:6px 10px;display:none;";
+        const del = document.createElement("button");
+        del.className = "retry"; del.textContent = "删除该说话人";
+        del.style.marginBottom = "6px";
+        del.onclick = async (ev) => {
+          ev.stopPropagation();
+          try {
+            const r = await fetch("/speaker/set", { method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ name: s.name, remove: true }) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || r.status);
+            refreshSpeakerPage();
+          } catch (e) { showToast("删除失败: " + e.message); }
+        };
+        body.appendChild(del);
+        s.vectors.forEach((v, idx) => {
+          const vr = document.createElement("div");
+          vr.style.cssText = "font-size:12px;color:#a9b9c9;margin:4px 0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;";
+          vr.textContent = "· " + (v.label || "") + " " + (v.ts || "") + " [" + (v.source || "?") + "]";
+          const au = document.createElement("audio");
+          au.controls = true; au.preload = "none";
+          au.src = "/speaker/ref/" + encodeURIComponent(s.name) + "/" + idx;
+          au.style.cssText = "height:26px;width:170px;";
+          const vd = document.createElement("button");
+          vd.className = "retry"; vd.textContent = "删";
+          vd.onclick = async () => {
+            // 删样本是不可逆操作（08:13 事故：误删过真嗓样本），必须确认一次
+            const v = s.vectors[idx];
+            if (!confirm("删样本：\n" + (v.label || "（未命名）") + " " + (v.ts || "")
+              + "\n\n删除后不可恢复，确定删除吗？")) return;
+            try {
+              const r = await fetch("/speaker/config", { method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ speaker: s.name, removeIndex: idx }) });
+              const j = await r.json();
+              if (!r.ok) throw new Error(j.error || r.status);
+              showToast("样本已删 ✓", 1800);
+              refreshSpeakerPage();
+            } catch (e) { showToast("删样本失败: " + e.message); }
+          };
+          vr.append(au, vd);
+          body.appendChild(vr);
+        });
+        card.appendChild(body);
+        head.addEventListener("click", () => {
+          const open = body.style.display !== "none";
+          body.style.display = open ? "none" : "block";
+          caret.style.transform = open ? "" : "rotate(90deg)";
+        });
+        box.appendChild(card);
+      });
+    const h = await (await fetch("/history")).json();
+    const hbox = $("spHistory");
+    hbox.innerHTML = "";
+    const renderPool = (title, arr) => {
+      const hd = document.createElement("div");
+      hd.style.cssText = "font-size:12px;color:#9fb3c8;margin:8px 0 4px;";
+      hd.textContent = title + "（" + arr.length + "）";
+      hbox.appendChild(hd);
+      if (!arr.length) {
+        const e = document.createElement("div");
+        e.style.cssText = "font-size:11px;color:#8fa1b3;";
+        e.textContent = "（空）";
+        hbox.appendChild(e);
+      }
+      arr.forEach(item => {
+        const row = document.createElement("div");
+        row.style.cssText = "border:1px solid #232e3a;border-radius:8px;padding:7px 9px;margin:5px 0;font-size:12px;";
+        // 09:00 视觉层级重构：识别文字=主角（正文对比度+大一号），元信息降为配角
+        const tx = document.createElement("div");
+        tx.style.cssText = "color:#e8eef4;font-size:14.5px;line-height:1.45;font-weight:500;";
+        tx.textContent = "识别: " + (item.text || "（空）");
+        const info = document.createElement("div");
+        info.style.cssText = "color:#8fa1b3;font-size:11px;margin-top:3px;";
+        info.textContent = item.ts + " · " + Number(item.dur).toFixed(1) + "s" +
+          (item.score !== null && item.score !== undefined ? " · score=" + item.score : "") +
+          (item.speaker ? " · 说话人:" + item.speaker : "");
+        const au = document.createElement("audio");
+        au.controls = true; au.preload = "none";
+        au.src = "/history/wav/" + item.id;
+        au.style.cssText = "height:28px;width:100%;margin-top:4px;";
+        row.append(tx, info, au);
+        // 双层 VAD 验收件（2026-12-23）：波形可视化+切点标记（李浩"听+看切点"验收尺）
+        const cv = document.createElement("canvas");
+        cv.width = 540; cv.height = 48;
+        cv.style.cssText = "width:100%;height:48px;margin-top:3px;background:#0b0f14;border-radius:6px;";
+        row.appendChild(cv);
+        fetch("/history/wav/" + item.id).then(r => r.arrayBuffer()).then(buf => {
+          const actx = new (window.AudioContext || window.webkitAudioContext)();
+          actx.decodeAudioData(buf).then(abuf => {
+            const ch = abuf.getChannelData(0), W = cv.width, H = cv.height;
+            const step = Math.floor(ch.length / W);
+            const c2 = cv.getContext("2d");
+            c2.fillStyle = "#0b0f14"; c2.fillRect(0, 0, W, H);
+            // 人声区间着色（vad 元数据存在时）
+            if (item.vad && item.vad.start !== undefined) {
+              const x0 = (item.vad.start / abuf.duration) * W;
+              const x1 = (item.vad.end / abuf.duration) * W;
+              c2.fillStyle = "rgba(111,211,154,0.18)";
+              c2.fillRect(x0, 0, x1 - x0, H);
+              c2.fillStyle = "#6fd39a"; c2.fillRect(x0, 0, 2, H);   // 起点绿线
+              c2.fillStyle = "#e07070"; c2.fillRect(x1 - 2, 0, 2, H); // 终点红线
+            }
+            // 波形包络
+            c2.fillStyle = "#8fa1b3";
+            for (let x = 0; x < W; x++) {
+              let peak = 0;
+              for (let k = 0; k < step; k += 16) {
+                const v = Math.abs(ch[x * step + k] || 0);
+                if (v > peak) peak = v;
+              }
+              const h = Math.max(1, peak * H * 0.9);
+              c2.fillRect(x, (H - h) / 2, 1, h);
+            }
+            actx.close();
+          }).catch(() => {});
+        }).catch(() => {});
+        const acts = document.createElement("div");
+        acts.style.cssText = "display:flex;gap:6px;margin-top:5px;flex-wrap:wrap;align-items:center;";
+        const sel = document.createElement("select");
+        sel.className = "btn"; sel.style.fontSize = "12px";
+        (st.speakers || []).forEach(s => {
+          const o = document.createElement("option"); o.value = s.name;
+          o.textContent = s.name; sel.appendChild(o);
+        });
+        const newSp = document.createElement("input");
+        newSp.placeholder = "新说话人名";
+        newSp.style.cssText = "width:110px;background:#10141a;color:#dde3ea;border:1px solid #2c3a49;border-radius:8px;padding:5px 8px;font-size:12px;";
+        const lbl = document.createElement("input");
+        lbl.placeholder = "标签(可选)";
+        lbl.style.cssText = "width:90px;background:#10141a;color:#dde3ea;border:1px solid #2c3a49;border-radius:8px;padding:5px 8px;font-size:12px;";
+        const polSel = document.createElement("select");
+        polSel.className = "btn"; polSel.style.fontSize = "12px";
+        [["", "仅归档"], ["focus", "关注"], ["deny", "禁言"]].forEach(([v, t2]) => {
+          const o = document.createElement("option"); o.value = v; o.textContent = t2;
+          polSel.appendChild(o);
+        });
+        const mark = document.createElement("button");
+        mark.className = "retry"; mark.textContent = "注册声纹"; mark.style.marginLeft = "auto";
+        mark.onclick = async () => {
+          const who = newSp.value.trim() || sel.value;
+          if (!who) { showToast("先选或输入说话人名"); return; }
+          try {
+            const r = await fetch("/speaker/enroll-sid", { method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sid: item.id, speaker: who, label: lbl.value, policy: polSel.value || null }) });
+            const j = await r.json();
+            if (!r.ok || !j.ok) throw new Error(j.error || r.status);
+            showToast("已归档给 " + who + (polSel.value ? "（" + (polSel.value === "focus" ? "关注" : "禁言") + "）" : "") + " ✓", 3000);
+            refreshSpeakerPage();
+          } catch (e) { showToast("归档失败: " + e.message); }
+        };
+        const toCand = document.createElement("button");
+        toCand.className = "retry";
+        toCand.textContent = item.pool === "candidate" ? "移回滚动池" : "留作候选";
+        toCand.onclick = async () => {
+          await fetch("/history/pool", { method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sid: item.id, pool: item.pool === "candidate" ? "review" : "candidate" }) });
+          refreshSpeakerPage();
+        };
+        const del2 = document.createElement("button");
+        del2.className = "retry"; del2.textContent = "删除";
+        del2.onclick = async () => {
+          await fetch("/history/delete", { method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sid: item.id }) });
+          refreshSpeakerPage();
+        };
+        acts.append(sel, newSp, lbl, polSel, mark, toCand, del2);
+        row.append(au, acts);
+        hbox.appendChild(row);
+      });
+    };
+    renderPool("滚动池（50 段/24h 滚动）", h.review || []);
+    renderPool("候选池（独立保留）", h.candidate || []);
+  } catch (e) {
+    showToast("声纹管理页加载失败: " + e.message);
+  }
+}
+
+$("spRec").addEventListener("click", async () => {
+  const label = $("spLabel").value.trim() || "正常";
+  try {
+    const r = await enrollOnce(label);
+    showToast("样本已存 ✓（" + ($("spRecWho") ? $("spRecWho").textContent : "主人") + " 共 " + r.total + " 条）", 3200);
+    refreshSpeakerPage();
+  } catch (e) { showToast("注册失败: " + e.message); }
+});
+
+// ---------- 阈值调节 + 最近 gate 分数（10:20/10:22 单）----------
+// 应用阈值：POST /speaker/config threshold，服务端即时落盘；回填一律以 /speaker/state 服务端真值为准
+async function applyThreshold(val) {
+  const t = Math.round(parseFloat(val) * 100) / 100;
+  if (isNaN(t)) return;
+  try {
+    const r = await fetch("/speaker/config", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ threshold: t }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    // 服务端权威回填（可能被服务端夹取/修正）
+    const st = await (await fetch("/speaker/state")).json();
+    $("thrSlider").value = st.threshold;
+    $("thrNum").value = st.threshold;
+    $("thrCur").textContent = Number(st.threshold).toFixed(2);
+    showToast("阈值已生效：" + Number(st.threshold).toFixed(2), 2400);
+    loadGateRecent();
+  } catch (e) { showToast("阈值设置失败: " + e.message); }
+}
+// 最近 gate 分数列表（服务端内存环形缓冲，重启清空）
+async function loadGateRecent() {
+  const box = $("spRecent");
+  if (!box) return;
+  try {
+    const r = await fetch("/speaker/recent?n=5");
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    const items = j.recent || [];
+    box.innerHTML = "";
+    if (!items.length) {
+      const e = document.createElement("div");
+      e.style.cssText = "color:#8fa1b3;font-size:11px;";
+      e.textContent = "（暂无记录——说一句话或放一段环境音就有了）";
+      box.appendChild(e);
+      return;
+    }
+    items.forEach(g => {
+      const row = document.createElement("div");
+      const hit = g.score !== null && g.score !== undefined && g.threshold !== undefined
+        && Number(g.score) >= Number(g.threshold);
+      const passLike = g.decision === "pass";
+      const col = passLike ? "#6fd39a" : (g.decision === "rejected" ? "#e08a8a" : "#c9a76a");
+      row.style.cssText = "display:flex;gap:8px;align-items:center;margin:2px 0;flex-wrap:wrap;";
+      const sc = (g.score === null || g.score === undefined) ? "–" : Number(g.score).toFixed(3);
+      const spk = g.speaker || (g.hint || "-");
+      const thr = (g.threshold !== undefined && g.threshold !== null) ? Number(g.threshold).toFixed(2) : "-";
+      row.innerHTML = '<span style="color:' + col + ';font-weight:600;">' + (passLike ? "pass" : g.decision)
+        + '</span><span>' + sc + '</span><span style="color:#8fa1b3;">/阈' + thr
+        + (hit ? " ↑" : " ↓") + '</span><span>' + spk
+        + '</span><span style="color:#8fa1b3;font-size:11px;">' + (g.ts || "") + "</span>";
+      box.appendChild(row);
+    });
+  } catch (e) {
+    box.textContent = "读取失败: " + e.message;
+  }
+}
+$("thrApply").addEventListener("click", () => applyThreshold($("thrSlider").value));
+$("spClearHist").addEventListener("click", async () => {
+  const h = await (await fetch("/history")).json();
+  for (const pool of ["review", "candidate"]) {
+    for (const item of (h[pool] || [])) {
+      await fetch("/history/delete", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sid: item.id }) });
+    }
+  }
+  showToast("历史已清空 ✓", 2200);
+  refreshSpeakerPage();
+});
+// 09:29 模式按钮状态渲染单点化：所有改模式的地方只调它，禁止散落手改
+function renderModeButton(enabled) {
+  const b = $("btnGate");
+  b.textContent = enabled ? "专注模式" : "交流模式";
+  b.style.borderColor = enabled ? "#3fa66a" : "#8fa1b3";
+  b.style.color = enabled ? "#6fd39a" : "#a9b9c9";
+  b.dataset.mode = enabled ? "focus" : "open"; // 真值挂 dataset，后续判定读这里
+  const tip = document.getElementById("gateTip");
+  if (tip) tip.textContent = enabled
+    ? "专注模式：只有关注的声音才识别（其余不留痕）"
+    : "交流模式：所有声音都能识别（禁言的声音不留痕）";
+}
+function refreshGateButton(enabled) { renderModeButton(enabled); } // 兼容旧调用
+$("btnGate").addEventListener("click", async () => {
+  // 09:29 病根修复：旧代码 textContent.includes("开") 在文案改「专注模式/交流模式」后
+  // 恒 false → 每次点击都发 enabled:true → 态不变 → "按钮没切换"。改从 dataset 读真值，
+  // 且每次切换后拉 /speaker/state 回填（不信前端缓存变量）
+  const cur = $("btnGate").dataset.mode === "focus";
+  const r = await fetch("/speaker/config", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !cur })
+  });
+  const j = await r.json();
+  if (r.ok) {
+    const st = await (await fetch("/speaker/state")).json(); // 服务端真值回填
+    renderModeButton(st.enabled);
+    const s2 = loadSettings(); s2.mode = st.enabled ? "focus" : "open"; saveSettings(s2);
+    mThr.textContent = mThr.textContent.replace(/ · (专注|交流)模式@[^ ]*/, "") + " · " + (st.enabled ? "专注模式" : "交流模式") + "@" + Number(st.threshold).toFixed(2);
+    showToast(st.enabled ? "专注模式：只认注册声线，其余拒" : "交流模式：全放行（禁言的仍拒）", 4200);
+  } else showToast("配置失败: " + (j.error || r.status));
+});
+
+// ---------- 启动探活 ----------
+(async function boot() {
+  try {
+    const r = await fetch("/health"); const j = await r.json();
+    sub.textContent = (j.asrLoaded ? "ASR 就绪" : "ASR 冷加载中") + " · 模型 " + j.model;
+  } catch (e) {
+    sub.textContent = "服务探活失败: " + e.message;
+  }
+  try {
+    const st = await (await fetch("/speaker/state")).json();
+    refreshGateButton(st.enabled);
+  } catch (_) {}
+  // 09:58 设置恢复：autoDeliver/阈值显示/免提意图
+  try {
+    const s = loadSettings();
+    $("autoDeliver").checked = !!s.autoDeliver;
+    // 服务端是权威：门禁/阈值以 /speaker/state 为准，本地只做 UI 默认
+    const st2 = await (await fetch("/speaker/state")).json();
+    mThr.textContent = mThr.textContent.replace(/ · 门禁[^ ]*/, "");
+  } catch (_) {}
+  // 免提意图恢复
+  if (loadIntent() && !running) {
+    setState("thinking", "尝试恢复免提…", "上次开启过，自动恢复");
+    try {
+      await start();  // 浏览器手势策略允许则直接恢复
+    } catch (e) {
+      // NotAllowedError：无用户手势，提示一次点击启用
+      setState("", "免提已为您准备好", "点开始免提即可启用");
+      orbSmall.textContent = "点按启用（浏览器需要一次点击）";
+      orbBig.textContent = "恢复免提";
+      setState2("免提意图已记录：点圆盘即可恢复上次免提状态", "warn");
+    }
+  }
+  if (typeof vad === "undefined") {
+    showErr("vad 脚本未加载（/vendor/vad.bundle.min.js 404？）");
+    orbBig.textContent = "不可用";
+  }
+})();
+</script>
+</body>
+</html>
