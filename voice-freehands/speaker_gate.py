@@ -29,7 +29,8 @@ MODEL_CANDIDATES = [
     os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     os.path.join(MODEL_DIR, "campplus_sv_zh-cn_16k-common.onnx"),
 ]
-PROFILE_PATH = "/sdcard/1/dsh/src/voice-freehands/speaker-profile.json"
+PROFILE_PATH = os.environ.get("AIYAYI_PROFILE_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "speaker-profile.json")
 DEFAULT_THRESHOLD = 0.6          # 10:20 校准：0.56 相似度曾误放非本人声音 → 默认 0.6
 DEFAULT_OWNER = "主人"           # 发布化：通用默认名（不写死个人名），用户可随时改名
 THRESHOLD_MIN, THRESHOLD_MAX = 0.45, 0.80   # UI 滑块范围（服务端同样夹取，防越界）

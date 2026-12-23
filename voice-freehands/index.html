@@ -88,14 +88,14 @@
   <div style="font-size:12px; color:#8fa1b3; margin:6px 0; line-height:1.6;">当前生效目录：<strong id="mdActive" style="color:#e8eef4;">–</strong> · 齐装 <strong id="mdReady" style="color:#e8eef4;">–</strong></div>
   <div style="font-size:11px; color:#8fa1b3; margin:4px 0 10px; line-height:1.6;" id="mdMissing"></div>
   <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-    <button class="btn" id="mdPick" style="flex:none;">📁 选择手机目录</button>
+    <button class="btn" id="mdPick" style="flex:none;">📁 选择目录</button>
     <input id="mdCustom" placeholder="高级：手输绝对路径" style="flex:1; min-width:200px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:8px; font-size:13px;">
     <button class="btn" id="mdUseCustom">用此目录</button>
     <button class="btn" id="mdUseDefault">用默认目录</button>
     <button class="btn" id="mdDownload" style="display:none;">下载缺失件</button>
   </div>
   <div id="mdBrowser" style="display:none; margin-top:10px; border:1px solid #2c3a49; border-radius:8px; padding:10px; background:#0b0f14;">
-    <div style="font-size:12px; color:#8fa1b3; margin-bottom:8px; word-break:break-all;">当前位置：<strong id="mdBrowPath" style="color:#e8eef4;">/sdcard</strong></div>
+    <div style="font-size:12px; color:#8fa1b3; margin-bottom:8px; word-break:break-all;">当前位置：<strong id="mdBrowPath" style="color:#e8eef4;">–</strong></div>
     <div id="mdBrowList" style="max-height:260px; overflow-y:auto; display:flex; flex-direction:column; gap:2px;"></div>
     <div style="display:flex; gap:8px; margin-top:10px;">
       <button class="btn" id="mdBrowUp">上一级</button>
@@ -708,10 +708,10 @@ async function mdDownloadMissing() {
 $("mdDownload").addEventListener("click", mdDownloadMissing);
 
 // ---------- 目录点选浏览（2026-12-23 李浩定：选手机目录不手输；起点=/sdcard 根）----------
-let mdBrowCur = "/sdcard";
+let mdBrowCur = null;
 async function mdBrowOpen(path) {
   try {
-    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || "/sdcard"));
+    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || ""));
     const j = await r.json();
     if (!j.ok) { $("mdBrowList").innerHTML = '<div style="color:#e07070;font-size:12px;">' + (j.error || "读不了") + "</div>"; return false; }
     mdBrowCur = j.path;
@@ -736,9 +736,9 @@ async function mdBrowOpen(path) {
 $("mdPick").addEventListener("click", async () => {
   const box = $("mdBrowser");
   box.style.display = box.style.display === "none" ? "block" : "none";
-  if (box.style.display === "block") await mdBrowOpen("/sdcard");
+  if (box.style.display === "block") await mdBrowOpen(null);
 });
-$("mdBrowUp").addEventListener("click", () => { if (mdBrowCur !== "/sdcard") mdBrowOpen(mdBrowCur.replace(/\/[^/]+$/, "") || "/sdcard"); });
+$("mdBrowUp").addEventListener("click", () => { if (mdBrowCur) mdBrowOpen(mdBrowCur.replace(/[\\\/][^\\\/]+[\\\/]?$/, "") || mdBrowCur); });
 $("mdBrowSelect").addEventListener("click", () => {
   $("mdCustom").value = mdBrowCur;
   $("mdBrowser").style.display = "none";

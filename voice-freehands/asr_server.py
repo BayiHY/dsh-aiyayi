@@ -45,6 +45,21 @@ ASR_MODEL = os.path.join(ASR_DIR, "model.int8.onnx")
 ASR_TOKENS = os.path.join(ASR_DIR, "tokens.txt")
 LOG_PATH = os.path.join(ROOT, "server.log")
 
+# 目录浏览白名单（2026-12-23 PC 适配）：手机只允许 /sdcard；Windows 允许任意存在的盘符根。
+DEFAULT_BROWSE_ROOT = "/sdcard" if os.name != "nt" else "C:\\"
+
+def _browse_roots():
+    if os.name == "nt":
+        import string
+        roots = ["%s:\\" % d for d in string.ascii_uppercase if os.path.isdir("%s:\\" % d)]
+        return roots or [DEFAULT_BROWSE_ROOT]
+    return ["/sdcard"]
+
+def is_browse_allowed(p):
+    if os.name == "nt":
+        return os.path.isabs(p) and os.path.isdir(os.path.dirname(p) or p)
+    return p == "/sdcard" or p.startswith("/sdcard/")
+
 # ---------------------------------------------------------------- logging
 _log_lock = threading.Lock()
 def log(msg: str):
@@ -495,10 +510,10 @@ _history_lock = threading.Lock()
 def api_models_browse(path):
     """GET /models/browse?path=…：列子目录（点选式目录浏览的后端）。
     安全边界：只允许 /sdcard 下（防穿越）；返回子目录名列表（不含文件）+ 当前路径。"""
-    p = (path or "").strip() or "/sdcard"
+    p = (path or "").strip() or DEFAULT_BROWSE_ROOT
     p = os.path.normpath(p)
-    if not (p == "/sdcard" or p.startswith("/sdcard/")):
-        return {"ok": False, "error": "只允许浏览 /sdcard 下目录", "path": p}
+    if not is_browse_allowed(p):
+        return {"ok": False, "error": "只允许浏览 %s 下目录" % DEFAULT_BROWSE_ROOT, "path": p}
     if not os.path.isdir(p):
         return {"ok": False, "error": "目录不存在", "path": p}
     dirs = []
@@ -512,7 +527,7 @@ def api_models_browse(path):
                 pass
     except OSError as e:
         return {"ok": False, "error": str(e), "path": p}
-    parent = os.path.dirname(p) if p != "/sdcard" else None
+    parent = os.path.dirname(p) if p != DEFAULT_BROWSE_ROOT else None
     return {"ok": True, "path": p, "dirs": dirs, "parent": parent}
 
 
