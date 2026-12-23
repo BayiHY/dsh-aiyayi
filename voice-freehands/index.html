@@ -709,20 +709,27 @@ $("mdDownload").addEventListener("click", mdDownloadMissing);
 
 // ---------- 目录点选浏览（2026-12-23 李浩定：选手机目录不手输；起点=/sdcard 根）----------
 let mdBrowCur = null;
+let mdBrowParent = null;
+const MD_ROOTS_PATH = "__drives__";
 async function mdBrowOpen(path) {
   try {
     const r = await fetch("/models/browse?path=" + encodeURIComponent(path || ""));
     const j = await r.json();
     if (!j.ok) { $("mdBrowList").innerHTML = '<div style="color:#e07070;font-size:12px;">' + (j.error || "读不了") + "</div>"; return false; }
     mdBrowCur = j.path;
-    $("mdBrowPath").textContent = j.path;
+    mdBrowParent = j.parent;
+    $("mdBrowPath").textContent = j.roots ? "💽 我的电脑（选择盘符）" : j.path;
     const list = $("mdBrowList");
     list.innerHTML = "";
     (j.dirs || []).forEach((name) => {
       const row = document.createElement("div");
-      row.textContent = "📁 " + name;
+      row.textContent = (j.roots ? "💽 " : "📁 ") + name;
       row.style.cssText = "padding:7px 10px; cursor:pointer; border-radius:6px; font-size:13px; color:#dde3ea; background:#10141a;";
-      row.addEventListener("click", () => mdBrowOpen(j.path === "/" ? "/" + name : j.path.replace(/\/$/, "") + "/" + name));
+      row.addEventListener("click", () => {
+        if (j.roots) { mdBrowOpen(name); return; }  // 盘符项 name 已是完整路径（C:\ D:\ …）
+        const sep = j.path.indexOf("\\") >= 0 ? "\\" : "/";  // Windows 用反斜杠，POSIX 用斜杠
+        mdBrowOpen(j.path.replace(/[\\\/]$/, "") + sep + name);
+      });
       list.appendChild(row);
     });
     if (!(j.dirs || []).length) list.innerHTML = '<div style="color:#8fa1b3;font-size:12px;">（无子目录）</div>';
@@ -738,8 +745,9 @@ $("mdPick").addEventListener("click", async () => {
   box.style.display = box.style.display === "none" ? "block" : "none";
   if (box.style.display === "block") await mdBrowOpen(null);
 });
-$("mdBrowUp").addEventListener("click", () => { if (mdBrowCur) mdBrowOpen(mdBrowCur.replace(/[\\\/][^\\\/]+[\\\/]?$/, "") || mdBrowCur); });
+$("mdBrowUp").addEventListener("click", () => { if (mdBrowParent !== null && mdBrowParent !== undefined) mdBrowOpen(mdBrowParent); });
 $("mdBrowSelect").addEventListener("click", () => {
+  if (!mdBrowCur || mdBrowCur === MD_ROOTS_PATH) { mdShow("请进入某个盘/目录后再选定", true); return; }
   $("mdCustom").value = mdBrowCur;
   $("mdBrowser").style.display = "none";
   mdShow("已选 " + mdBrowCur + "，点「用此目录」走校验切换");

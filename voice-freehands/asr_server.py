@@ -47,6 +47,9 @@ LOG_PATH = os.path.join(ROOT, "server.log")
 
 # 目录浏览白名单（2026-12-23 PC 适配）：手机只允许 /sdcard；Windows 允许任意存在的盘符根。
 DEFAULT_BROWSE_ROOT = "/sdcard" if os.name != "nt" else "C:\\"
+# PC 盘符列表层的虚拟路径（哨兵值，非真实路径）：初始进入/从盘根"上一级"都落这一层，
+# 其"目录项"= _browse_roots() 枚举出的盘符，点击即进对应盘根。
+ROOTS_PATH = "__drives__"
 
 def _browse_roots():
     if os.name == "nt":
@@ -509,8 +512,16 @@ HISTORY_MAX_AGE_S = 24 * 3600
 _history_lock = threading.Lock()
 def api_models_browse(path):
     """GET /models/browse?path=…：列子目录（点选式目录浏览的后端）。
-    安全边界：只允许 /sdcard 下（防穿越）；返回子目录名列表（不含文件）+ 当前路径。"""
-    p = (path or "").strip() or DEFAULT_BROWSE_ROOT
+    安全边界：手机只允许 /sdcard 下（防穿越）；PC 允许任意盘符下的目录。
+    path 空/哨兵 → PC 返回盘符列表层（dirs=盘符，parent=None）；手机仍默认 /sdcard。
+    返回子目录名列表（不含文件）+ 当前路径 + parent（上一级）。"""
+    p = (path or "").strip()
+    # PC 盘符列表层：path 为空 或等于哨兵 → 返回所有存在盘符作为目录项（parent=null）。
+    # 手机（POSIX）不进这一层，path 空仍默认 /sdcard，语义不变。
+    if os.name == "nt" and (p == "" or p == ROOTS_PATH):
+        roots = _browse_roots()
+        return {"ok": True, "path": ROOTS_PATH, "dirs": roots, "parent": None, "roots": True}
+    p = p or DEFAULT_BROWSE_ROOT
     p = os.path.normpath(p)
     if not is_browse_allowed(p):
         return {"ok": False, "error": "只允许浏览 %s 下目录" % DEFAULT_BROWSE_ROOT, "path": p}
@@ -527,7 +538,13 @@ def api_models_browse(path):
                 pass
     except OSError as e:
         return {"ok": False, "error": str(e), "path": p}
-    parent = os.path.dirname(p) if p != DEFAULT_BROWSE_ROOT else None
+    # 盘根（如 C:\、D:\）的"上一级"回到盘符列表层（Windows）；子目录上一级为父目录。
+    # POSIX 保持原语义：/sdcard 的上一级为 None，其余取父目录。
+    if os.name == "nt":
+        d = os.path.dirname(p)
+        parent = d if (d and d != p) else ROOTS_PATH
+    else:
+        parent = None if p == DEFAULT_BROWSE_ROOT else os.path.dirname(p)
     return {"ok": True, "path": p, "dirs": dirs, "parent": parent}
 
 
