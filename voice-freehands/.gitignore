@@ -6,3 +6,4 @@ server.stdout
 *.pyc
 speaker_refs/
 speaker-profile.json.bak-*
+speaker-profile.json
