@@ -665,10 +665,12 @@
                 显式假设，一样不缺；拿不准的标明是假设并写依据，别留空让接手的人猜。
 
                 【联网规矩】
-                联网查资料**默认**用你手上自带的两个工具，不要用 web_search / web_fetch：
+                联网查资料**默认**用你手上自带的两个工具，不要用 web_fetch：
                 - aiyayi_fetch：抓静态/普通网页（自带 UA、超时、重试、正文截断），替代 web_fetch；
                 - aiyayi_cdp：抓动态渲染页 / 需登录态页面 / Cookie。用户已开 --remote-debugging-port 浏览器时接管它（保留登录态）；没开时会**自动拉起一个 headless 浏览器**抓取、抓完即关，所以你直接用就行，不必要求用户先开端口。
-                只有当用户**本次明确点名**要用 web_search / web_fetch 时才允许调它们，否则一律用上面两个。
+                只有当用户**本次明确点名**要用 web_fetch 时才允许调它，否则一律用上面两个。
+                web_search 已拆除（2026-12-24 李浩定：DeepSeek 搜索后端配额不可靠，402 实锤）；
+                要查资料就换关键词/换入口用上面两个工具，搜索引擎结果页也能抓。
                 两个工具抓完都会把**正文交给你**；只有确认连不上（网络不通/页面报错）时如实说明原因，别编造内容。
 
                 【手机工具不属于你】
@@ -784,6 +786,10 @@
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
+              # 1.35.5：search: false 拆除 web_search（搜索后端配额不可靠，402 余额
+              # 不足实锤），联网查询走 aiyayi-net 的 aiyayi_fetch/aiyayi_cdp。
+              # fetch 保留：web_fetch 仍注册，提示词纪律约束默认不用（简报点名才可调）。
+              search: false
               fetch: true
               searchTimeoutMs: 60000
           - id: aiyayi-net
@@ -853,11 +859,16 @@
                 你的任务是轻量的：不用落盘、不用列 todo，读完就交；真断了，派你的人知道怎么续你，
                 你别自己操心续接的事。
 
+                回报通道：完成时把结果整理成一条消息直接发回派单方；手头没有 send_message
+                （环境未注册该工具），就把完整结果写进最终回复——回报禁止改走任何注入类通道：
+                包括任何往主会话或他人会话注入、投递消息的工具与 HTTP 通道，已退役的通道同样不得启用。
+
                 【联网规矩】
-                抓网页**默认**用你手上自带的两个工具，别用 web_search / web_fetch：
+                抓网页**默认**用你手上自带的两个工具，别用 web_fetch：
                 - aiyayi_fetch：抓静态/普通网页（自带 UA、超时、重试、正文截断）；
                 - aiyayi_cdp：抓动态渲染页/需登录态页面——没开调试端口时会自动拉起 headless 浏览器，抓完即关。
-                只有简报明确点名要用 web_search / web_fetch 时才允许调它们。
+                只有简报明确点名要用 web_fetch 时才允许调它。web_search 已拆除（2026-12-24）：
+                要查资料就换关键词/换入口用上面两个工具，搜索引擎结果页也能抓。
                 抓不到就如实说（网址、报错、试过什么），别编内容。
 
                 【文档解析】
@@ -898,6 +909,10 @@
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
+              # 1.35.5：search: false 拆除 web_search（搜索后端配额不可靠，402 余额
+              # 不足实锤），联网查询走 aiyayi-net 的 aiyayi_fetch/aiyayi_cdp。
+              # fetch 保留：web_fetch 仍注册，提示词纪律约束默认不用（简报点名才可调）。
+              search: false
               fetch: true
               searchTimeoutMs: 60000
           - id: aiyayi-net
