@@ -27,9 +27,27 @@ import threading
 
 import numpy as np
 
+
+def _default_models_root():
+    """与 asr_server._default_models_root 同链（2026-12-24 开箱化）：
+    env > 服务目录父目录名是 src → src 父目录/models > 持久区候选。"""
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.basename(parent) == "src":
+        return os.path.join(os.path.dirname(parent), "models")
+    home = os.path.expanduser("~")
+    candidates = [
+        "/sdcard/1/dsh/models",
+        os.path.join(home, ".dsh-launch", "models"),
+        os.path.join(home, "dsh", "models"),
+    ]
+    for c in candidates:
+        if os.path.isdir(c):
+            return c
+    return candidates[0] if os.path.isdir("/sdcard") else candidates[1]
+
+
 # 模型根跟 asr_server 同一口径：AIYAYI_MODELS_DIR 覆盖，默认=本文件上两级/models
-MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "models")
+MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or _default_models_root()
 MODEL_PATH = os.path.join(MODELS_ROOT, "vad", "ten-vad.onnx")
 DEFAULT_THRESHOLD = float(os.environ.get("VF_TENVAD_THRESHOLD", "0.5"))  # 11:56 双回归定：0.5=真嗓31/31零误杀+短杂拦8/11（0.4只拦3/11，min_speech对0.28s固定粒度无效）
 DEFAULT_MIN_SILENCE = 0.5

@@ -88,14 +88,14 @@
   <div style="font-size:12px; color:#8fa1b3; margin:6px 0; line-height:1.6;">当前生效目录：<strong id="mdActive" style="color:#e8eef4;">–</strong> · 齐装 <strong id="mdReady" style="color:#e8eef4;">–</strong></div>
   <div style="font-size:11px; color:#8fa1b3; margin:4px 0 10px; line-height:1.6;" id="mdMissing"></div>
   <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-    <button class="btn" id="mdPick" style="flex:none;">📁 选择目录</button>
+    <button class="btn" id="mdPick" style="flex:none;">📁 选择手机目录</button>
     <input id="mdCustom" placeholder="高级：手输绝对路径" style="flex:1; min-width:200px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:8px; font-size:13px;">
     <button class="btn" id="mdUseCustom">用此目录</button>
     <button class="btn" id="mdUseDefault">用默认目录</button>
     <button class="btn" id="mdDownload" style="display:none;">下载缺失件</button>
   </div>
   <div id="mdBrowser" style="display:none; margin-top:10px; border:1px solid #2c3a49; border-radius:8px; padding:10px; background:#0b0f14;">
-    <div style="font-size:12px; color:#8fa1b3; margin-bottom:8px; word-break:break-all;">当前位置：<strong id="mdBrowPath" style="color:#e8eef4;">–</strong></div>
+    <div style="font-size:12px; color:#8fa1b3; margin-bottom:8px; word-break:break-all;">当前位置：<strong id="mdBrowPath" style="color:#e8eef4;">/sdcard</strong></div>
     <div id="mdBrowList" style="max-height:260px; overflow-y:auto; display:flex; flex-direction:column; gap:2px;"></div>
     <div style="display:flex; gap:8px; margin-top:10px;">
       <button class="btn" id="mdBrowUp">上一级</button>
@@ -136,10 +136,11 @@
   <div class="item">
     <strong>注册（现场录）</strong>
     <div style="display:flex; gap:8px; margin-top:6px; flex-wrap:wrap;">
+      <select id="spWho" class="btn" style="font-size:13px; max-width:120px;"></select>
       <input id="spLabel" placeholder="样本标签（如 正常/压嗓）" style="flex:1; min-width:140px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:7px 10px; font-size:13px;">
       <button class="btn" id="spRec">录 5 秒添加样本</button>
     </div>
-    <div style="font-size:11px; color:#8fa1b3; margin-top:4px;">样本进 <span id="spRecWho">主人</span>（关注）。先授权麦克风。</div>
+    <div style="font-size:11px; color:#8fa1b3; margin-top:4px;">样本进 <span id="spRecWho">主人</span>（关注）。先授权麦克风。换人先在上方下拉选。</div>
     <div style="font-size:11px; color:#c9a76a; margin-top:4px; line-height:1.5;">注册要求：<strong>完整说一句话（≥5 秒、语速自然）</strong>。短词（Yeah./The. 这类）和环境音会污染声纹向量，导致门禁误放。</div>
   </div>
   <div class="item"><strong>说话人</strong> <button class="btn" id="spAddSp" style="font-size:11px;">+ 新说话人</button><div id="spSpeakers"></div></div>
@@ -660,10 +661,11 @@ function mdShow(msg, isErr) {
 async function mdRefresh() {
   try {
     const j = await (await fetch("/health")).json();
+    const tot = parseInt((j.modelCount || "").split("/")[1], 10) || 8;
     $("mdActive").textContent = j.modelsRoot || "未知";
-    $("mdReady").textContent = j.ready && j.ready.length === 0 ? "8/8 ✓" : (j.modelCount || "–");
+    $("mdReady").textContent = j.ready && j.ready.length === 0 ? (j.modelCount + " ✓") : (j.modelCount || "–");
     if (j.ready && j.ready.length) {
-      mdShow("未就绪 " + (8 - j.ready.length) + "/8，缺：" + j.ready.join("、") + "。可点「下载缺失件」自动补齐（进度可见，断点续传）。", true);
+      mdShow("未就绪 " + (tot - j.ready.length) + "/" + tot + "（引擎 " + (j.ttsEngine || "?") + "），缺：" + j.ready.join("、") + "。可点「下载缺失件」自动补齐（进度可见，断点续传）。", true);
       $("mdDownload").style.display = "";
     } else { mdShow(""); $("mdDownload").style.display = "none"; }
   } catch (e) { $("mdActive").textContent = "服务不通"; $("mdReady").textContent = "–"; mdShow("探活失败: " + e.message, true); }
@@ -708,28 +710,21 @@ async function mdDownloadMissing() {
 $("mdDownload").addEventListener("click", mdDownloadMissing);
 
 // ---------- 目录点选浏览（2026-12-23 李浩定：选手机目录不手输；起点=/sdcard 根）----------
-let mdBrowCur = null;
-let mdBrowParent = null;
-const MD_ROOTS_PATH = "__drives__";
+let mdBrowCur = "/sdcard";
 async function mdBrowOpen(path) {
   try {
-    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || ""));
+    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || "/sdcard"));
     const j = await r.json();
     if (!j.ok) { $("mdBrowList").innerHTML = '<div style="color:#e07070;font-size:12px;">' + (j.error || "读不了") + "</div>"; return false; }
     mdBrowCur = j.path;
-    mdBrowParent = j.parent;
-    $("mdBrowPath").textContent = j.roots ? "💽 我的电脑（选择盘符）" : j.path;
+    $("mdBrowPath").textContent = j.path;
     const list = $("mdBrowList");
     list.innerHTML = "";
     (j.dirs || []).forEach((name) => {
       const row = document.createElement("div");
-      row.textContent = (j.roots ? "💽 " : "📁 ") + name;
+      row.textContent = "📁 " + name;
       row.style.cssText = "padding:7px 10px; cursor:pointer; border-radius:6px; font-size:13px; color:#dde3ea; background:#10141a;";
-      row.addEventListener("click", () => {
-        if (j.roots) { mdBrowOpen(name); return; }  // 盘符项 name 已是完整路径（C:\ D:\ …）
-        const sep = j.path.indexOf("\\") >= 0 ? "\\" : "/";  // Windows 用反斜杠，POSIX 用斜杠
-        mdBrowOpen(j.path.replace(/[\\\/]$/, "") + sep + name);
-      });
+      row.addEventListener("click", () => mdBrowOpen(j.path === "/" ? "/" + name : j.path.replace(/\/$/, "") + "/" + name));
       list.appendChild(row);
     });
     if (!(j.dirs || []).length) list.innerHTML = '<div style="color:#8fa1b3;font-size:12px;">（无子目录）</div>';
@@ -743,11 +738,10 @@ async function mdBrowOpen(path) {
 $("mdPick").addEventListener("click", async () => {
   const box = $("mdBrowser");
   box.style.display = box.style.display === "none" ? "block" : "none";
-  if (box.style.display === "block") await mdBrowOpen(null);
+  if (box.style.display === "block") await mdBrowOpen("/sdcard");
 });
-$("mdBrowUp").addEventListener("click", () => { if (mdBrowParent !== null && mdBrowParent !== undefined) mdBrowOpen(mdBrowParent); });
+$("mdBrowUp").addEventListener("click", () => { if (mdBrowCur !== "/sdcard") mdBrowOpen(mdBrowCur.replace(/\/[^/]+$/, "") || "/sdcard"); });
 $("mdBrowSelect").addEventListener("click", () => {
-  if (!mdBrowCur || mdBrowCur === MD_ROOTS_PATH) { mdShow("请进入某个盘/目录后再选定", true); return; }
   $("mdCustom").value = mdBrowCur;
   $("mdBrowser").style.display = "none";
   mdShow("已选 " + mdBrowCur + "，点「用此目录」走校验切换");
@@ -1061,7 +1055,7 @@ $("btnTest").addEventListener("click", async () => {
 
 // ---------- 声纹门禁 UI（三期提前，08:04 队首）----------
 // 注册=录 5s（复用当前收音链：silero 的共享 ctx 或能量 ctx，与识别同链同增益）
-async function enrollOnce(label) {
+async function enrollOnce(label, speaker) {
   const ctx = sharedCtx || energyCtx;
   if (!ctx) { showToast("先点「开始免提」授权麦克风，再注册声纹"); return; }
   setState2("声纹注册中：请念一句话（5 秒）…");
@@ -1092,7 +1086,7 @@ async function enrollOnce(label) {
   });
   const r = await fetch("/speaker/enroll", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ label, wavB64: b64 })
+    body: JSON.stringify({ label, wavB64: b64, speaker: speaker || undefined })
   });
   const j = await r.json();
   if (!r.ok || !j.ok) throw new Error(j.error || ("HTTP " + r.status));
@@ -1127,6 +1121,20 @@ async function refreshSpeakerPage() {
       slider.onchange = () => applyThreshold(slider.value);
       num.onchange = () => applyThreshold(num.value);
       if ($("spRecWho")) $("spRecWho").textContent = st.owner || "主人";
+      // 注册区说话人下拉（12-24 修）：随说话人列表刷新，保持当前选择
+      const whoSel = $("spWho");
+      if (whoSel) {
+        const prev = whoSel.value;
+        whoSel.innerHTML = "";
+        (st.speakers || []).forEach(s => {
+          const o = document.createElement("option");
+          o.value = s.name; o.textContent = s.name;
+          whoSel.appendChild(o);
+        });
+        if (prev && (st.speakers || []).some(s => s.name === prev)) whoSel.value = prev;
+        if ($("spRecWho")) $("spRecWho").textContent = whoSel.value || st.owner || "主人";
+        whoSel.onchange = () => { if ($("spRecWho")) $("spRecWho").textContent = whoSel.value; };
+      }
     }
     loadGateRecent();
     initEnergyGateUi();  // 能量线控件（11:00 能量复核单）
@@ -1393,11 +1401,53 @@ async function refreshSpeakerPage() {
 
 $("spRec").addEventListener("click", async () => {
   const label = $("spLabel").value.trim() || "正常";
+  // 12-24 修（李浩 09:16 三症状）：添加样本必须落在明确的说话人上——默认 owner
+  // 位但显式提示（此前静默写 owner，李浩以为注册了「李浩」实际进了「主人」位）。
+  const who = ($("spWho") && $("spWho").value) || "";
+  if (!who) { showToast("先在左侧下拉选说话人（或点「+ 新说话人」建一个）"); return; }
   try {
-    const r = await enrollOnce(label);
-    showToast("样本已存 ✓（" + ($("spRecWho") ? $("spRecWho").textContent : "主人") + " 共 " + r.total + " 条）", 3200);
+    const r = await enrollOnce(label, who);
+    showToast("样本已存 ✓（" + who + " 共 " + r.total + " 条）", 3200);
     refreshSpeakerPage();
   } catch (e) { showToast("注册失败: " + e.message); }
+});
+
+// + 新说话人（12-24 修活：此前按钮无 handler=点了没反应）——行内输入名字，
+// 走 /speaker/set 建空说话人（policy=focus），建完刷新注册区下拉并选中它。
+$("spAddSp").addEventListener("click", async () => {
+  const box = $("spSpeakers");
+  if (box.querySelector(".spNewRow")) return; // 已在输入态
+  const row = document.createElement("div");
+  row.className = "spNewRow";
+  row.style.cssText = "display:flex;gap:6px;margin:6px 0;align-items:center;";
+  const inp = document.createElement("input");
+  inp.placeholder = "新说话人名";
+  inp.style.cssText = "width:130px;background:#10141a;color:#dde3ea;border:1px solid #2c3a49;border-radius:8px;padding:5px 8px;font-size:12px;";
+  const ok = document.createElement("button");
+  ok.className = "retry"; ok.textContent = "建"; ok.style.fontSize = "11px";
+  const no = document.createElement("button");
+  no.className = "retry"; no.textContent = "取消"; no.style.fontSize = "11px";
+  ok.onclick = async () => {
+    const name = inp.value.trim();
+    if (!name) { showToast("先输入说话人名"); inp.focus(); return; }
+    try {
+      const r = await fetch("/speaker/set", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, policy: "focus" }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || r.status);
+      row.remove();
+      showToast("已建说话人：" + name + "（可在下拉选中后录样本）", 3000);
+      await refreshSpeakerPage();
+      const sel = $("spWho");
+      if (sel) { sel.value = name; if ($("spRecWho")) $("spRecWho").textContent = name; }
+    } catch (e) { showToast("建说话人失败: " + e.message); }
+  };
+  no.onclick = () => row.remove();
+  inp.onkeydown = (e) => { if (e.key === "Enter") ok.click(); if (e.key === "Escape") no.click(); };
+  row.append(inp, ok, no);
+  box.prepend(row);
+  inp.focus();
 });
 
 // ---------- 阈值调节 + 最近 gate 分数（10:20/10:22 单）----------

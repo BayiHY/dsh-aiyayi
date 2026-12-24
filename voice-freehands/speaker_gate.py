@@ -140,11 +140,18 @@ def extract_embedding(pcm16: bytes, rate: int = 16000):
 
 
 def _read_profile():
+    """读 profile。2026-12-24 三态硬化（李浩定案）：文件不存在=新环境返回 None
+    （开箱放行链路用）；文件存在但读取/解析失败=抛 RuntimeError（fail-closed，
+    调用方按拒绝处理+日志+页面提示），绝不能静默当零用户放行——08:46 副本实例
+    事故+12-24 排障轮的教训形状：静默空态把「坏了」伪装成「没注册过」。"""
+    if not os.path.exists(PROFILE_PATH):
+        return None
     try:
         with open(PROFILE_PATH, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as e:
+        raise RuntimeError("speaker profile 损坏或不可读（%s）：%s —— 门禁 fail-closed 拒绝，请检查文件或恢复备份"
+                           % (PROFILE_PATH, e))
 
 
 def _normalize(prof):
@@ -171,7 +178,16 @@ def gate(pcm16: bytes, rate: int = 16000):
           speaker, policy, model}
     """
     vec = extract_embedding(pcm16, rate)
-    prof = _normalize(_read_profile())
+    # 三态硬化：profile 损坏（存在但解析失败）→ fail-closed 拒绝并提示，
+    # 绝不静默走 no-profile 放行（12-24 排障轮教训形状）。
+    try:
+        prof = _normalize(_read_profile())
+    except RuntimeError as _rp:
+        g = {"decision": "rejected", "score": None, "threshold": None,
+             "speaker": None, "policy": None, "hint": "profile_error",
+             "error": str(_rp), "model": _model_name}
+        record_gate(g)
+        return g
     threshold = prof.get("threshold", DEFAULT_THRESHOLD)
     # 09:19 语义修正：focus 匹配与 deny 命中分离——
     # focus 池找 max 余弦（过阈值放行）；deny 池独立检查（任一向量超阈值=无条件拒）。

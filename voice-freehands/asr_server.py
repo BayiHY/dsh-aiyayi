@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import speaker_gate  # 声纹门禁（三期提前，08:04 队列重排）：模型只读 models/speaker/
 import tenvad_check  # TenVAD 段结构复核（11:20 立项，11:25 路 A 实测落地）：models/vad/ten-vad.onnx
 import struct
@@ -76,6 +77,30 @@ ASR_DIR = os.path.join(MODELS_ROOT, "asr", "sense-voice-small-int8")
 ASR_MODEL = os.path.join(ASR_DIR, "model.int8.onnx")
 ASR_TOKENS = os.path.join(ASR_DIR, "tokens.txt")
 LOG_PATH = os.path.join(ROOT, "server.log")
+
+# 实例身份（2026-12-24 实例可见性硬化，李浩定案）：08:46 冷启动测试实例占主位 27
+# 分钟无人察觉——打实例身份到日志与 /health，跨实例对账有锚。
+INSTANCE_ID = "%s@%s" % (socket.gethostname(), ROOT)
+_LEGACY_PROFILE = "/sdcard/1/dsh/src/voice-freehands/speaker-profile.json"
+
+
+def _migrate_legacy_profile():
+    """升级兼容（三态硬化配套）：老版本把 profile 写死在本机绝对路径；新版按脚本
+    目录解析。首次在新位置跑且旧文件存在、新位置还没有时，复制迁移（留 .bak，
+    复制不移动），存量用户升级不丢向量。返回迁移与否。"""
+    try:
+        if (ROOT != os.path.dirname(_LEGACY_PROFILE)
+                and os.path.isfile(_LEGACY_PROFILE)
+                and not os.path.exists(speaker_gate.PROFILE_PATH)):
+            import shutil
+            os.makedirs(os.path.dirname(speaker_gate.PROFILE_PATH), exist_ok=True)
+            shutil.copy2(_LEGACY_PROFILE, speaker_gate.PROFILE_PATH)
+            shutil.copy2(_LEGACY_PROFILE, speaker_gate.PROFILE_PATH + ".bak-migrated-%s"
+                         % time.strftime("%Y%m%d-%H%M%S"))
+            return True
+    except Exception as e:  # noqa: BLE001 迁移失败不挡启动（fail-closed 会兜住）
+        log("PROFILE-MIGRATE fail: %r" % e)
+    return False
 
 # 本地 TTS 引擎选择（2026-12-24 李浩听 zhen-zh 拍板：切 zh-en）：
 #   matcha = matcha-icefall-zh-en（16kHz 中英模型，本机 RTF 0.069~0.073，需专属 vocos-16khz vocoder）
@@ -995,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
                              "model": "sense-voice-small-int8",
                              "ttsEngine": TTS_ENGINE,
                              "modelsRoot": MODELS_ROOT,
+                             "instance": INSTANCE_ID,
+                             "profilePath": speaker_gate.PROFILE_PATH,
                              "ready": models_ready(),
                              "modelCount": "%d/%d" % (
                                  sum(1 for _p in MODEL_PIECES
@@ -1307,10 +1334,13 @@ class Handler(BaseHTTPRequestHandler):
                 if gate_enabled:
                     g = speaker_gate.gate(pcm, rate)
                     if g["decision"] == "rejected":
-                        log("VOICE-GATE 403 score=%s thr=%s model=%s"
-                            % (g["score"], g["threshold"], g["model"]))
-                        self._json(403, {"rejected": "voice", "score": g["score"],
-                                         "threshold": g["threshold"], "hint": g.get("hint")})
+                        log("VOICE-GATE 403 score=%s thr=%s model=%s hint=%s"
+                            % (g.get("score"), g.get("threshold"), g.get("model"), g.get("hint")))
+                        payload = {"rejected": "voice", "score": g.get("score"),
+                                   "threshold": g.get("threshold"), "hint": g.get("hint")}
+                        if g.get("hint") == "profile_error":
+                            payload["error"] = str(g.get("error") or "speaker profile 损坏")
+                        self._json(403, payload)
                         return
                     if g["decision"] == "no-profile":
                         # 未注册：放行但带提示（避免锁死主人），前端状态行提示去注册
@@ -1371,9 +1401,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 obj = json.loads(body.decode("utf-8"))
                 label = str(obj.get("label") or "")
+                # 12-24 修（注册 UI 三症状）：speaker 可由 body 显式指定（注册区下拉），
+                # 不带=沿用 DEFAULT_OWNER（兼容旧调用）；服务端日志带上 speaker 名。
+                speaker = str(obj.get("speaker") or speaker_gate.DEFAULT_OWNER).strip()[:24]
                 pcm, rate = to_pcm16(__import__("base64").b64decode(obj.get("wavB64") or b""))
-                res = speaker_gate.enroll(pcm, label, rate)
-                log("SPEAKER-ENROLL label=%r total=%s dim=%s" % (label, res["total"], res["dim"]))
+                res = speaker_gate.enroll(pcm, label, rate, speaker=speaker)
+                log("SPEAKER-ENROLL label=%r speaker=%r total=%s dim=%s"
+                    % (label, speaker, res["total"], res["dim"]))
                 self._json(200, {"ok": True, "enrolled": res})
             except Exception as e:
                 log("SPEAKER-ENROLL fail: %r" % e)
@@ -1587,7 +1621,12 @@ def main():
         except Exception as e:
             log("WARN: preload failed: %r —— 服务仍启动（/asr 将 503）: %r" % (e, e))
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    log("listening on http://127.0.0.1:%d" % args.port)
+    # 实例身份：日志打全（跨实例对账锚——08:46 副本实例占主位 27 分钟无人察觉的洞）
+    log("listening on http://127.0.0.1:%d instance=%s" % (args.port, INSTANCE_ID))
+    log("instance paths: modelsRoot=%s profile=%s" % (MODELS_ROOT, speaker_gate.PROFILE_PATH))
+    if _migrate_legacy_profile():
+        log("PROFILE-MIGRATE done: %s → %s（.bak-migrated 已留档）"
+            % (_LEGACY_PROFILE, speaker_gate.PROFILE_PATH))
     srv.serve_forever()
 
 if __name__ == "__main__":
