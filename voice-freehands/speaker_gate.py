@@ -22,8 +22,23 @@ import numpy as np
 
 # 模型根跟 asr_server 同一口径：AIYAYI_MODELS_DIR 覆盖，默认=本文件上两级/models
 # （src/voice-freehands → 工作区根），2026-12-23 目录收敛定案。
-MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "models")
+# MODELS_ROOT：与 asr_server._default_models_root() 同链（2026-12-24 开箱化）：
+# env AIYAYI_MODELS_DIR > 服务目录父目录名是 src → src 父目录/models（源码仓布局）
+# > 持久区候选（Android /sdcard/1/dsh/models 优先；包布局绝不落 node_modules）。
+_MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR")
+if not _MODELS_ROOT:
+    _parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.basename(_parent) == "src":
+        _MODELS_ROOT = os.path.join(os.path.dirname(_parent), "models")
+    else:
+        _candidates = [
+            "/sdcard/1/dsh/models",
+            os.path.join(os.path.expanduser("~"), ".dsh-launch", "models"),
+            os.path.join(os.path.expanduser("~"), "dsh", "models"),
+        ]
+        _MODELS_ROOT = next((c for c in _candidates if os.path.isdir(c)),
+                            _candidates[0] if os.path.isdir("/sdcard") else _candidates[1])
+MODELS_ROOT = _MODELS_ROOT
 MODEL_DIR = os.path.join(MODELS_ROOT, "speaker")
 MODEL_CANDIDATES = [
     os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
