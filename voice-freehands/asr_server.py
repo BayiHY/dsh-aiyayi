@@ -18,6 +18,7 @@
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -28,40 +29,64 @@ import urllib.parse
 import urllib.request
 import sys
 import threading
+import tarfile
+import shutil
 import time
+import fastdl_core  # 分段并发下载核心（2026-12-23 落链，与 asr_server 同目录）
+import phonetic_fallback  # 英文谐音兜底（2026-12-24 李浩令）：英文词→中文谐音，治 lexicon OOV 跳读
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 VENDOR_DIR = os.path.join(ROOT, "vendor")
-# 模型根目录（2026-12-23 目录收敛定案）：默认=工作区根下 models/（不写死 /sdcard，
-# PC 侧自动落对应位），可用环境变量 AIYAYI_MODELS_DIR 覆盖（设置页自定义目录走它）。
+
+
+def _default_models_root():
+    """模型根解析（见 MODELS_ROOT 注释）。源码仓布局判据=服务目录直接父目录名
+    是 src（…/src/voice-freehands）→ 工作区根=src 的父目录 → models/；
+    其余（包布局）落持久区候选。"""
+    parent = os.path.dirname(ROOT)                  # …/src 或 …/dsh-aiyayi
+    if os.path.basename(parent) == "src":           # 源码仓布局：…/src/voice-freehands
+        return os.path.join(os.path.dirname(parent), "models")
+    home = os.path.expanduser("~")
+    candidates = [
+        "/sdcard/1/dsh/models",                     # Android proot 工作区正位
+        os.path.join(home, ".dsh-launch", "models"),
+        os.path.join(home, "dsh", "models"),
+    ]
+    for c in candidates:
+        if os.path.isdir(c):
+            return c
+    # 全不在：按平台落首个候选（目录懒创建由下载链 makedirs 负责）
+    return candidates[0] if os.path.isdir("/sdcard") else candidates[1]
+
+
 # 八件：asr/{model.int8.onnx,tokens.txt} speaker/2 vad/{silero_vad.onnx,ten-vad.onnx}
 # punct/model.int8.onnx denoiser/gtcrn_simple.onnx。
-MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or os.path.join(
-    os.path.dirname(os.path.dirname(ROOT)), "models")  # ROOT=…/src/voice-freehands → 上两级=工作区根
+# 模型根目录（2026-12-24 开箱化定案）：默认=工作区根下 models/（不写死 /sdcard，
+# PC 侧自动落对应位），可用环境变量 AIYAYI_MODELS_DIR 覆盖（设置页自定义目录走它）。
+# 解析链（npm 装机与源码仓两种布局都落对位）：
+#   ① env AIYAYI_MODELS_DIR（最高优先）
+#   ② 源码仓布局（…/src/voice-freehands）：上两级=工作区根 → 工作区根/models
+#   ③ 包布局（…/node_modules/dsh-aiyayi/voice-freehands）：模型是用户数据，
+#      绝不进 node_modules（npm 更新会冲掉）——落持久区：Android proot 优先
+#      /sdcard/1/dsh/models，其次 ~/.dsh-launch/models，PC 兜底 ~/dsh/models。
+MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or _default_models_root()
 ASR_DIR = os.path.join(MODELS_ROOT, "asr", "sense-voice-small-int8")
 ASR_MODEL = os.path.join(ASR_DIR, "model.int8.onnx")
 ASR_TOKENS = os.path.join(ASR_DIR, "tokens.txt")
 LOG_PATH = os.path.join(ROOT, "server.log")
 
-# 目录浏览白名单（2026-12-23 PC 适配）：手机只允许 /sdcard；Windows 允许任意存在的盘符根。
-DEFAULT_BROWSE_ROOT = "/sdcard" if os.name != "nt" else "C:\\"
-# PC 盘符列表层的虚拟路径（哨兵值，非真实路径）：初始进入/从盘根"上一级"都落这一层，
-# 其"目录项"= _browse_roots() 枚举出的盘符，点击即进对应盘根。
-ROOTS_PATH = "__drives__"
-
-def _browse_roots():
-    if os.name == "nt":
-        import string
-        roots = ["%s:\\" % d for d in string.ascii_uppercase if os.path.isdir("%s:\\" % d)]
-        return roots or [DEFAULT_BROWSE_ROOT]
-    return ["/sdcard"]
-
-def is_browse_allowed(p):
-    if os.name == "nt":
-        return os.path.isabs(p) and os.path.isdir(os.path.dirname(p) or p)
-    return p == "/sdcard" or p.startswith("/sdcard/")
+# 本地 TTS 引擎选择（2026-12-24 李浩听 zhen-zh 拍板：切 zh-en）：
+#   matcha = matcha-icefall-zh-en（16kHz 中英模型，本机 RTF 0.069~0.073，需专属 vocos-16khz vocoder）
+#   baker  = matcha-icefall-zh-baker（22kHz 纯中文，RTF 0.10~0.111，留盘可回切）
+#   melo   = vits-melo-tts-zh_en（44.1kHz，RTF 1.6，最早回退）
+# 注意：zh-en 需 data_dir=espeak-ng-data（tar 自带）；三目录全在盘，回切=改 env 即可。
+TTS_ENGINE = (os.environ.get("VF_TTS_ENGINE") or "matcha").strip().lower()
+if TTS_ENGINE not in ("matcha", "baker", "melo"):
+    TTS_ENGINE = "matcha"
+# matcha 分段并发下载线程数（fastdl_core nseg；大件 75M/54M 用 4 路，实测 ~10 倍单路）
+FASTDL_SEG = int(os.environ.get("VF_FASTDL_SEG") or "4")
 
 # ---------------------------------------------------------------- logging
 _log_lock = threading.Lock()
@@ -99,17 +124,52 @@ EIGHT_PIECES = [
     "punct/model.int8.onnx",
     "denoiser/gtcrn_simple.onnx",
 ]
+# 本地 TTS 件（2026-12-24 引擎切 zh-en）：matcha 默认四件 + baker 回退四件 + melo 七件。
+# 校验仍走"存在+字节数对 expect"（下载链）；models_ready 只查存在+>0。
+MATCHA_PIECES = [
+    "tts/matcha-icefall-zh-en/model-steps-3.onnx",
+    "tts/matcha-icefall-zh-en/vocos-16khz-univ.onnx",
+    "tts/matcha-icefall-zh-en/lexicon.txt",
+    "tts/matcha-icefall-zh-en/tokens.txt",
+]
+BAKER_PIECES = [
+    "tts/matcha-icefall-zh-baker/model-steps-3.onnx",
+    "tts/matcha-icefall-zh-baker/vocos-22khz-univ.onnx",
+    "tts/matcha-icefall-zh-baker/lexicon.txt",
+    "tts/matcha-icefall-zh-baker/tokens.txt",
+]
+MELO_PIECES = [
+    "tts/melo/model.int8.onnx",
+    "tts/melo/tokens.txt",
+    "tts/melo/lexicon.txt",
+    "tts/melo/phone.fst",
+    "tts/melo/new_heteronym.fst",
+    "tts/melo/number.fst",
+    "tts/melo/date.fst",
+]
+# 全量齐装口径（/health modelCount 与 /models/download 缺省 items）：
+# 八件基础 + 默认引擎件 + baker/melo 回退件（磁盘保留=可回切，仍算齐装必需；去重保序）。
+_TTS_FALLBACK_PIECES = {"matcha": BAKER_PIECES + MELO_PIECES,
+                        "baker": MATCHA_PIECES + MELO_PIECES,
+                        "melo": MATCHA_PIECES + BAKER_PIECES}[TTS_ENGINE]
+MODEL_PIECES = list(dict.fromkeys(EIGHT_PIECES + _TTS_FALLBACK_PIECES))
+MODEL_PIECES_TOTAL = len(MODEL_PIECES)
 
 # ---------------------------------------------------------------- MeloTTS TTS
 # 离线 TTS 兜底（2026-12-23 李浩听了试听件拍板接入）：sherpa-onnx OfflineTts +
 # vits-melo-tts-zh_en（中文+英文 1 speaker，int8）。模型加载 1.91s 实测——常驻
 # 单例不重复加载；首次调用时才加载（延迟加载，避免拖慢 ASR 服务启动）。
 _tts_obj = None
+_tts_engine_loaded = None  # 当前已加载引擎（matcha|melo），作 engine 参数与加载态一致性判据
 _tts_lock = threading.Lock()
+# 合成串行锁（12-23 分段流式接入）：sherpa OfflineTts 单实例并发 generate 会炸会话
+# （OutputError），前端预取窗会并行打两发 /tts/synthesize——合成必须串行。
+_tts_synth_lock = threading.Lock()
 
 def _tts_ensure():
-    """加载 MeloTTS（常驻单例）。返回 OfflineTts 实例或 None（加载失败不挡主链）。"""
-    global _tts_obj
+    """加载本地 TTS（常驻单例，引擎由 VF_TTS_ENGINE 选：默认 matcha，melo 回退）。
+    返回 OfflineTts 实例或 None（加载失败不挡主链）。不双载：同一时刻只有选中引擎的模型。"""
+    global _tts_obj, _tts_engine_loaded
     if _tts_obj is not None:
         return _tts_obj
     with _tts_lock:
@@ -117,38 +177,69 @@ def _tts_ensure():
             return _tts_obj
         try:
             import sherpa_onnx
-            d = os.path.join(MODELS_ROOT, "tts", "melo")
-            model_p = os.path.join(d, "model.int8.onnx")
-            if not os.path.isfile(model_p):
-                log("MeloTTS model missing: " + model_p)
-                return None
-            vits = sherpa_onnx.OfflineTtsVitsModelConfig(
-                model=model_p,
-                tokens=os.path.join(d, "tokens.txt"),
-                lexicon=os.path.join(d, "lexicon.txt"),
-                data_dir=d,
-                noise_scale=0.667, noise_scale_w=0.8, length_scale=1.0,
-            )
-            cfg = sherpa_onnx.OfflineTtsConfig(
-                model=sherpa_onnx.OfflineTtsModelConfig(vits=vits),
-                rule_fsts=",".join(os.path.join(d, f) for f in
-                    ("phone.fst", "new_heteronym.fst", "number.fst", "date.fst")),
-                max_num_sentences=1,
-            )
+            if TTS_ENGINE in ("matcha", "baker"):
+                d = os.path.join(MODELS_ROOT, "tts",
+                                 "matcha-icefall-zh-en" if TTS_ENGINE == "matcha"
+                                 else "matcha-icefall-zh-baker")
+                acoustic_p = os.path.join(d, "model-steps-3.onnx")
+                voc_name = ("vocos-16khz-univ.onnx" if TTS_ENGINE == "matcha"
+                            else "vocos-22khz-univ.onnx")
+                vocoder_p = os.path.join(d, voc_name)
+                if not (os.path.isfile(acoustic_p) and os.path.isfile(vocoder_p)):
+                    log("MatchaTTS[%s] model missing: %s" % (TTS_ENGINE, acoustic_p))
+                    return None
+                matcha = sherpa_onnx.OfflineTtsMatchaModelConfig(
+                    acoustic_model=acoustic_p,
+                    vocoder=vocoder_p,
+                    tokens=os.path.join(d, "tokens.txt"),
+                    lexicon=os.path.join(d, "lexicon.txt"),
+                    # zh-en 专属：espeak-ng-data（tar 自带；baker 无此目录，传空串无害）
+                    data_dir=os.path.join(d, "espeak-ng-data") if TTS_ENGINE == "matcha" else "",
+                )
+                model_cfg = sherpa_onnx.OfflineTtsModelConfig(
+                    matcha=matcha, num_threads=4)
+                fst_names = (("phone-zh.fst", "date-zh.fst", "number-zh.fst")
+                             if TTS_ENGINE == "matcha"
+                             else ("phone.fst", "number.fst", "date.fst"))
+                rule_fsts = ",".join(os.path.join(d, f)
+                                     for f in fst_names
+                                     if os.path.isfile(os.path.join(d, f)))
+            else:  # melo 回退
+                d = os.path.join(MODELS_ROOT, "tts", "melo")
+                model_p = os.path.join(d, "model.int8.onnx")
+                if not os.path.isfile(model_p):
+                    log("MeloTTS model missing: " + model_p)
+                    return None
+                vits = sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=model_p,
+                    tokens=os.path.join(d, "tokens.txt"),
+                    lexicon=os.path.join(d, "lexicon.txt"),
+                    data_dir=d,
+                    noise_scale=0.667, noise_scale_w=0.8, length_scale=1.0,
+                )
+                model_cfg = sherpa_onnx.OfflineTtsModelConfig(vits=vits, num_threads=4)
+                rule_fsts = ",".join(os.path.join(d, f)
+                                     for f in ("phone.fst", "new_heteronym.fst",
+                                               "number.fst", "date.fst"))
+            cfg = sherpa_onnx.OfflineTtsConfig(model=model_cfg, max_num_sentences=1)
+            if rule_fsts:
+                cfg.rule_fsts = rule_fsts
             t0 = time.time()
             _tts_obj = sherpa_onnx.OfflineTts(cfg)
-            log("MeloTTS loaded in %.2fs" % (time.time() - t0))
+            _tts_engine_loaded = TTS_ENGINE
+            log("%s loaded in %.2fs" % ("MatchaTTS" if TTS_ENGINE == "matcha" else "MeloTTS",
+                                        time.time() - t0))
             return _tts_obj
         except Exception as e:  # noqa: BLE001
-            log("MeloTTS load fail: %r" % e)
+            log("TTS load fail (engine=%s): %r" % (TTS_ENGINE, e))
             return None
 
 
 def models_ready(root: str = None):
-    """八件齐装检查：返回缺失相对路径列表（空=齐）。存在+字节>0 即算。"""
+    """全量齐装检查（8 基础件+TTS 引擎件）：返回缺失相对路径列表（空=齐）。存在+字节>0 即算。"""
     r = root or MODELS_ROOT
     missing = []
-    for rel in EIGHT_PIECES:
+    for rel in MODEL_PIECES:
         p = os.path.join(r, rel)
         try:
             if not (os.path.exists(p) and os.path.getsize(p) > 0):
@@ -235,6 +326,60 @@ DL_SOURCES = {
     "tts/melo/date.fst": {
         "urls": ["https://hf-mirror.com/csukuangfj/vits-melo-tts-zh_en/resolve/main/date.fst"],
         "expect_bytes": 59154},
+    # MatchaTTS zh-en 默认引擎件（2026-12-24 李浩听 zhen-zh 拍板切换）：gh-proxy tar 主源
+    # （79,033,838B sha256=271b804af570… 实测）+ hf-mirror csukuangfj/matcha-icefall-zh-en
+    # 备源（HEAD 实测在）。vocos-16khz-univ 专属（22khz 拒载坐实）。SHA 实测值全件闸。
+    "tts/matcha-icefall-zh-en/model-steps-3.onnx": {
+        "urls": ["tar|matcha-icefall-zh-en.tar.bz2|model-steps-3.onnx|https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-en.tar.bz2",
+                 "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/model-steps-3.onnx"],
+        "expect_bytes": 75717082,
+        "expect_sha256": "524286bf6cf11be78393e28561e0115d977c7dd7d9d05653827655d7623e2ca8"},
+    "tts/matcha-icefall-zh-en/vocos-16khz-univ.onnx": {
+        "urls": ["https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-16khz-univ.onnx"],
+        "expect_bytes": 53882848,
+        "expect_sha256": "b599142a1fb8"},
+    "tts/matcha-icefall-zh-en/lexicon.txt": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/lexicon.txt"],
+        "expect_bytes": 1400278},
+    "tts/matcha-icefall-zh-en/tokens.txt": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-en/resolve/main/tokens.txt"],
+        "expect_bytes": 21146},
+    # MatchaTTS baker 回退引擎件（2026-12-23 接入；切回 baker=VF_TTS_ENGINE=baker）：
+    # 主件走 gh-proxy tar 直链（实测 75,447,964B sha256=5708a0b8…，内含 onnx/lexicon/
+    # tokens/fst/dict），vocos vocoder 单件（53,884,024B sha256=0574a135…）；hf-mirror
+    # csukuangfj/matcha-icefall-zh-baker 仓直文件做备源（当日 HEAD 实测在）。SHA 全件闸。
+    "tts/matcha-icefall-zh-baker/model-steps-3.onnx": {
+        "urls": ["tar|matcha-icefall-zh-baker.tar.bz2|model-steps-3.onnx|https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-baker.tar.bz2",
+                 "https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/model-steps-3.onnx"],
+        "expect_bytes": 75624612,
+        "expect_sha256": "47be2d1fab9b6ae851d22c67ba4438a93f454aeb9dd0d061e0fa357ae19143f8"},
+    "tts/matcha-icefall-zh-baker/vocos-22khz-univ.onnx": {
+        "urls": ["https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-22khz-univ.onnx"],
+        "expect_bytes": 53884024,
+        "expect_sha256": "0574a135aa1db2de6e181050db2ec528496cacd4a4701fc5d7faf9f9804c0081"},
+    "tts/matcha-icefall-zh-baker/lexicon.txt": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/lexicon.txt"],
+        "expect_bytes": 1363705,
+        "expect_sha256": "38b886d46aefa50da6322a64d72fd595d5f4fae1051adb160d647541b1e0a4a2"},
+    "tts/matcha-icefall-zh-baker/tokens.txt": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/tokens.txt"],
+        "expect_bytes": 19591,
+        "expect_sha256": "56209b2bf609d5ac1d66ede6dae7bf5254bd3f8aa24c4a6823713d5b884d87ba"},
+    "tts/matcha-icefall-zh-baker/phone.fst": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/phone.fst",
+                 "tar|matcha-icefall-zh-baker.tar.bz2|phone.fst|https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-baker.tar.bz2"],
+        "expect_bytes": 88630,
+        "expect_sha256": "1ac2b6fa56b1442320c4de7db08353bab8963a2b57f365eebcdd3a2d3562f8d7"},
+    "tts/matcha-icefall-zh-baker/number.fst": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/number.fst",
+                 "tar|matcha-icefall-zh-baker.tar.bz2|number.fst|https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-baker.tar.bz2"],
+        "expect_bytes": 64482,
+        "expect_sha256": "743f402181fcfebf76cc2f0546b71fa26476e626fbe4e460fb7b4c3a7a8bd5bd"},
+    "tts/matcha-icefall-zh-baker/date.fst": {
+        "urls": ["https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker/resolve/main/date.fst",
+                 "tar|matcha-icefall-zh-baker.tar.bz2|date.fst|https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/matcha-icefall-zh-baker.tar.bz2"],
+        "expect_bytes": 59154,
+        "expect_sha256": "eb8aa079ae3cb81d8f4404992f39d61a0cb990947512b5b8d1e54d1f6980e718"},
 }
 _DL_UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
@@ -283,12 +428,28 @@ def _dl_fetch_to_part(url, part_path, resume_from=0):
 
 
 def _dl_one(rel, target_root):
-    """下载/拷贝单件到 target_root/rel。走 DL_SOURCES 源序，字节数对上才原子改名。"""
+    """下载/拷贝单件到 target_root/rel。走 DL_SOURCES 源序，字节数/SHA 对上才原子改名。
+    2026-12-23 并发化：普通直链/tar 源走 fastdl_core（N 路 Range 分片并发+分片断点
+    续传+SHA 闸），local: 源保持原样（本机拷贝无网络）。"""
     spec = DL_SOURCES[rel]
     dest = os.path.join(target_root, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     expect = spec["expect_bytes"]
-    _dl_progress_update(current=rel, currentPct=0)
+    expect_sha = spec.get("expect_sha256")
+    _dl_progress_update(current=rel, currentPct=0, currentBytes=0)
+
+    def _prog(delta):
+        # 并发分片的增量回调 → 汇入整件进度。tar| 源的分母用包总字节（expect 是
+        # 包内 member 的字节数，直接拿它做分母会瞬间顶满又长期停 100%）。
+        try:
+            denom = _dl_state.get("currentDenom") or expect
+            with _dl_lock:
+                cur = _dl_state.get("currentBytes", 0) + delta
+                _dl_state["currentBytes"] = cur
+                _dl_state["currentPct"] = min(100, int(cur * 100 / denom)) if denom else 0
+        except Exception:
+            pass
+
     for src in spec["urls"]:
         try:
             if src.startswith("local:"):
@@ -307,14 +468,55 @@ def _dl_one(rel, target_root):
                 os.replace(tmp, dest)
                 _dl_progress_update(done=_dl_state["done"] + 1, current="", currentPct=100)
                 return True
+            if src.startswith("tar|"):
+                # tar|包名|包内member|URL（2026-12-23 matcha 系）：并发下整包 .part →
+                # tarfile 抽指定 member → SHA/字节双闸 → 落位。包缓存同目录共享，
+                # 七件只下一次包。
+                try:
+                    _, arcname, member_name, url = src.split("|", 3)
+                except ValueError:
+                    raise RuntimeError("bad tar| source: " + src[:80])
+                _dl_progress_update(currentDenom=75447964 + 53884024)  # matcha tar 包近似总大小（进度分母）
+                arc_part = dest + ".dl." + arcname + ".part"
+                arc_full = dest + ".dl." + arcname
+                if not (os.path.exists(arc_full) and os.path.getsize(arc_full) > 0):
+                    r = fastdl_core.fastdl_fetch(
+                        [url], arc_part if not os.path.exists(arc_full) else arc_full,
+                        nseg=FASTDL_SEG, timeout=90, progress=_prog,
+                        log=lambda m: _dl_log(m))
+                    if not r.get("ok"):
+                        raise RuntimeError("tar dl fail: %s" % r.get("err"))
+                    if not os.path.exists(arc_full):
+                        os.replace(arc_part, arc_full)
+                _dl_log("tar cached %s, extracting %s..." % (arcname, member_name))
+                with tarfile.open(arc_full, "r:bz2") as tf:
+                    cand = [m for m in tf.getmembers()
+                            if m.isfile() and os.path.basename(m.name) == member_name]
+                    if not cand:
+                        raise RuntimeError("%s not found in tar" % member_name)
+                    big = max(cand, key=lambda m: m.size)
+                    data = tf.extractfile(big).read()
+                sha = hashlib.sha256(data).hexdigest()
+                if expect_sha and not sha.startswith(expect_sha):
+                    raise RuntimeError("member sha %s != expect" % sha[:12])
+                if len(data) != expect:
+                    raise RuntimeError("extracted %d != expect %d" % (len(data), expect))
+                with open(dest + ".dl", "wb") as f:
+                    f.write(data)
+                os.replace(dest + ".dl", dest)
+                _dl_progress_update(done=_dl_state["done"] + 1, current="", currentPct=100,
+                                    currentBytes=0, currentDenom=0)
+                return True
             if src.startswith("tar+"):
-                # tar.bz2 包：下到 .part → tarfile 解包找 model.int8.onnx → 校验字节 → 落位
-                import tarfile
+                # tar.bz2 包（旧格式，punct 用）：并发下到 .part → tarfile 解包找
+                # model.int8.onnx → 校验字节 → 落位
                 tmp = dest + ".part"
-                total = _dl_fetch_to_part(src[4:], tmp, 0)
+                r = fastdl_core.fastdl_fetch(
+                    [src[4:]], tmp, nseg=FASTDL_SEG, timeout=90, progress=_prog,
+                    log=lambda m: _dl_log(m))
+                if not r.get("ok"):
+                    raise RuntimeError("tar dl fail: %s" % r.get("err"))
                 size_now = os.path.getsize(tmp)
-                if total is not None and size_now != total:
-                    raise RuntimeError("tar bytes %d != server %d" % (size_now, total))
                 _dl_log("tar downloaded %d, extracting..." % size_now)
                 with tarfile.open(tmp, "r:bz2") as tf:
                     cand = [m for m in tf.getmembers()
@@ -329,19 +531,20 @@ def _dl_one(rel, target_root):
                 with open(dest + ".dl", "wb") as f:
                     f.write(data)
                 os.replace(dest + ".dl", dest)
-                _dl_progress_update(done=_dl_state["done"] + 1, current="", currentPct=100)
+                _dl_progress_update(done=_dl_state["done"] + 1, current="", currentPct=100,
+                                    currentBytes=0)
                 return True
-            # 普通 http(s) 直链：Range 断点续传，字节数对上才 rename
+            # 普通 http(s) 直链：fastdl_core 分段并发（Range 断点续传+SHA 闸）
             tmp = dest + ".part"
-            resume = os.path.getsize(tmp) if os.path.exists(tmp) else 0
-            total = _dl_fetch_to_part(src, tmp, resume)
-            size_now = os.path.getsize(tmp)
-            if total is not None and size_now != total:
-                raise RuntimeError("bytes %d != server total %d" % (size_now, total))
-            if size_now != expect:
-                raise RuntimeError("bytes %d != expect %d" % (size_now, expect))
-            os.replace(tmp, dest)
-            _dl_progress_update(done=_dl_state["done"] + 1, current="", currentPct=100)
+            r = fastdl_core.fastdl_fetch(
+                [src], tmp, expect_bytes=expect, expect_sha256=expect_sha,
+                nseg=FASTDL_SEG, timeout=90, progress=_prog,
+                log=lambda m: _dl_log(m))
+            if not r.get("ok"):
+                raise RuntimeError("dl fail: %s" % r.get("err"))
+            os.replace(tmp, dest)  # fastdl_core 只保证 tmp 完整，落位在此处
+            _dl_progress_update(done=_dl_state["done"] + 1, current="", currentPct=100,
+                                currentBytes=0)
             return True
         except Exception as e:  # noqa: BLE001
             _dl_log("source failed for %s: %r" % (rel[:48], e))
@@ -380,12 +583,17 @@ def _dl_worker(rels, target_root):
 
 def api_models_download(body):
     """POST /models/download {dir?, items?}: 对缺失件（按 expect 字节口径）串行下载。防重入。
-    items 缺省=EIGHT_PIECES（八件齐装口径）；传 items=["asr/streaming-zipformer/..."] 可
-    指定额外件（如流式模型四件，与现役 sense-voice 并存不覆盖）。"""
+    items 缺省=MODEL_PIECES（8 基础件+TTS 引擎件，2026-12-23 起 15 件口径）；传
+    items=["asr/streaming-zipformer/..."] 可指定额外件（如流式模型四件，与现役并存不覆盖）。
+    兼容闸：旧客户端（client.js 已存设备版）会显式传 melo 七件——引擎为 matcha 时自动
+    扩成 matcha+melo 全套 TTS 件，避免"按 melo 清单下齐但 /tts/ready 查 matcha 仍不齐"的死循环。"""
     d = str((body or {}).get("dir") or "").strip() or MODELS_ROOT
     if not os.path.isdir(d):
         return {"ok": False, "error": "目录不存在: " + d}
-    items = (body or {}).get("items") or EIGHT_PIECES
+    items = (body or {}).get("items") or MODEL_PIECES
+    if TTS_ENGINE == "matcha" and any(r.startswith("tts/melo/") for r in items) \
+            and not any(r.startswith("tts/matcha") for r in items):
+        items = list(dict.fromkeys(list(items) + MATCHA_PIECES))
     unknown = [r for r in items if r not in DL_SOURCES]
     if unknown:
         return {"ok": False, "error": "未知模型件: " + ", ".join(unknown)}
@@ -393,16 +601,16 @@ def api_models_download(body):
                if not (os.path.exists(os.path.join(d, rel))
                        and os.path.getsize(os.path.join(d, rel)) == DL_SOURCES[rel]["expect_bytes"])]
     if not missing:
-        return {"ok": True, "state": "ready", "missing": [], "message": "八件已齐，无需下载"}
+        return {"ok": True, "state": "ready", "missing": [], "message": "模型已齐，无需下载"}
     with _dl_lock:
         if _dl_state["running"]:
             return {"ok": True, "state": "running", "message": "已有下载批在跑",
                     "progress": {k: _dl_state[k] for k in ("total", "done", "current", "currentPct", "failed")}}
         _dl_state.update({"running": True, "total": len(missing), "done": 0,
-                          "current": "", "currentPct": 0, "failed": [], "log": []})
+                          "current": "", "currentPct": 0, "currentBytes": 0, "failed": [], "log": []})
     threading.Thread(target=_dl_worker, args=(missing, d), daemon=True).start()
     return {"ok": True, "state": "started", "missing": missing,
-            "message": "开始下载 %d 件（串行，进度见 GET /models/download/progress）" % len(missing)}
+            "message": "开始下载 %d 件（并发分片，进度见 GET /models/download/progress）" % len(missing)}
 
 
 def api_models_download_progress():
@@ -512,19 +720,11 @@ HISTORY_MAX_AGE_S = 24 * 3600
 _history_lock = threading.Lock()
 def api_models_browse(path):
     """GET /models/browse?path=…：列子目录（点选式目录浏览的后端）。
-    安全边界：手机只允许 /sdcard 下（防穿越）；PC 允许任意盘符下的目录。
-    path 空/哨兵 → PC 返回盘符列表层（dirs=盘符，parent=None）；手机仍默认 /sdcard。
-    返回子目录名列表（不含文件）+ 当前路径 + parent（上一级）。"""
-    p = (path or "").strip()
-    # PC 盘符列表层：path 为空 或等于哨兵 → 返回所有存在盘符作为目录项（parent=null）。
-    # 手机（POSIX）不进这一层，path 空仍默认 /sdcard，语义不变。
-    if os.name == "nt" and (p == "" or p == ROOTS_PATH):
-        roots = _browse_roots()
-        return {"ok": True, "path": ROOTS_PATH, "dirs": roots, "parent": None, "roots": True}
-    p = p or DEFAULT_BROWSE_ROOT
+    安全边界：只允许 /sdcard 下（防穿越）；返回子目录名列表（不含文件）+ 当前路径。"""
+    p = (path or "").strip() or "/sdcard"
     p = os.path.normpath(p)
-    if not is_browse_allowed(p):
-        return {"ok": False, "error": "只允许浏览 %s 下目录" % DEFAULT_BROWSE_ROOT, "path": p}
+    if not (p == "/sdcard" or p.startswith("/sdcard/")):
+        return {"ok": False, "error": "只允许浏览 /sdcard 下目录", "path": p}
     if not os.path.isdir(p):
         return {"ok": False, "error": "目录不存在", "path": p}
     dirs = []
@@ -538,13 +738,7 @@ def api_models_browse(path):
                 pass
     except OSError as e:
         return {"ok": False, "error": str(e), "path": p}
-    # 盘根（如 C:\、D:\）的"上一级"回到盘符列表层（Windows）；子目录上一级为父目录。
-    # POSIX 保持原语义：/sdcard 的上一级为 None，其余取父目录。
-    if os.name == "nt":
-        d = os.path.dirname(p)
-        parent = d if (d and d != p) else ROOTS_PATH
-    else:
-        parent = None if p == DEFAULT_BROWSE_ROOT else os.path.dirname(p)
+    parent = os.path.dirname(p) if p != "/sdcard" else None
     return {"ok": True, "path": p, "dirs": dirs, "parent": parent}
 
 
@@ -715,13 +909,17 @@ def make_wav(pcm: bytes, rate: int) -> bytes:
 ENGINE_BASE = "http://127.0.0.1:3092"
 _deliver_impl = None  # 由 retriever 取证后注入；见 deliver.py
 
-def deliver_text(text: str, mode: str = "queue"):
-    """投递包装（二期段3 起支持 mode：queue=排队 / steer=插话打断当前回复）。"""
+def deliver_text(text: str, mode: str = "queue", session_id: str = ""):
+    """投递包装（二期段3 起支持 mode；2026-12-23 起支持显式 session_id 定向投递）。
+
+    session_id 空=服务端回退挑选（updatedAt 最新、**不限预设**——李浩 2026-12-23
+    口径）；非空=显式定向（session- 前缀校验，裸 UUID=子代理会话在门口拦）。
+    """
     global _deliver_impl
     if _deliver_impl is None:
         import deliver  # 同目录 deliver.py
         _deliver_impl = deliver.deliver_text
-    return _deliver_impl(text, mode=mode)
+    return _deliver_impl(text, mode=mode, session_id=session_id)
 
 # ---------------------------------------------------------------- HTTP
 MIME = {
@@ -781,7 +979,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # 2026-12-23：放行自定义 header（GUI 跨源 3092→8737 要带 X-Target-Session，
+        # 独立语音页已带 X-Voice-Wake/X-VAD-Start/End；缺了它预检就 403 拦掉真请求）
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, X-Target-Session, X-Voice-Wake, X-VAD-Start, X-VAD-End")
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
@@ -792,19 +993,21 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/health":
             self._json(200, {"ok": True, "asrLoaded": ASR_CORE.rec is not None,
                              "model": "sense-voice-small-int8",
+                             "ttsEngine": TTS_ENGINE,
                              "modelsRoot": MODELS_ROOT,
                              "ready": models_ready(),
-                             "modelCount": "%d/8" % sum(
-                                 1 for _p in EIGHT_PIECES
-                                 if os.path.exists(os.path.join(MODELS_ROOT, _p)))})
+                             "modelCount": "%d/%d" % (
+                                 sum(1 for _p in MODEL_PIECES
+                                     if os.path.exists(os.path.join(MODELS_ROOT, _p))),
+                                 MODEL_PIECES_TOTAL)})
         elif path == "/models/check":
-            # 模型目录切换校验（2026-12-23 定案）：GET ?dir=绝对路径 → 八件齐装检查，
+            # 模型目录切换校验（2026-12-23 定案）：GET ?dir=绝对路径 → 全量齐装检查，
             # 空 dir=默认根。只读不改任何东西，前端切换前预检用。
             try:
                 qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
                 d = (qs.get("dir", [""])[0] or "").strip() or MODELS_ROOT
                 if not os.path.isdir(d):
-                    self._json(200, {"ok": True, "dir": d, "missing": EIGHT_PIECES,
+                    self._json(200, {"ok": True, "dir": d, "missing": MODEL_PIECES,
                                      "error": "目录不存在"})
                 else:
                     self._json(200, {"ok": True, "dir": d, "missing": models_ready(d)})
@@ -815,15 +1018,27 @@ class Handler(BaseHTTPRequestHandler):
             with _bargein_lock:
                 self._json(200, {"ok": True, "bargein": _bargein["on"]})
         elif path == "/tts/ready":
-            # 本地TTS 就绪检查（2026-12-23 新用户全自动拉取）：七件齐+模型可加载
-            d = os.path.join(MODELS_ROOT, "tts", "melo")
-            need = ["model.int8.onnx", "tokens.txt", "lexicon.txt",
-                    "phone.fst", "new_heteronym.fst", "number.fst", "date.fst"]
+            # 本地TTS 就绪检查：按 VF_TTS_ENGINE 选中的引擎出清单
+            # （matcha=zh-en 四件 / baker=baker 四件 / melo=七件），前端切引擎预检用。
+            if TTS_ENGINE == "matcha":
+                d = os.path.join(MODELS_ROOT, "tts", "matcha-icefall-zh-en")
+                need = ["model-steps-3.onnx", "vocos-16khz-univ.onnx",
+                        "lexicon.txt", "tokens.txt"]
+            elif TTS_ENGINE == "baker":
+                d = os.path.join(MODELS_ROOT, "tts", "matcha-icefall-zh-baker")
+                need = ["model-steps-3.onnx", "vocos-22khz-univ.onnx",
+                        "lexicon.txt", "tokens.txt"]
+            else:
+                d = os.path.join(MODELS_ROOT, "tts", "melo")
+                need = ["model.int8.onnx", "tokens.txt", "lexicon.txt",
+                        "phone.fst", "new_heteronym.fst", "number.fst", "date.fst"]
             missing = [f for f in need
                        if not (os.path.exists(os.path.join(d, f))
                                and os.path.getsize(os.path.join(d, f)) > 0)]
             self._json(200, {"ok": True, "ready": not missing, "missing": missing,
-                             "loaded": _tts_obj is not None, "dir": d})
+                             "engine": TTS_ENGINE,
+                             "loaded": _tts_obj is not None,
+                             "engineLoaded": _tts_engine_loaded, "dir": d})
         elif path == "/models/browse":
             qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
             self._json(200, api_models_browse(qs.get("path", [""])[0]))
@@ -953,32 +1168,78 @@ class Handler(BaseHTTPRequestHandler):
                 sys.executable, [sys.executable] + sys.argv, env)).start()
             return
         if path == "/tts/synthesize":
-            # MeloTTS 离线合成（2026-12-23 接入）：入参 {text} → 返回 audio/wav。
-            # 模型常驻单例（首次调用加载 1.91s 实测）。前端朗读链离线分支走这。
+            # 本地 TTS 离线合成（2026-12-23 接入；引擎=VF_TTS_ENGINE，默认 matcha，
+            # melo 回退）：入参 {text, speed?, engine?} → 返回 audio/wav。模型常驻单例
+            # （matcha 加载 ~2.2s / melo ~1.9s 实测）。前端朗读链离线分支走这。
             try:
                 bj = json.loads(body.decode("utf-8") or "{}")
                 text = str(bj.get("text") or "").strip()
+                # 语速（12-23 分段流式）：speed>1 更快，与晓晓 +10% 口径对齐；
+                # 夹取 0.5~2.0 防注入怪值。
+                try:
+                    speed = float(bj.get("speed", 1.1))
+                except (TypeError, ValueError):
+                    speed = 1.1
+                speed = max(0.5, min(2.0, speed))
+                # 引擎指定（可选）：缺省=VF_TTS_ENGINE；只能选已加载或未加载引擎，
+                # 不双载——已加载 A 引擎时指定 B 返回 409（切引擎=重启或改 env）。
+                eng = str(bj.get("engine") or TTS_ENGINE).strip().lower()
+                if eng not in ("matcha", "melo"):
+                    eng = TTS_ENGINE
+                # 英文谐音兜底开关（2026-12-24 李浩令"谐音兜底你试试"）：
+                # 请求级 ?phon:true/false > 环境变量 VF_TTS_PHONETIC(1/0) > 默认开。
+                # 默认全引擎开（lead 01:20 批准）：zh-en 双语但英文词条覆盖不全，
+                # 音译汉字必进 lexicon，谐音仍是有效解法；melo/系统语音本来懂英文，
+                # 开着无益也无害，个别请求可用 phon:false 关。
+                phon_env = os.environ.get("VF_TTS_PHONETIC")
+                phon_default = True if phon_env is None else phon_env.strip() not in ("0", "false", "off")
+                phon = bool(bj.get("phon")) if isinstance(bj.get("phon"), bool) else phon_default
+                if _tts_obj is not None and _tts_engine_loaded != eng:
+                    self._json(409, {"ok": False,
+                                     "error": "engine %s loaded, %s needs restart (VF_TTS_ENGINE)" % (
+                                         _tts_engine_loaded, eng),
+                                     "loaded": _tts_engine_loaded})
+                    return
             except ValueError:
                 self._json(400, {"ok": False, "error": "bad json"})
                 return
             if not text:
                 self._json(400, {"ok": False, "error": "text required"})
                 return
+            # 谐音兜底（phon=True 时）：英文词→中文谐音（三层瀑布：整词表→音节拼读→
+            # 字母名）。只动含 ASCII 字母的 token，中文/数字/标点逐字节不碰；日志记
+            # 改写前后，供试听对照与回归排查。
+            if phon and phonetic_fallback is not None:
+                t_pho = phonetic_fallback.transliterate(text, True)
+                if t_pho != text:
+                    log("TTS-PHON on text40=%r -> %r" % (text[:40], t_pho[:40]))
+                    text = t_pho
             tts = _tts_ensure()
             if tts is None:
-                self._json(500, {"ok": False, "error": "MeloTTS unavailable"})
+                self._json(500, {"ok": False, "error": "TTS unavailable (engine=%s, model missing?)" % TTS_ENGINE})
                 return
             try:
                 import numpy as np
                 t0 = time.time()
-                audio = tts.generate(text[:1000])
+                with _tts_synth_lock:
+                    audio = tts.generate(text[:1000], speed=speed)
                 samples = np.asarray(audio.samples, dtype=np.float32).ravel()
                 sr = int(audio.sample_rate)
+                # 首尾静音裁剪（12-23 分段流式）：MeloTTS 尾部固定 ~0.18s/首部 ~0.06-0.12s
+                # 静音，分段播放时段间空隙直接吃它——裁到 30ms/80ms 余量，ready 即播段
+                # 的空隙可进 300ms 量级（合成欠账段的空隙是 RTF>1 物理界，裁剪救不了）。
+                idx = np.where(np.abs(samples) > 0.01)[0]
+                if idx.size:
+                    lo = max(0, int(idx[0]) - int(0.03 * sr))
+                    hi = min(samples.shape[0], int(idx[-1]) + int(0.08 * sr))
+                    samples = samples[lo:hi]
                 n = int(samples.shape[0])
                 rtf = (time.time() - t0) / (n / sr) if n else 0
                 pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2")
                 wav_bytes = make_wav(pcm.tobytes(), sr)
-                log("TTS-SYNTH ok text30=%r dur=%.2fs rtf=%.2f" % (text[:30], audio.samples.shape[0] / sr, rtf))
+                _dur = n / sr
+                log("TTS-SYNTH ok engine=%s speed=%.2f text30=%r dur=%.2fs rtf=%.2f" % (
+                    _tts_engine_loaded, speed, text[:30], _dur, rtf))
                 self._send(200, wav_bytes, "audio/wav")
             except Exception as e:  # noqa: BLE001
                 self._json(500, {"ok": False, "error": str(e)[:120]})
@@ -999,6 +1260,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/asr":
             try:
                 pcm, rate = to_pcm16(body)
+                # 2026-12-23 会话定向：/asr 只转写不投递，这里回显调用方带来的目标
+                # 会话（header 透传先例=X-VAD-Start/End），GUI 用它在响应里核对链路；
+                # 真正消费在 /deliver（body targetSession 或同名 header）。
+                _tgt_hdr = (self.headers.get("X-Target-Session") or "").strip()
                 # 声纹门禁（专注模式默认开）：非主人声连 /asr 都不打，直接 403
                 prof_raw = None
                 try:
@@ -1006,7 +1271,16 @@ class Handler(BaseHTTPRequestHandler):
                         prof_raw = json.load(_f)
                 except (OSError, ValueError):
                     prof_raw = None
-                gate_enabled = bool((prof_raw or {}).get("enabled", True))
+                # 2026-12-24 开箱律：profile 文件不存在/空（无任何向量）时门禁默认关——
+                # 新用户开箱态=没有声纹库，专注门禁此时没有可比对的身份，开着只会
+                # 把第一句话拒在门外。profile 存在且有向量时，enabled 字段说了算。
+                def _prof_has_vector(p):
+                    return any(len((s or {}).get("vectors") or []) > 0
+                               for s in ((p or {}).get("speakers") or []))
+                gate_enabled = (
+                    bool((prof_raw or {}).get("enabled", True))
+                    and _prof_has_vector(prof_raw)
+                )
                 # TenVAD 段结构复核（11:20 立项路 A，11:25 实测落地）：在 CAM++ 之前，
                 # 过滤结构不完整/短伪段（零痕迹）。VF_TENVAD_ENABLE=0 可关（默认开）。
                 # 边界（11:25 实测）：拦短伪段/断半段；真·人声杂音（TV/家人）它和 silero
@@ -1045,6 +1319,13 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         log("VOICE-GATE pass score=%s thr=%s speaker=%r"
                             % (g["score"], g["threshold"], g.get("speaker")))
+                # 2026-12-24 开箱律：模型没加载（缺依赖/缺模型/预热失败）不再 500 裸
+                # AttributeError，明确 503 + 补齐指引（管理页 /models/download 一键补）。
+                if ASR_CORE.rec is None:
+                    log("ASR 503 model not loaded (missing deps/models?)")
+                    self._json(503, {"error": "语音模型未就绪：缺少依赖或模型文件（首次使用请下载模型，约239MB）",
+                                     "hint": "model_missing"})
+                    return
                 text, ms = ASR_CORE.transcribe_pcm(pcm, rate)
                 dur = len(pcm) / 32000.0
                 # 历史缓存（08:16 声纹 UX 升级单）：过 VAD 的段落滚动留存，给"历史语音标记为声纹"用
@@ -1067,6 +1348,8 @@ class Handler(BaseHTTPRequestHandler):
                 log("ASR 200 in=%dB dur=%.1fs %dHz ms=%d text30=%r"
                     % (len(body), dur, rate, ms, text[:30]))
                 resp = {"text": text, "ms": ms}
+                if _tgt_hdr:
+                    resp["targetSession"] = _tgt_hdr  # 回显（不截断，供前端核对）
                 if gate_enabled:
                     # 09:52 多 focus 身份：pass 时带说话人（投递前缀用）
                     if g.get("speaker"):
@@ -1251,11 +1534,24 @@ class Handler(BaseHTTPRequestHandler):
                     log("SPEAKER-DROP got=%r target=%r text30=%r"
                         % (speaker, TARGET_SPEAKER, text[:30]))
                     self._json(403, {"rejected": "speaker", "hint": "not_target",
-                                     "got": speaker, "target": TARGET_SPEAKER})
+                                      "got": speaker, "target": TARGET_SPEAKER})
                     return
+                # ==== 2026-12-23 会话定向（李浩口径：投「点麦克风时的当前会话」，
+                # 不限预设）==== body.targetSession 优先，X-Target-Session header 兜底
+                # （双通道，GUI 两侧都好传）；防呆=deliver.pick_target 门口 session- 前缀
+                # 校验，裸 UUID（子代理会话）报 400 拒投；非法形状一律 400 零痕迹。
+                _sid = str(obj.get("targetSession") or "").strip() or \
+                    (self.headers.get("X-Target-Session") or "").strip()
+                if _sid and not _sid.startswith("session-"):
+                    log("DELIVER 400 sid-shape=%r" % _sid[:20])
+                    self._json(400, {"error": "targetSession 须 session- 前缀（裸 UUID=子代理会话，不投）",
+                                     "got": _sid[:24]})
+                    return
+                if _sid:
+                    log("DELIVER-TARGET explicit sid=%s" % _sid[:24])
                 # 投递统一加 [语音] 前缀（李浩点单 07:45）＋多 focus 身份前缀（09:52）
                 prefix = "[语音·%s] " % (speaker or "未知")
-                res = deliver_text(prefix + text, mode=mode)
+                res = deliver_text(prefix + text, mode=mode, session_id=_sid)
                 log("DELIVER 200 mode=%s text30=%r sid=%s accepted=%s"
                     % (mode, (prefix + text)[:30], (res or {}).get("sessionId", "?")[:18],
                        (res or {}).get("accepted")))
@@ -1272,15 +1568,18 @@ def main():
     ap.add_argument("--port", type=int, default=8737)
     ap.add_argument("--no-preload", action="store_true")
     args = ap.parse_args()
+    # 2026-12-24 开箱律：缺模型/预热失败不再退出——服务照常起，/health 如实报
+    # asrLoaded=false + /asr 返回 503 引导下载，/models/download 可补齐。
+    # 旧逻辑 sys.exit(2) 会让新用户裸环境 spawn 即死（模型五件套 239MB 还没下），
+    # 自动拉起链永远等不到端口，且死因只有翻 server.log 才看得到。
     if not os.path.exists(ASR_MODEL) or not os.path.exists(ASR_TOKENS):
-        log("FATAL: model missing: %s / %s" % (ASR_MODEL, ASR_TOKENS))
-        sys.exit(2)
+        log("WARN: asr model missing: %s / %s —— 服务仍启动（/asr 将 503，可走 /models/download 补齐）"
+            % (ASR_MODEL, ASR_TOKENS))
     if not args.no_preload:
         try:
             ASR_CORE.ensure()
         except Exception as e:
-            log("FATAL: preload failed: %r" % e)
-            sys.exit(2)
+            log("WARN: preload failed: %r —— 服务仍启动（/asr 将 503）: %r" % (e, e))
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     log("listening on http://127.0.0.1:%d" % args.port)
     srv.serve_forever()

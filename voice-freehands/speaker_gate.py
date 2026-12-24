@@ -29,6 +29,8 @@ MODEL_CANDIDATES = [
     os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     os.path.join(MODEL_DIR, "campplus_sv_zh-cn_16k-common.onnx"),
 ]
+# PROFILE_PATH：脚本目录自适应（2026-12-24 开箱化：与 dsh-aiyayi 包内副本对齐，
+# 部署到任何位置 profile 都落自身目录；AIYAYI_PROFILE_PATH 环境变量可覆盖）。
 PROFILE_PATH = os.environ.get("AIYAYI_PROFILE_PATH") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "speaker-profile.json")
 DEFAULT_THRESHOLD = 0.6          # 10:20 校准：0.56 相似度曾误放非本人声音 → 默认 0.6
@@ -183,10 +185,20 @@ def gate(pcm16: bytes, rate: int = 16000):
         record_gate(g)
         return g
     if sp is None:
-        # 09:21 语义统一：有 focus 定义但全部比对不中 = below_threshold 拒（主人声没匹配上），
-        # 与 lead 的 403 hint 三细分对齐；门禁关=pass；完全无说话人定义 = no-profile。
-        if not prof.get("enabled", True):
-            g = {"decision": "pass", "score": None, "threshold": threshold,
+        # 09:21 语义统一 + 12-24 开箱律修订：sp is None 有两种成因，必须拆开——
+        # ① profile 里完全没有任何说话人向量（新用户开箱态/手动清空）= no-profile
+        #   放行（服务端 pass-through + noProfile 提示，开箱即用不拦路；这是
+        #   no-profile 唯一产出点，此前该分支是死代码、空 profile 会被
+        #   below_threshold 误拒=新用户第一句话就被 403）；
+        # ② 有 focus 定义但全部比对不中 = below_threshold 拒（主人声没匹配上）。
+        # 门禁关（enabled=false）恒放行。与 lead 侧 403 hint 三细分口径对齐。
+        has_any_vector = any(
+            len(sp_any.get("vectors") or []) > 0
+            for sp_any in prof.get("speakers", [])
+        )
+        if not prof.get("enabled", True) or not has_any_vector:
+            g = {"decision": "no-profile" if has_any_vector is False else "pass",
+                 "score": None, "threshold": threshold,
                  "speaker": None, "policy": None, "model": _model_name}
             record_gate(g)
             return g
@@ -206,7 +218,13 @@ def gate(pcm16: bytes, rate: int = 16000):
     else:
         decision = "ignore" if prof.get("enabled", True) else "pass"
     # score 过闸判定只对 focus/未注册生效；deny 无条件拒
-    if policy == "focus" and score < threshold:
+    # score 过闸判定只对 focus/未注册生效；deny 无条件拒。
+    # 12-24 语义对齐：门禁关（交流模式）时 score 阈值判定跳过——原实现这行在开关
+    # 判定之后无条件生效，enabled=False 时短句/噪音环境 score<阈值照样拒，把
+    # 交流模式拒在门外（现状样本：profile enabled=False、focus 向量、静音输入
+    # score=-0.1284 < 0.6 → decision=rejected，2026-12-24 08:24 TEST3b 实测）。
+    # 对齐后：关=focus 命中即放行（deny 黑名单仍在更早分支无条件拒，宁严勿漏不变）。
+    if prof.get("enabled", True) and policy == "focus" and score < threshold:
         decision = "rejected"
         hint = "below_threshold"
     g = {"decision": decision, "score": round(score, 4), "threshold": threshold,
