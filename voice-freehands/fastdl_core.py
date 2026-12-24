@@ -10,14 +10,22 @@ _UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
 
 def _probe_size(url, timeout=60):
-    """Range 0-0 探总长（206 Content-Range），退 HEAD。返回总字节或 None。"""
+    """Range 0-0 探总长（206 Content-Range），退 HEAD。返回总字节或 None。
+    2026-12-24 修：modelscope 对小文件（tokens.txt）Range 0-0 回 200+Content-Range
+    （bytes 0-0/315894，实测）而非 206——Content-Range 头存在即解析，不挑状态码；
+    无该头才退 Content-Length。"""
     for hdr in ({"Range": "bytes=0-0"}, {}):
         try:
             req = urllib.request.Request(url, headers={**_UA, **hdr})
             with urllib.request.urlopen(req, timeout=timeout) as r:
+                cr = r.headers.get("Content-Range", "")
+                if cr and "/" in cr:
+                    try:
+                        return int(cr.rsplit("/", 1)[1])
+                    except ValueError:
+                        pass
                 if hdr and r.getcode() == 206:
-                    cr = r.headers.get("Content-Range", "")
-                    return int(cr.rsplit("/", 1)[1])
+                    return int(cr.rsplit("/", 1)[1]) if cr and "/" in cr else None
                 cl = r.headers.get("Content-Length")
                 if cl:
                     return int(cl)

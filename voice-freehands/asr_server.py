@@ -1320,7 +1320,13 @@ class Handler(BaseHTTPRequestHandler):
                         log("VOICE-GATE pass score=%s thr=%s speaker=%r"
                             % (g["score"], g["threshold"], g.get("speaker")))
                 # 2026-12-24 开箱律：模型没加载（缺依赖/缺模型/预热失败）不再 500 裸
-                # AttributeError，明确 503 + 补齐指引（管理页 /models/download 一键补）。
+                # AttributeError——先当场懒加载重试一次（模型可能刚补齐），仍不行才
+                # 503 + 补齐指引（管理页 /models/download 一键补）。
+                if ASR_CORE.rec is None:
+                    try:
+                        ASR_CORE.ensure()
+                    except Exception as _ee:
+                        log("ASR lazy-ensure fail: %r" % _ee)
                 if ASR_CORE.rec is None:
                     log("ASR 503 model not loaded (missing deps/models?)")
                     self._json(503, {"error": "语音模型未就绪：缺少依赖或模型文件（首次使用请下载模型，约239MB）",
