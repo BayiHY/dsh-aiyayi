@@ -15,6 +15,11 @@
 set -e
 set -o pipefail
 
+# vc129/vc133 批（2026-12-25）：.bak 备份件与 __pycache__ 不进包——aapt -A 全目录打包
+# 会把同目录 .bak-* 一并带进 assets（0.6.92/0.4.99 两版实锤各 1 件），用 aapt 自带
+# 排除模式挡掉；文件本身不动，不删不改。
+export ANDROID_AAPT_IGNORE="_*:launcher.py.bak-*:BootstrapHeal.java.bak-*"
+
 PROJ="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 BUILD="$PROJ/build"
 MAT="$(dirname "$PROJ")/build-mat"
@@ -140,7 +145,7 @@ fi
 # 一致性断言：改写后 package 声明必须全部等于 manifest 包名（set -e 安全写法）
 BAD=""
 set +e
-BAD=$(grep -rh "^package " "$BUILD/src-final" 2>/dev/null | sort -u | grep -v "package ${MANIFEST_PKG};" | grep -v '^$' | head -3)
+BAD=$(find "$BUILD/src-final" -name "*.java" -exec grep -h "^package " {} + 2>/dev/null | sort -u | grep -v "package ${MANIFEST_PKG};" | grep -v '^$' | head -3)
 GREP_RC=$?
 set -e
 if [ -n "$BAD" ]; then echo "[FATAL] 仍有 package 声明与 manifest 不一致：" >&2; echo "$BAD" >&2; exit 1; fi
@@ -210,7 +215,7 @@ done
 # ---- 4. 资源+manifest 打包（assets 带 rootfs 引导件）----
 # vc42：.bak 工作备份不进包（assets 旁的手工备份件；aapt ignore 追加 *.bak-* 模式，
 # 默认 _* 只挡 __pycache__ 类；两壳同防——20261209 批实测 .bak 会被整目录 -A 收进包）。
-export ANDROID_AAPT_IGNORE="_*:*.bak-*"
+export ANDROID_AAPT_IGNORE="_*:launcher.py.bak-*:BootstrapHeal.java.bak-*"
 aapt package -f -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" -A "$PROJ/assets" \
   -I "$AJ" -F "$BUILD/unsigned.apk" 2>&1 | grep -v '^$' || true
 echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f ! -name "*.bak-*" | wc -l) files)"

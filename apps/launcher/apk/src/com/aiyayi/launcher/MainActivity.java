@@ -3388,7 +3388,9 @@ public class MainActivity extends Activity {
                 out.append("定版→").append(latest).append("；");
                 return out.toString(); // 已升级到 latest，②后续判断不再需要
             }
-            if (local == null || MainActivity.compareNpmVersions(local, latest) == -1) {
+            // vc135：==-1 是旧误读（compareNpmVersions 的 -1=local 更新，永不成立）
+            // ——骨架态 local=null 恒装、有版本且落后才走升级链，已是最新/更高跳过。
+            if (local == null || MainActivity.compareNpmVersions(local, latest) == 2) {
                 BootLogFeed.stage("[vc84] 引擎版本落后（盘上=" + (local == null ? "骨架态" : local)
                         + " / latest=" + latest + "）——走既有 npm 升级链（静默，boot-log 围观）");
                 EngineManager.upgradeEngineNpm(MainActivity.this,

@@ -3239,17 +3239,52 @@ def _npm_latest_compare():
     try:
         import urllib.request as _ur
         # 2026-12-07 弃镜像直连官方 registry；官方失败（网络抖动/DNS）重试一次。
-        def _fetch_latest():
-            req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/latest",
+        # vc135（2026-12-25）：官方发布语义 prerelease（版本号带 -）自动挂 next 不进
+        # latest（deepseek-harness scripts/release/families.ts distTagForVersion 实证）
+        # → 引擎 0.3.0-rc.5 发布两周 latest 仍钉 rc.4，「检查引擎版本」查不到新版的
+        # 根因。修法=latest/next/alpha 三 tag 各取一份元数据，按 _semver_cmp 取最大
+        # （预发布严格序 rc.5>rc.4）；alpha 404/解析失败跳过不硬造；node 闸口径不变
+        # （选中版本的 engines.node 照拦，rc.5 仍要求 ^24.22.3——盘上 24.22.1 会如实
+        # 报 blocked 等 node 2.4.4 整包换代）。
+        _TAGS = ("latest", "next", "alpha")
+
+        def _fetch_tag(tag):
+            req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/" + tag,
                               headers={"User-Agent": "aiyayi-launcher-vc56"})
             with _ur.urlopen(req, timeout=15) as f:
                 return json.loads(f.read().decode("utf-8"))
+
+        def _fetch_all():
+            got = {}
+            for _t in _TAGS:
+                try:
+                    got[_t] = _fetch_tag(_t)   # tag 网络失败仅丢该 tag，不整体报错
+                except Exception:
+                    pass
+            if not got:
+                raise Exception("registry latest/next/alpha 全不可达")
+            return got
+
         try:
-            d = _fetch_latest()
+            _got = _fetch_all()
         except Exception:
-            d = _fetch_latest()
+            _got = _fetch_all()
+        _best_key, _best_ver = None, None
+        for _t, _d in _got.items():
+            _v = _d.get("version")
+            if not _v or _semver_tuple(_v) is None:   # 版本号解析不了的不参选
+                continue
+            if _best_ver is None or _semver_cmp(_v, _best_ver) > 0:
+                _best_ver, _best_key = _v, _t
+        if _best_key is None:
+            raise Exception("registry 三 tag 均无合法版本号")
+        d = _got[_best_key]
         latest = d.get("version")
         engines_node = (d.get("engines") or {}).get("node")
+        # vc135：通道明细透传（stable/next/alpha 各 tag 现值）——前端/人审可判
+        # "最新的是哪条线"，alpha 实验线与 stable 的差不藏在单值里。
+        _channels = {("stable" if _t == "latest" else _t): _d.get("version")
+                     for _t, _d in _got.items()}
     except Exception as exc:
         return {"ok": False, "local": local, "node": node_local,
                 "error": "registry 查询失败: " + str(exc)[:120]}
@@ -3280,7 +3315,8 @@ def _npm_latest_compare():
             else:
                 pending = True
     return {"ok": True, "local": local, "latest": latest, "engines": engines_node,
-            "node": node_local, "node_ok": node_ok, "upgrade_pending": pending,
+            "channels": _channels, "node": node_local, "node_ok": node_ok,
+            "upgrade_pending": pending,
             "blocked": blocked, "target": latest if pending else None,
             "deep_link": ("aiyayi://engine-npm-upgrade?version=" + latest) if pending else None,
             "rollback": _rollback_state(),

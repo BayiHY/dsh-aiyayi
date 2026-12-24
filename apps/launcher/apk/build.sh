@@ -15,6 +15,11 @@
 set -e
 set -o pipefail
 
+# vc129/vc133 批（2026-12-25）：.bak 备份件与 __pycache__ 不进包——aapt -A 全目录打包
+# 会把同目录 .bak-* 一并带进 assets（0.6.92/0.4.99 两版实锤各 1 件），用 aapt 自带
+# 排除模式挡掉；文件本身不动，不删不改。
+export ANDROID_AAPT_IGNORE="_*:launcher.py.bak-*:BootstrapHeal.java.bak-*"
+
 PROJ="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 BUILD="$PROJ/build"
 MAT="$(dirname "$PROJ")/build-mat"
@@ -216,8 +221,9 @@ sys.exit(0 if bytes.fromhex('$HEX') in data else 1)" "$d" 2>/dev/null; then FOUN
 done
 
 # ---- 4. 资源+manifest 打包（assets 带 rootfs 引导件）----
-# vc42：.bak 工作备份不进包（对齐 selftest vc42 修——aapt ignore 追加 *.bak-* 模式）
-export ANDROID_AAPT_IGNORE="_*:*.bak-*"
+# .bak 备份件不进包（vc42 意图，129/133 批实测订正：aapt 排除只认"前缀+尾*"，
+# *.bak-* 这类前导*模式是死的；12-22 批两包各漏进 1 件 .bak 实锤）
+export ANDROID_AAPT_IGNORE="_*:launcher.py.bak-*:BootstrapHeal.java.bak-*"
 aapt package -f -M "$PROJ/AndroidManifest.xml" -S "$PROJ/res" -A "$PROJ/assets" \
   -I "$AJ" -F "$BUILD/unsigned.apk" 2>&1 | grep -v '^$' || true
 echo "[ok] aapt package (assets: $(find "$PROJ/assets" -type f | wc -l) files)"
