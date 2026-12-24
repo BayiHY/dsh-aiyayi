@@ -6114,9 +6114,9 @@ def _asr_heal_worker():
 # ======================================================================
 
 ASR_PORT = 8737
-ASR_SCRIPT = "/sdcard/1/dsh/src/voice-freehands/asr_server.py"
-ASR_CWD = "/sdcard/1/dsh/src/voice-freehands"
-ASR_OUT = "/sdcard/1/dsh/src/voice-freehands/server.stdout"   # 既有日志文件，追加不覆盖
+ASR_SCRIPT = "/sdcard/1/dsh/src/voicepipe/asr_server.py"
+ASR_CWD = "/sdcard/1/dsh/src/voicepipe"
+ASR_OUT = "/sdcard/1/dsh/src/voicepipe/server.stdout"   # 既有日志文件，追加不覆盖
 
 
 def _asr_alive(timeout=1.5):
