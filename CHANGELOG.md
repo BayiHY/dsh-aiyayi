@@ -11,6 +11,7 @@
 - **新增：recall 时间窗检索**——recall 支持 `since`/`until` 可选参数：绝对时间（"2026-12-24"、"2026-12-24 22:00"、ISO 形态）或相对量（"3d"/"12h"/"90m"，按当前本地时间倒推），先时间过滤再打分，until 纯日期整天全含；不传零行为变化。
 - **改进：annotate 预览闸统一**——memory_organize 的批量订正（annotate）防呆语义与 edit/forget/batch-delete 拉齐：默认只出预览、confirm:true 才写入；batch-delete/annotate 预演字段（stage/previews/bytesDelta）补进输出 schema。
 - **改进：免提语音分段与语音管理页同源对齐**——GUI 🎤 免提输入的分段逻辑对齐语音管理页（同一 silero VAD 模型同一参数，点麦克风首次懒加载约 12MB 推理资产、之后走缓存；资产加载失败或 20s 哑火自动回退能量 VAD），段头/段尾静音显著缩短。升级后刷新页面即生效（client 侧动态机制）。
+- **修复：语音服务拉起链引擎定位**——引擎侧拉起 asr_server 时显式注入 DSH_WEB_URL 等定位环境，不再依赖继承链，修复重启后语音投递串到其他引擎实例的问题；升级后重启引擎生效（lib 静态注册）。
 
 ## 1.35.4（2026-12-24）
 - **新增：语音输入开箱即用**——免提语音服务代码随 npm 包分发（voice-freehands/ 进包白名单，含 vendor 静态件），升级后不用再手动部署服务端。GUI 点 🎤 麦克风或打开语音管理页时，经引擎侧 voice-ensure 管理器自动拉起 8737 服务：python 依赖缺失自动 pip 安装、模型缺件自动下载最小集（进度页面内可见，`.part` 断点续传）。新增 `/api/aiyayi/voice-ensure` 端点（认证栅栏后）。
