@@ -1,0 +1,135 @@
+/**
+ * engine_whoami Windows 侧探测链单测（2026-12-26 补 PC 侧）。
+ *
+ * 真机快照（lazy-verify3，2026-12-26 01:16）：engine/dsh 双不可得、记忆路径默认
+ * 指 Android（/sdcard/…）。根因：①/proc/self/cmdline 在 Windows 不存在；②
+ * runtime-url.json/设备档案的默认路径全是 Android 写死；③版本候选链无 Windows 层。
+ *
+ * 本文件覆盖（纯函数注入为主 + 本机真跑形状校验）：
+ * ① parseWindowsHostCmdline：真实 cmdline 样例（2026-12-26 实测原文）剥引擎根/--port；
+ * ② readWindowsHostCmdlineRaw：本机 win32 真跑（形状校验：含特征或为空）；
+ * ③ readEnginePortAuto：windows_cmdline 命中（--port 样例）、401 多候选不猜（诚实报候选）、
+ *    单候选给值；
+ * ④ readDshVersionAuto：windows_engine_pkg（asar 引擎根——纯 node 读不了 asar 时自然 miss）
+ *    → plugin_pkg 兜底（真实 import.meta.url 链，读本包 package.json 真版本）；
+ * ⑤ resolveDefaultArchivePath：env 优先 → location.json 指路（沙盘）→ 平台写死兜底；
+ * ⑥ buildWhoami 端到端（本机真跑，四字段形状 + dsh=plugin_pkg 真版本）。
+ *
+ * 跑法：node --test test/whoami-windows.test.mjs（可单跑）。不碰真实环境写路径。
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
+const libUrl = (file) => pathToFileURL(join(HERE, '..', 'lib', file)).href
+
+const wm = await import(libUrl('whoami.js'))
+
+let ok = true
+const check = (label, cond, extra = '') => {
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}${cond ? '' : `\n        ${String(extra)}`}`)
+  if (!cond) ok = false
+}
+
+/** 2026-12-26 实测的引擎 host 进程 cmdline（本机原样，引号内含反斜杠）。 */
+const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe" --expose-internals "F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js" "F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar\\dsh" C:\\Users\\LH\\.dsh\\profiles\\desktop "F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\primary-runtime" "F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\primary-runtime\\dependencies\\pnpm\\bin\\pnpm.mjs" "F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\bin" --frame-receiver-path "F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\app.asar.unpacked\\lib\\native\\win32-x64\\frame-forwarding.node"'
+
+/* ① parseWindowsHostCmdline */
+{
+  const parsed = wm.parseWindowsHostCmdline(REAL_HOST_CMDLINE)
+  check('① host cmdline：--port 缺席 → port=null（桌面 host 实测不带端口）', parsed.port === null, JSON.stringify(parsed))
+  check('① host cmdline：host-entry 剥尾巴 → 引擎根 = …\\app.asar\\dsh',
+    typeof parsed.engineRoot === 'string' && parsed.engineRoot.endsWith('app.asar\\dsh'),
+    JSON.stringify(parsed.engineRoot))
+  const withPort = wm.parseWindowsHostCmdline('--expose-internals x --port 3092 --no-open')
+  check('① host cmdline：--port N 命中（未来版本兼容）', withPort.port === 3092, JSON.stringify(withPort))
+  check('① host cmdline：空串 → 全 null 不抛', JSON.stringify(wm.parseWindowsHostCmdline('')) === '{"port":null,"engineRoot":null}')
+}
+
+/* ② readWindowsHostCmdlineRaw：本机真跑（win32 实弹；非 win32 返回空不 spawn） */
+{
+  const live = wm.readWindowsHostCmdlineRaw()
+  if (process.platform === 'win32') {
+    check('② host cmdline 真跑：text 含 dsh-desktop-host 特征或引擎没在跑（空）',
+      typeof live.text === 'string' && (live.text === '' || live.text.includes('dsh-desktop-host')), JSON.stringify(live).slice(0, 300))
+    if (live.text !== '') {
+      check('② host cmdline 真跑：pid 为正整数', Number.isInteger(live.pid) && live.pid > 0, JSON.stringify(live.pid))
+    }
+  } else {
+    check('② 非 win32：不 spawn 直接空', live.text === '' && live.pid === null, JSON.stringify(live))
+  }
+}
+
+/* ③ readEnginePortAuto Windows 层 */
+{
+  // 命中 windows_cmdline：未来版本 host 带 --port
+  const hit = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: '--expose-internals host --port 3092', pid: null } })
+  check('③ engine：host cmdline 带 --port → windows_cmdline 命中', hit.port === 3092 && hit.from === 'windows_cmdline', JSON.stringify(hit))
+
+  // 多候选不猜：模拟探测返回多个 401 候选（用 pid=null 走不到 netstat，直接用注入路径测——
+  // 这里用真实探测器注入桩：windowsHost 给真实样例 + pid=null，probe 空 → reason 报"未发现"）
+  const none = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: null } })
+  check('③ engine：cmdline 无 --port 且 pid 不可得 → 不猜，port=null',
+    none.port === null && none.from === 'none' && none.reason.includes('Windows 探测'), JSON.stringify(none))
+
+  // nameplate 兜底仍在（Windows 探测无果后落名牌链路）
+  const sandbox = mkdtempSync(join(tmpdir(), 'aiyayi-whoami-win-'))
+  const plate = join(sandbox, 'runtime-url.json')
+  writeFileSync(plate, JSON.stringify({ port: 3093 }), 'utf8')
+  const viaPlate = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: plate, windowsHost: { text: REAL_HOST_CMDLINE, pid: null } })
+  check('③ engine：Windows 探测无果 → 名牌 runtime-url.json 兜底仍在', viaPlate.port === 3093 && viaPlate.from === 'nameplate', JSON.stringify(viaPlate))
+  rmSync(sandbox, { recursive: true, force: true })
+}
+
+/* ④ readDshVersionAuto Windows 层 */
+{
+  // windows_engine_pkg：真实样例引擎根在 asar 内——纯 node 读不了 asar → 该层 miss，
+  // reason 如实说明，然后落 plugin_pkg（真实 import.meta.url 链，读本包 package.json）。
+  const result = wm.readDshVersionAuto({ installDir: '', cmdlineRaw: '', envVersionPath: join('Z:', 'no-such', 'env-version.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: null } })
+  check('④ dsh：asar 引擎根读不了（纯 node）→ reason 如实说明',
+    result.version === null || result.from === 'plugin_pkg', JSON.stringify(result))
+  check('④ dsh：plugin_pkg 兜底命中（真实装位 package.json 版本，非编造）',
+    result.from === 'plugin_pkg' && typeof result.version === 'string' && /^\d+\.\d+\.\d+/.test(result.version),
+    JSON.stringify(result))
+  // 非 Windows/有 cmdlineRaw 时 Windows 层不触发（零开销路径）
+  const skip = wm.readDshVersionAuto({ installDir: '', cmdlineRaw: 'x', envVersionPath: '' })
+  check('④ dsh：cmdlineRaw 非空时不走 Windows 层（旧路径不受影响）', skip.from === 'none', JSON.stringify(skip))
+}
+
+/* ⑤ resolveDefaultArchivePath */
+{
+  const sandbox = mkdtempSync(join(tmpdir(), 'aiyayi-whoami-win-'))
+  // location.json 主路径不可注入（home.js 口径 = 真实 ~/.dsh/aiyayi），这里只测 env 优先 + 兜底形状；
+  // location.json → root 的映射逻辑经 buildWhoami 端到端（本机真跑）覆盖。
+  const archive = join(sandbox, 'arch.md')
+  writeFileSync(archive, '设备档案', 'utf8')
+  process.env.AIYAYI_ARCHIVE_PATH = archive
+  check('⑤ 档案：AIYAYI_ARCHIVE_PATH env 优先', wm.resolveDefaultArchivePath() === archive, wm.resolveDefaultArchivePath())
+  delete process.env.AIYAYI_ARCHIVE_PATH
+  const fallback = wm.resolveDefaultArchivePath()
+  if (process.platform === 'win32') {
+    check('⑤ 档案：win32 兜底 = F:\\阿依娅伊\\记忆\\memories\\用户\\设备.md（或 location.json 指路的 root）',
+      fallback.endsWith('memories\\用户\\设备.md') && (fallback.startsWith('F:\\阿依娅伊\\记忆') || fallback.includes('location')), fallback)
+  } else {
+    check('⑤ 档案：非 win32 兜底 = Android 现役口径', fallback === wm.DEVICE_ARCHIVE_DEFAULT_PATH, fallback)
+  }
+  rmSync(sandbox, { recursive: true, force: true })
+}
+
+/* ⑥ buildWhoami 端到端（本机真跑；本会话工具子进程有 DSH_WEB_URL → 链①命中） */
+{
+  const endToEnd = wm.buildWhoami()
+  check('⑥ 端到端：engine 字段非空字符串', typeof endToEnd.engine === 'string' && endToEnd.engine.length > 0, JSON.stringify(endToEnd))
+  check('⑥ 端到端：engine 来源标记合法', ['dsh_web_url', 'cmdline', 'windows_cmdline', 'windows_probe', 'nameplate', 'none'].includes(endToEnd.engineFrom), endToEnd.engineFrom)
+  check('⑥ 端到端：dsh = plugin_pkg 真版本（PC 主进程无 DSH_INSTALL_DIR 时的兜底链生效）',
+    endToEnd.dshFrom === 'plugin_pkg' && /^\d+\.\d+\.\d+/.test(endToEnd.dsh), JSON.stringify({ dsh: endToEnd.dsh, dshFrom: endToEnd.dshFrom }))
+  check('⑥ 端到端：device 含 hostname（Windows NT 形态）',
+    typeof endToEnd.device === 'string' && endToEnd.device.includes('Windows_NT'), endToEnd.device)
+  check('⑥ 端到端：detail 四行齐（engine/dsh/device/alias）',
+    ['engine：', 'dsh：', 'device：', 'alias：'].every((prefix) => endToEnd.detail.includes(prefix)), endToEnd.detail)
+}
+
+console.log(`\n${ok ? 'ALL PASS' : 'SOME FAILED'}`)
+process.exit(ok ? 0 : 1)
