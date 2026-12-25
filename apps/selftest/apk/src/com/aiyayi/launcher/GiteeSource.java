@@ -70,7 +70,7 @@ public final class GiteeSource {
             HOST_PRIMARY + "/" + OWNER + "/" + REPO + "/releases/download/%s/%s";
     /** vc108 第④层：已知 tag|资产名 维护表（发新版 rootfs 时追加一行；全部试败=真报错）。
      *  资产名带日期无法从 tag 推断，必须随发版维护；HEAD 探测 200 才采用，绝不装假资产。 */
-    static final String[] KNOWN_TAGS = { "base-r4|rootfs-base-20261215-r1.tar.xz" }; // vc117：升 base-r4（12-15 r1，sha 322e8c7f…）
+    static final String[] KNOWN_TAGS = { "base-r5|rootfs-base-20261226-r1.tar.xz" }; // 12-26：升 base-r5（20261226 r1，sha 923b3422…，node v26.15.1 固化+libatomic 兜底）
     /** vc108 .sha256 伴随件名构造（HTML/直链两路同法：资产名+".sha256"）。 */
     static String shaName(String assetName) { return assetName + ".sha256"; }
 
