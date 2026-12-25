@@ -3768,7 +3768,21 @@ def _ay_node_link_cache(tv):
     # 检不出（vc131 批生产事故实锤）——npm --version 第二证全过才算好。
     # 任一证不过 → 回滚 node.real + npm/npx/corepack 链还原 _ORIG_LINKS，
     # 返回失败；ACTIVE 旗只由双证全过写。
-    v = _ay_node_current_v()
+    # ★第一证用缓存 node 直跑（12-26 加固）：旧写法 _ay_node_current_v() 走
+    # /opt/node/bin/node——"缓存被清"场景（清理工具清 /data/local/tmp）下它是
+    # 悬空 symlink → v=None → 自证误判死→回滚，正本重装缓存的努力全废（桩演练
+    # 实锤：缓存其实重建好了、node 能跑，却被 /opt 链的悬空连坐）。探针改
+    # cache/bin/node 直跑：探的就是"缓存自身健康"，与 /opt 链断不断无关；
+    # /opt 链的重指由切链步骤 + 启动守卫（_ay_node_relink_optbin）负责。
+    v = None
+    try:
+        r = subprocess.run([cache + "/bin/node", "--version"],
+                           capture_output=True, text=True, timeout=10)
+        v = (r.stdout or "").strip()
+        if r.returncode != 0 or not v.startswith("v"):
+            v = None
+    except Exception:
+        v = None
     npm_v = _ay_node_npm_ok(cache) if v == tv else None
     if v == tv and npm_v:
         try:  # 双证全过 → ACTIVE 旗落地（只在此处写）
@@ -3968,9 +3982,14 @@ def _ay_ensure_guard_deploy():
 
 
 def _ay_node_watchdog():
-    """pending 旗看门狗（daemon）：60s 周期；旗在→消费（先删旗防重复）跑 ensure。"""
+    """pending 旗看门狗（daemon）：60s 周期；旗在→消费（先删旗防重复）跑 ensure；
+    每周期顺带 /opt/node/bin 三 symlink 探活自愈（微秒级，12-26 第二道底）。"""
     while True:
         time.sleep(60)
+        try:
+            _ay_node_relink_optbin()
+        except Exception:
+            pass
         try:
             if os.path.exists(AY_NODE_PENDING):
                 try:
@@ -3982,9 +4001,53 @@ def _ay_node_watchdog():
             pass
 
 
+def _ay_node_relink_optbin():
+    """/opt/node/bin 三 symlink 探活+自愈重指（12-26 加固，第二道底）：
+    缓存 /data/local/tmp/ay-node 被清（清理工具/系统回收）时三件 symlink 悬空，
+    引擎重启必炸（spawn ENOENT）。这里逐件探活：不可解析→重指缓存现役版本的
+    对应件；缓存里 node 实体都没有→置 pending 旗（ensure 链从正本重装缓存）。
+    纯文件存在性检查，微秒级，挂在启动链与 pending 看门狗周期，绝不挡引擎 exec。"""
+    try:
+        cache = AY_NODE_CACHE
+        cands = [d for d in (os.listdir(cache) if os.path.isdir(cache) else [])
+                 if os.path.isfile(cache + "/" + d + "/bin/node")]
+        cands.sort(reverse=True)  # 版本目录名 vN.N.N 字典序=最新
+        if not cands:
+            # 缓存全无：拉旗让 ensure 从正本重装（§4.1 步骤 5 既有路径），自愈交给它
+            try:
+                os.makedirs("/opt/dsh", exist_ok=True)
+                open(AY_NODE_PENDING, "a").close()
+            except Exception:
+                pass
+            return
+        tgt = cache + "/" + cands[0] + "/bin"
+        os.makedirs("/opt/node/bin", exist_ok=True)
+        for name in ("node", "npm", "npx"):
+            p = "/opt/node/bin/" + name
+            if os.path.exists(p):  # exists 对 symlink=解析到真件才 True，悬空=False
+                continue
+            try:
+                tmp = p + ".new"
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                os.symlink(tgt + "/" + name, tmp)
+                os.replace(tmp, p)
+                _ay_node_log("RELINK /opt/node/bin/%s → %s/%s（缓存自愈重指）" % (name, cands[0], name))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def _ay_node_boot():
     """T1 启动守卫（后台线程，绝不阻塞面板启动）：守卫脚本落位 → ensure 幂等跑
     （done+node 匹配秒回 SKIP；否则真下载）→ 进 pending 看门狗循环。"""
+    try:
+        _ay_node_relink_optbin()
+    except Exception:
+        pass
     try:
         _ay_ensure_guard_deploy()
     except Exception:
@@ -6140,9 +6203,9 @@ function ekArm(msg, exec){
   const orig = btn.textContent;   // 复位文案取改前原值（如「整包升级 · gitee 资产（经 APP）」）
   btn.textContent = '确认升级？';
   btn.style.color = '#e8b339';
-  $('ekNote').textContent = msg + '（再点一次「确认升级」执行，5 秒内有效）';
+  $('ekNote').textContent = msg + '（再点一次「确认升级」执行，30 秒内有效）';
   $('ekNote').style.color = '#e8b339';
-  _ekArm = {btn, orig, timer: setTimeout(ekDisarm, 5000)};
+  _ekArm = {btn, orig, timer: setTimeout(ekDisarm, 30000)};
 }
 // 点页面任意处（按钮自身除外）= 立即复位待确认态（与 /bk 同款纪律）
 document.addEventListener('click', (e) => {
