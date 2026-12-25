@@ -796,8 +796,15 @@
             name: 'dsh-aiyayi/net'
           - id: aiyayi-presence-worker
             name: 'dsh-aiyayi/presence-worker'
+          # lazy 工具箱一期（2026-12-26）：清单工具不展开注册，工具面只挂
+          # toolbox_search / toolbox_call 两个元工具（lib/toolkit-lazy.js）。
+          # ⚠ 这一行在 preset 的 config.plugins 里，profile 层 patch 的
+          #   id 定向覆盖打不进来（applyPatches 的 mount 只走 group 结构），
+          #   所以 lazyMode 只能写在 bundle 正本（本文件）——12-26 复算实锤。
           - id: aiyayi-toolkit
             name: 'dsh-aiyayi/toolkit'
+            config:
+              lazyMode: true
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
           - id: delegation
@@ -1042,8 +1049,12 @@
               sampleOverCapGlobResults: false
           - id: aiyayi-net
             name: 'dsh-aiyayi/net'
+          # lazy 工具箱一期（2026-12-26）：同 worker 段注释——bundle 正本加
+          # lazyMode，profile 层 patch 打不进 preset config.plugins（复算实锤）。
           - id: aiyayi-toolkit
             name: 'dsh-aiyayi/toolkit'
+            config:
+              lazyMode: true
           - id: delegation
             name: cordis:group
             group: true
