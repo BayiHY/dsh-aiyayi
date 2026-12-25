@@ -893,6 +893,12 @@ public final class EngineManager {
         // 面板归 startPanel 管（看门狗 vc53 c) 兜底重启），引擎内不再拉——vc52 注释④的
         // "单点删链风险后置"就此收口。
         innerCmd = "find /root/.dsh-launch -name \"*.lock\" -delete 2>/dev/null; "  // vc48：残留 .lock 清障（幂等零风险，与守卫同款位置）
+                // node-ensure 守卫（2026-12-25 vc137/vc135 批）：innerCmd 首位（引擎 exec
+                // 之前，此刻引擎必然未跑，热换风险=0）——守卫脚本由 launcher.py 拉起链预落
+                // /opt/dsh-app/ay-ensure-node.sh：node 与 done 标记一致→exit 0 秒过；
+                // 不符/缺→拉 pending 旗（launcher.py 侧看门狗消费旗子跑完整 ensure）。
+                // 守卫任何路径 exit 0 绝不挡引擎 exec；脚本缺席（老面板未落位）静默跳过。
+                + "[ -x /opt/dsh-app/ay-ensure-node.sh ] && /opt/dsh-app/ay-ensure-node.sh; "
                 + "[ -x /opt/dsh-app/ay-mig-pnpm.sh ] && /opt/dsh-app/ay-mig-pnpm.sh; "
                 // 换代/迁移修复：守卫跑完后自证 bin.js——缺就不 exec 引擎（否则 node ERR_MODULE_NOT_FOUND
                 // 4s 自退、flag 却在守卫里保留，形成"换代成功但引擎起不来"的黑箱）。标志位保留=下次拉起继续兜底。

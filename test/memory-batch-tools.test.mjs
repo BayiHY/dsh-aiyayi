@@ -12,7 +12,8 @@
  *  1) batch-delete：哈希失配拒执行（一条都没删）/ 全对账通过执行 / 倒序删除
  *     正确性（删前面行不打乱后面计划的行号）/ 0 命中与多条命中算失配 /
  *     缺 path 拒绝 / 结构化回执与备份落位；
- *  2) annotate：追加位置正确（正文末尾、时间戳类别不动、不是新条目）/
+ *  2) annotate：默认预览零写入（confirm 闸与 edit/forget/batch-delete 同款）/
+ *     confirm 落笔后追加位置正确（正文末尾、时间戳类别不动、不是新条目）/
  *     预演失配拒执行 / 带 expect 对账通过执行 / 缺 append_text 拒绝；
  *  3) triage：特征词命中率（教训词→B、待办+条目龄→C、版本交付→A、
  *     模糊带→—）/ 只读零写入 / 新条目不误判 C / 置信度分级。
@@ -75,6 +76,8 @@ const organize = tools.get('memory_organize')
 // 1.34.1 预演闸后既有用例要真落刀，统一带 confirm:true（与 edit/forget 包装同款）。
 const batchDelete = (args) => organize.execute({ action: 'batch-delete', confirm: true, ...args })
 const annotate = (args) => organize.execute({ action: 'annotate', ...args })
+// 2026-12-25 annotate 补齐 confirm 闸后，真落刀统一走 annotateConfirm（与 batchDelete 包装同款）。
+const annotateConfirm = (args) => organize.execute({ action: 'annotate', confirm: true, ...args })
 const triage = (args) => organize.execute({ action: 'triage', ...args })
 
 /* schema 可发现性：三个新动作必须在 enum 与描述里可发现 */
@@ -214,13 +217,18 @@ const entryLines = (text) => text.split('\n').map((line, i) => ({ line, no: i + 
   })
   check('annotate: 哈希失配 → 拒执行一个字节不动', bad.done === false && readCore() === FIX.core, JSON.stringify(bad.detail ?? bad))
 
-  // ② 全对账通过 → 追加在正文末尾，时间戳/类别/其他条目不动
+  // ② 全对账通过 → 默认只出预览（一个字节不写），confirm:true 才落笔
   const plan = [
     { line: target.no, expect_sha256_prefix: sha256(target.line).slice(0, 12), append_text: '（12-11 订正：以关系/杂记合并版为准）' },
     { match: '待装机：新版面板还没装到手机', append_text: '【已解决 12-11】' }, // match 定位、不带 expect
   ]
-  const good = await annotate({ path: 'core', items: plan })
-  check('annotate: 全对账通过 → done=true', good.done === true, JSON.stringify(good.detail ?? good))
+  const pre = await annotate({ path: 'core', items: plan })
+  check('annotate: 默认无 confirm → 纯预览不落笔', pre.done === false && pre.stage === 'preview' && pre.preview === true, JSON.stringify(pre.detail ?? pre))
+  check('annotate: 预览零写入（文件字节不变）', readCore() === FIX.core)
+  check('annotate: 预览带全量对账（逐条定位/原文/追加后/bytesDelta）', Array.isArray(pre.previews) && pre.previews.length === 2 && pre.previews.every((p) => typeof p.line === 'number' && typeof p.fullText === 'string' && typeof p.afterText === 'string' && typeof p.bytesDelta === 'number'), JSON.stringify(pre.previews))
+  check('annotate: 预览 bytesDelta=逐条之和且为正', pre.bytesDelta === pre.previews.reduce((sum, p) => sum + p.bytesDelta, 0) && pre.bytesDelta > 0, JSON.stringify({ bytesDelta: pre.bytesDelta }))
+  const good = await annotateConfirm({ path: 'core', items: plan })
+  check('annotate: confirm:true 全对账通过 → done=true', good.done === true, JSON.stringify(good.detail ?? good))
   const after = readCore()
   const afterEntries = entryLines(after)
   const annotated = afterEntries.find(({ line }) => line.includes('说好每天给他留一句状态'))

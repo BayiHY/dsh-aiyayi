@@ -43,12 +43,29 @@ final class BootstrapHeal {
     /**
      * 查 npmmirror 的 dsh latest 版本（GET registry 元数据 JSON，dist-tags.latest）。
      * 联网不通/响应异常返回 null——调用方按"不可达"跳过升级（绝不瞎猜版本）。
+     * vc135（2026-12-25）：官方发布语义 prerelease（版本号带 -）自动挂 next 不进
+     * latest（deepseek-harness scripts/release/families.ts distTagForVersion 实证）
+     * → 0.3.0-rc.5 发布两周 latest 仍钉 rc.4，导入链按 latest 永远查不到新版。
+     * 修法=latest 之外再探 dist-tags.next/alpha，取比 latest 更新的 prerelease
+     * （importTag 纯函数按段比较；对端 404/解析失败只丢该 tag 不报错）。
+     * 4s/6s 超时不变；npmmirror dist-tags 与官方实测同步（rc.5/alpha 双源可查）。
      */
     static String npmLatestVersion() {
+        // vc135 通道纪律：安装/对齐链只追 stable+next（同线 rc/stable 更新可自动装）；
+        // alpha=实验新线（0.4.0-…）绝不自动追——自动把生产引擎换到实验线太激进，
+        // alpha 只在面板检查链展示、由人确认后才动。
+        String latest = npmLatestVersionTag("latest");
+        String next = npmLatestVersionTag("next");
+        if (next != null && (latest == null || importTag(next, latest) > 0)) return next;
+        return latest;
+    }
+
+    /** 逐 tag 取 npmmirror 包元数据的 version（tag 不可达返回 null，不抛）。 */
+    private static String npmLatestVersionTag(String tag) {
         java.net.HttpURLConnection c = null;
         try {
             c = (java.net.HttpURLConnection)
-                    new java.net.URL("https://registry.npmmirror.com/@deepseek-ai%2Fdsh/latest")
+                    new java.net.URL("https://registry.npmmirror.com/@deepseek-ai%2Fdsh/" + tag)
                             .openConnection();
             c.setConnectTimeout(4000);
             c.setReadTimeout(6000);
@@ -69,6 +86,53 @@ final class BootstrapHeal {
         } finally {
             if (c != null) try { c.disconnect(); } catch (Throwable ignore) {}
         }
+    }
+
+    /** semver 严格序（纯函数，无 IO）：>0 新 / 0 等 / <0 旧；解析不了=0（不猜）。
+     *  主版本→次→修订逐段比；core 相等时无 prerelease > 有；均有则逐段比
+     *  （数字段数值序，字符串段字典序，数字<字符串；段多者大）。 */
+    static int importTag(String a, String b) {
+        if (a == null || b == null) return 0;
+        String ca = a.trim().replaceFirst("^[vV]", "");
+        String cb = b.trim().replaceFirst("^[vV]", "");
+        String pa = "", pb = "";
+        int ia = ca.indexOf('-'), ib = cb.indexOf('-');
+        if (ia >= 0) { pa = ca.substring(ia + 1); ca = ca.substring(0, ia); }
+        if (ib >= 0) { pb = cb.substring(ib + 1); cb = cb.substring(0, ib); }
+        String[] xa = ca.split("\\."), xb = cb.split("\\.");
+        for (int i = 0; i < 3; i++) {
+            long va = num(xa, i), vb = num(xb, i);
+            if (va != vb) return va > vb ? 1 : -1;
+        }
+        if (pa.isEmpty() && pb.isEmpty()) return 0;
+        if (pa.isEmpty()) return 1;
+        if (pb.isEmpty()) return -1;
+        String[] ta = pa.split("\\."), tb = pb.split("\\.");
+        int n = Math.max(ta.length, tb.length);
+        for (int i = 0; i < n; i++) {
+            boolean na = i < ta.length, nb = i < tb.length;
+            if (!na && !nb) return 0;
+            if (!na) return -1;
+            if (!nb) return 1;
+            boolean da = ta[i].matches("\\d+"), db = tb[i].matches("\\d+");
+            if (da && db) {
+                long va = Long.parseLong(ta[i]), vb = Long.parseLong(tb[i]);
+                if (va != vb) return va > vb ? 1 : -1;
+            } else if (da) {
+                return -1;
+            } else if (db) {
+                return 1;
+            } else {
+                int cc = ta[i].compareTo(tb[i]);
+                if (cc != 0) return cc > 0 ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+
+    private static long num(String[] arr, int i) {
+        if (i >= arr.length) return 0;
+        try { return Long.parseLong(arr[i]); } catch (NumberFormatException e) { return 0; }
     }
 
     /**

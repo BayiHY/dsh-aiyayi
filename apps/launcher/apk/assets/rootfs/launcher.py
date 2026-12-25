@@ -3043,17 +3043,52 @@ def _npm_latest_compare():
     try:
         import urllib.request as _ur
         # 2026-12-07 弃镜像直连官方 registry；官方失败（网络抖动/DNS）重试一次。
-        def _fetch_latest():
-            req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/latest",
+        # vc135（2026-12-25）：官方发布语义 prerelease（版本号带 -）自动挂 next 不进
+        # latest（deepseek-harness scripts/release/families.ts distTagForVersion 实证）
+        # → 引擎 0.3.0-rc.5 发布两周 latest 仍钉 rc.4，「检查引擎版本」查不到新版的
+        # 根因。修法=latest/next/alpha 三 tag 各取一份元数据，按 _semver_cmp 取最大
+        # （预发布严格序 rc.5>rc.4）；alpha 404/解析失败跳过不硬造；node 闸口径不变
+        # （选中版本的 engines.node 照拦，rc.5 仍要求 ^24.22.3——盘上 24.22.1 会如实
+        # 报 blocked 等 node 2.4.4 整包换代）。
+        _TAGS = ("latest", "next", "alpha")
+
+        def _fetch_tag(tag):
+            req = _ur.Request(NPM_REGISTRY + "/@deepseek-ai%2Fdsh/" + tag,
                               headers={"User-Agent": "aiyayi-launcher-vc56"})
             with _ur.urlopen(req, timeout=15) as f:
                 return json.loads(f.read().decode("utf-8"))
+
+        def _fetch_all():
+            got = {}
+            for _t in _TAGS:
+                try:
+                    got[_t] = _fetch_tag(_t)   # tag 网络失败仅丢该 tag，不整体报错
+                except Exception:
+                    pass
+            if not got:
+                raise Exception("registry latest/next/alpha 全不可达")
+            return got
+
         try:
-            d = _fetch_latest()
+            _got = _fetch_all()
         except Exception:
-            d = _fetch_latest()
+            _got = _fetch_all()
+        _best_key, _best_ver = None, None
+        for _t, _d in _got.items():
+            _v = _d.get("version")
+            if not _v or _semver_tuple(_v) is None:   # 版本号解析不了的不参选
+                continue
+            if _best_ver is None or _semver_cmp(_v, _best_ver) > 0:
+                _best_ver, _best_key = _v, _t
+        if _best_key is None:
+            raise Exception("registry 三 tag 均无合法版本号")
+        d = _got[_best_key]
         latest = d.get("version")
         engines_node = (d.get("engines") or {}).get("node")
+        # vc135：通道明细透传（stable/next/alpha 各 tag 现值）——前端/人审可判
+        # "最新的是哪条线"，alpha 实验线与 stable 的差不藏在单值里。
+        _channels = {("stable" if _t == "latest" else _t): _d.get("version")
+                     for _t, _d in _got.items()}
     except Exception as exc:
         return {"ok": False, "local": local, "node": node_local,
                 "error": "registry 查询失败: " + str(exc)[:120]}
@@ -3084,7 +3119,8 @@ def _npm_latest_compare():
             else:
                 pending = True
     return {"ok": True, "local": local, "latest": latest, "engines": engines_node,
-            "node": node_local, "node_ok": node_ok, "upgrade_pending": pending,
+            "channels": _channels, "node": node_local, "node_ok": node_ok,
+            "upgrade_pending": pending,
             "blocked": blocked, "target": latest if pending else None,
             "deep_link": ("aiyayi://engine-npm-upgrade?version=" + latest) if pending else None,
             "rollback": _rollback_state(),
@@ -3114,6 +3150,573 @@ def _rollback_state():
     except Exception:
         pass
     return st
+
+
+# ======================================================================
+# node-ensure（2026-12-25 vc131/vc135 批）：base 拉起后自更新 node——launcher.py 一肩挑。
+# 设计稿正典：/sdcard/1/dsh/tmp/node-selfupdate-design-20261225.md v1（已过目）。
+# 落位三层：正本 /sdcard/1/dsh/tools/node/<ver>/（用户存储，可见可管理，版本目录隔离）；
+#          缓存 /data/local/tmp/ay-node/<ver>/（/sdcard noexec 技术必然，java21 同构）；
+#          rootfs /opt/node/bin/node → symlink → 缓存执行体（node.real 原生实体保留=回滚锚）。
+# 版本规则（算法非常量表）：解析引擎 engines 区间（^/>=/<=/</精确 + || + 空格AND）→
+#          满足者里取最高主线的线最新版（prerelease 不参选；当前 ^24.22.3||>=26.13.1 → v26.15.1）。
+# 静默策略：自动执行不弹不问（cred-patch 同量级先例：双源 CDN + sha256 边下边算 +
+#          失败不阻断 + 切链自证闸）。
+# 触发：T1 启动守卫（run() 后台幂等检查 + ay-ensure-node.sh 拉旗）/ T2 升级链 blocked
+#      前置（api_engine_update）/ T3 fresh 首装 npm install 前（_engine_worker）。
+# 红线：引擎运行中绝不热换（切链只在引擎未启/已停时刻）；原生 /opt/node 实体永不覆盖
+#      （node.real 永不删）；任何失败 log-only 不阻断（[node-ensure] FAIL），引擎对 node
+#      的 blocked 现状维持（诚实降级）。
+# 本块零壳特异引用（无端口/无 SELF_MODE/无 self 分支），两壳同源逐字节一致（md5 对账）。
+# ======================================================================
+
+import lzma
+
+AY_NODE_ROOT = "/sdcard/1/dsh/tools/node"
+AY_NODE_CACHE = "/data/local/tmp/ay-node"
+AY_NODE_GUARD_SH = "/opt/dsh-app/ay-ensure-node.sh"
+AY_NODE_PENDING = "/opt/dsh/.node-ensure-pending"
+AY_NODE_UA = "aiyayi-launcher-node-ensure"
+AY_NODE_INDEX_URLS = ("https://cdn.npmmirror.com/binaries/node/index.json",
+                      "https://nodejs.org/dist/index.json")
+AY_NODE_DIST_URLS = ("https://cdn.npmmirror.com/binaries/node",
+                     "https://nodejs.org/dist")
+AY_NODE_SHASUM_URLS = ("https://cdn.npmmirror.com/binaries/node",
+                       "https://nodejs.org/dist")
+AY_NODE_MIN_BYTES = 8000000
+AY_NODE_DL_CHUNK = 65536
+AY_NODE_KEEP_VERSIONS = 2
+# 运行库兜底映射（探针演练 2026-12-25 实测）：node v26 官方 linux-arm64 二进制链接
+# libatomic.so.1，rootfs(noble) 未装该包（dpkg 0 命中，v24 不需要）→ 缓存体 rc=127。
+# 只列实测缺过的库+唯一确定性映射；其他缺失 log-only 不猜（R8 同款诚实口径）。
+AY_NODE_COMPAT = {"libatomic.so.1": ("libatomic1", "http://ports.ubuntu.com/pool/main/g/gcc-14/")}
+
+
+def _ay_node_compat_libs(cache_node):
+    """运行库兜底：ldd 扫缓存 node 缺失库 → 已知映射的从 Ubuntu ports pool 目录取
+    最新 arm64 deb → dpkg-deb -x 抽取 → 落 /usr/lib/aarch64-linux-gnu + ldconfig
+    （全局生效：Java 守卫/launcher 自证/引擎 exec 三路都受益）。失败 log-only。"""
+    fixed = []
+    try:
+        r = subprocess.run(["ldd", cache_node], capture_output=True, text=True, timeout=30)
+        missing = sorted(set(re.findall(r'(lib[\w+-]*\.so[\w.]*)\s*=> not found', r.stdout)))
+    except Exception:
+        return fixed
+    if not missing:
+        return fixed
+    libdir = "/usr/lib/aarch64-linux-gnu"
+    for soname in missing:
+        ent = AY_NODE_COMPAT.get(soname)
+        if not ent:
+            _ay_node_log("COMPAT 缺失库 %s 无映射（log-only 不猜）" % soname)
+            continue
+        pkg, pool = ent
+        done = False
+        deb = None
+        try:
+            req = urllib.request.Request(pool, headers={"User-Agent": AY_NODE_UA})
+            with urllib.request.urlopen(req, timeout=20) as f:
+                html = f.read().decode("utf-8", "replace")
+            cands = sorted(set(re.findall(pkg + r'_[^"]*_arm64\.deb', html)), reverse=True)
+            for fn in cands:
+                deb = "/tmp/.ay-compat-" + fn
+                try:
+                    urllib.request.urlretrieve(pool + fn, deb)
+                    ex = "/tmp/.ay-compat-x"
+                    shutil.rmtree(ex, ignore_errors=True)
+                    os.makedirs(ex, exist_ok=True)
+                    rr = subprocess.run(["dpkg-deb", "-x", deb, ex],
+                                        capture_output=True, timeout=60)
+                    if rr.returncode != 0:
+                        continue
+                    hits = []
+                    for root, _dirs, files in os.walk(ex + "/usr/lib"):
+                        for f2 in files:
+                            if f2 == soname or f2.startswith(soname + "."):
+                                hits.append(os.path.join(root, f2))
+                    if not hits:
+                        continue
+                    os.makedirs(libdir, exist_ok=True)
+                    for hp in hits:
+                        shutil.copy2(hp, libdir + "/")
+                    for ldc in ("/usr/sbin/ldconfig", "ldconfig"):
+                        try:
+                            subprocess.run([ldc], capture_output=True, timeout=60)
+                            break
+                        except Exception:
+                            continue
+                    _ay_node_log("COMPAT 已补 %s（%s → %s）" % (soname, fn, libdir))
+                    fixed.append(soname)
+                    done = True
+                    break
+                except Exception:
+                    continue
+                finally:
+                    try:
+                        os.remove(deb)
+                    except OSError:
+                        pass
+        except Exception as e:
+            _ay_node_log("COMPAT %s 兜底异常（log-only）: %s" % (soname, str(e)[:120]))
+        if not done:
+            _ay_node_log("COMPAT %s 全候选失败（log-only，引擎维持现状）" % soname)
+    return fixed
+
+
+def _ay_node_log(msg):
+    print("[node-ensure] " + str(msg)[:400], flush=True)
+
+
+def _ay_node_flagpath(tv):
+    return "/opt/dsh/.node-ensure-done-" + tv
+
+
+def _ay_node_current_v():
+    try:
+        r = subprocess.run(["/opt/node/bin/node", "--version"],
+                           capture_output=True, text=True, timeout=10)
+        v = (r.stdout or "").strip()
+        return v if r.returncode == 0 and v.startswith("v") else None
+    except Exception:
+        return None
+
+
+def _ay_node_engines_range():
+    """引擎 engines.node 现值（盘上实包 package.json）；读不到返回 None。"""
+    try:
+        with open(ENGINE_DIR + "/node_modules/@deepseek-ai/dsh/package.json",
+                  "r", encoding="utf-8") as f:
+            return ((json.load(f) or {}).get("engines") or {}).get("node")
+    except Exception:
+        return None
+
+
+def _engines_pick_version(expr, available):
+    """npm engines 形态 → 在 available 里挑「满足要求的最高主线的该线最新版」。
+    只认 ^/>=/<=/</精确 五算子 + || 分支 + 空格 AND；prerelease（alpha/RC 线）不参选；
+    子句不可解析不参选、全部不可解析返回 None（不猜不乱切——设计稿 R8）。"""
+    if not expr or not available:
+        return None
+    clauses = []
+    for c in str(expr).split("||"):
+        comparators = []
+        parse_ok = True
+        for tok in c.split():
+            m = re.match(r'^(>=|<=|>|<|\^|=)?\s*v?(\d+(?:\.\d+){0,2})$', tok)
+            if not m:
+                parse_ok = False
+                break
+            op, ver = m.group(1) or "=", m.group(2)
+            parts = [int(x) for x in ver.split(".")]
+            while len(parts) < 3:
+                parts.append(0)
+            comparators.append((op, (tuple(parts), ())))
+        if parse_ok and comparators:
+            clauses.append(comparators)
+    if not clauses:
+        return None
+
+    def _sat(t, comparators):
+        for op, tgt in comparators:
+            cv = _cmp_tuples(t, tgt)
+            if op == ">=":
+                good = cv >= 0
+            elif op == "<=":
+                good = cv <= 0
+            elif op == ">":
+                good = cv > 0
+            elif op == "<":
+                good = cv < 0
+            elif op == "^":
+                good = cv >= 0 and t[0][0] == tgt[0][0]
+            else:
+                good = cv == 0
+            if not good:
+                return False
+        return True
+
+    best = None  # (major, ver)
+    for v in available:
+        t = _semver_tuple(v)
+        if t is None or t[1]:
+            continue  # 版本解析不了 / prerelease 不参选
+        if not any(_sat(t, cl) for cl in clauses):
+            continue
+        if best is None or t[0][0] > best[0] or \
+                (t[0][0] == best[0] and _semver_cmp(v, best[1]) > 0):
+            best = (t[0][0], v)
+    return best[1] if best else None
+
+
+def _ay_node_http_json(urls):
+    last = None
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": AY_NODE_UA})
+            with urllib.request.urlopen(req, timeout=20) as f:
+                return json.loads(f.read().decode("utf-8"))
+        except Exception as e:
+            last = e
+    raise last or Exception("index.json 全源不可达")
+
+
+def _ay_node_download(url, dst_part):
+    """流式下载到 dst_part，sha256 边下边算；返回 (hexdigest, bytes)。体积过小判废。"""
+    h = hashlib.sha256()
+    n = 0
+    req = urllib.request.Request(url, headers={"User-Agent": AY_NODE_UA})
+    with urllib.request.urlopen(req, timeout=90) as f, open(dst_part, "wb") as out:
+        while True:
+            chunk = f.read(AY_NODE_DL_CHUNK)
+            if not chunk:
+                break
+            out.write(chunk)
+            h.update(chunk)
+            n += len(chunk)
+    if n < AY_NODE_MIN_BYTES:
+        raise RuntimeError("下载体积过小 %dB (<%d，疑似错误页/半包)" % (n, AY_NODE_MIN_BYTES))
+    return h.hexdigest(), n
+
+
+def _ay_node_expected_sha(tv, fname, prefer_base):
+    """官方 SHASUMS256.txt 解析目标行；同源优先、异源兜底（两源逐字节一致，§1.5 实测）。"""
+    order = [prefer_base] + [b for b in AY_NODE_SHASUM_URLS if b != prefer_base]
+    last = None
+    for base in order:
+        try:
+            req = urllib.request.Request(base + "/" + tv + "/SHASUMS256.txt",
+                                         headers={"User-Agent": AY_NODE_UA})
+            with urllib.request.urlopen(req, timeout=30) as f:
+                text = f.read().decode("utf-8", "replace")
+            for line in text.splitlines():
+                seg = line.split(None, 1)
+                if len(seg) == 2 and seg[1].strip() == fname and \
+                        re.fullmatch(r'[0-9a-f]{64}', seg[0]):
+                    return seg[0]
+            last = Exception("SHASUMS 无该文件行: " + fname)
+        except Exception as e:
+            last = e
+    raise last or Exception("SHASUMS256.txt 全源不可达")
+
+
+def _ay_node_extract(tarball_xz, dest_dir):
+    """lzma 解压 → .tar 中转 → tarfile 逐成员落 dest_dir（镜像无 xz，python 标准库）。
+    探针演练实测（2026-12-25）：官方 tarball 含 hardlink 成员，mode="r|" 流式直抽
+    触发 lzma 回读 seek 报 "seeking backwards is not allowed"——先解压成完整 .tar
+    再非流式抽取（磁盘峰值 +150MB 临时件，finally 删）。"""
+    os.makedirs(dest_dir, exist_ok=True)
+    tar_mid = tarball_xz + ".tar"
+    try:
+        with lzma.open(tarball_xz) as xz, open(tar_mid, "wb") as out:
+            shutil.copyfileobj(xz, out, 1024 * 1024)
+        with tarfile.open(tar_mid, mode="r:") as tf:
+            for m in tf:
+                tf.extract(m, dest_dir, filter="data")
+        # 官方 tarball 自带根目录 node-<ver>-linux-arm64/——上移归一（dest 直接含
+        # bin/ lib/，缓存 cp -a 后 cache/bin/node 才在位；探针演练实测教训）。
+        entries = os.listdir(dest_dir)
+        if len(entries) == 1 and entries[0].startswith("node-") and \
+                os.path.isdir(os.path.join(dest_dir, entries[0])):
+            inner = os.path.join(dest_dir, entries[0])
+            for name in os.listdir(inner):
+                os.rename(os.path.join(inner, name), os.path.join(dest_dir, name))
+            os.rmdir(inner)
+    finally:
+        try:
+            os.remove(tar_mid)
+        except OSError:
+            pass
+    if not os.listdir(dest_dir):
+        raise RuntimeError("解包结果为空")
+    return True
+
+
+def _ay_symlink_atomic(target, link_path):
+    """两步原子替换 symlink（ln -sfn + mv -T 语义：tmp 建好后 os.replace，无中间态裸露 §3.2）。"""
+    tmp = link_path + ".new"
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    os.symlink(target, tmp)
+    os.replace(tmp, link_path)
+
+
+_ORIG_LINKS = {"npm": "../lib/node_modules/npm/bin/npm-cli.js",
+               "npx": "../lib/node_modules/npm/bin/npx-cli.js",
+               "corepack": "../lib/node_modules/corepack/dist/corepack.js"}
+
+
+def _ay_node_link_cache(tv):
+    """缓存装载（cp -a 正本→缓存 + ACTIVE）+ rootfs 切链 + node -v 自证闸。
+    自证不符→自动回滚（symlink 还原 / node.real 复位），返回 (ok, detail)。"""
+    src = AY_NODE_ROOT + "/" + tv
+    cache = AY_NODE_CACHE + "/" + tv
+    bin_dir = "/opt/node/bin"
+    node_p = bin_dir + "/node"
+    real_p = bin_dir + "/node.real"
+    # 缓存装载：整树 cp -a（npm/npx/corepack 相对 symlink 依赖完整 lib 树，§3.1）
+    os.makedirs(cache, exist_ok=True)
+    r = subprocess.run(["cp", "-a", src + "/.", cache + "/"],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        return False, "缓存装载失败: " + (r.stderr or "")[-160:]
+    # ★fuse 权限位补刀：/sdcard（fuse noexec）落位的正本 exec 位被抹（探针演练实测
+    # 21:42 教训，bin/node=rw-rw----），cp -a 原样带过来 → 缓存执行体 126。缓存位
+    # /data/local/tmp 非 fuse，chmod 有效——bin 下实体件全补 755。
+    for name in os.listdir(cache + "/bin"):
+        p = cache + "/bin/" + name
+        if os.path.isfile(p) and not os.path.islink(p):
+            try:
+                os.chmod(p, 0o755)
+            except OSError:
+                pass
+    # 首装链运行库兜底（探针实测：rootfs 缺 libatomic 时 v26 体 rc=127）——
+    # 用缓存副本预扫 ldd 缺失，缺→Ubuntu pool 全局补库（_ay_node_compat_libs）。
+    probe_bin = cache + "/bin/.node-probe"
+    try:
+        shutil.copy2(cache + "/bin/node", probe_bin)
+        os.chmod(probe_bin, 0o755)
+        _ay_node_compat_libs(probe_bin)
+    except Exception:
+        pass
+    finally:
+        try:
+            os.remove(probe_bin)
+        except OSError:
+            pass
+    try:
+        with open(cache + "/ACTIVE", "w", encoding="utf-8") as f:
+            f.write(tv + "\n" + time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+    except Exception:
+        pass
+    # node.real 原生实体保留锚（首次切时改名保留；永删=红线 §3.3）
+    if os.path.exists(node_p) and not os.path.islink(node_p) and not os.path.exists(real_p):
+        os.rename(node_p, real_p)
+    # 切链：node 主链 + npm/npx/corepack 三入口同步指缓存
+    _ay_symlink_atomic(cache + "/bin/node", node_p)
+    for name in _ORIG_LINKS:
+        tgt = cache + "/bin/" + name
+        if os.path.exists(tgt):
+            try:
+                _ay_symlink_atomic(tgt, bin_dir + "/" + name)
+            except Exception:
+                pass
+    # 自证闸：切完必是好的（坏版本自证闸 §3.2）
+    v = _ay_node_current_v()
+    if v == tv:
+        return True, "node -v=" + v
+    _ay_node_log("SELF-CHECK FAIL got=%s want=%s → 回滚 node.real" % (v, tv))
+    try:
+        if os.path.islink(node_p):
+            os.remove(node_p)
+        if os.path.exists(real_p) and not os.path.exists(node_p):
+            os.rename(real_p, node_p)
+        for name, rel in _ORIG_LINKS.items():
+            try:
+                _ay_symlink_atomic(rel, bin_dir + "/" + name)
+            except Exception:
+                pass
+    except Exception as rexc:
+        _ay_node_log("ROLLBACK 异常: " + str(rexc)[:160])
+    return False, "自证不符（got=%s want=%s），已回滚" % (v, tv)
+
+
+def _ay_node_prune_old(tv):
+    """磁盘预算（R7）：正本保留最近 N 版 + 现役；缓存位只留现役。删除全 log。"""
+    try:
+        def _verkey(d):
+            # 兼容两种目录名：v<ver>（extract 归一后实际名）与 node-v<ver>（历史）
+            v = d[4:] if d.startswith("node-v") else (d if d.startswith("v") else "")
+            return _semver_tuple(v)
+
+        dirs = [d for d in os.listdir(AY_NODE_ROOT) if _verkey(d) is not None]
+        dirs.sort(key=_verkey, reverse=True)
+        keep = set(dirs[:AY_NODE_KEEP_VERSIONS]) | {tv}
+        for d in dirs:
+            if d not in keep:
+                shutil.rmtree(os.path.join(AY_NODE_ROOT, d), ignore_errors=True)
+                _ay_node_log("PRUNE 正本 " + d)
+        if os.path.isdir(AY_NODE_CACHE):
+            for d in os.listdir(AY_NODE_CACHE):
+                if d != tv and os.path.isdir(os.path.join(AY_NODE_CACHE, d)):
+                    shutil.rmtree(os.path.join(AY_NODE_CACHE, d), ignore_errors=True)
+                    _ay_node_log("PRUNE 缓存 " + d)
+    except Exception as e:
+        _ay_node_log("PRUNE 跳过: " + str(e)[:120])
+
+
+def ensure_node(trigger="boot"):
+    """node 自更新主链（设计稿 §4.1 十步）。任何失败 log-only 不阻断，返回 dict：
+    {ok, trigger, version?, skipped?, bytes?, source?, sha256?, ms?, reason?/error?}。"""
+    out = {"ok": False, "trigger": trigger}
+    t0 = time.time()
+    try:
+        expr = _ay_node_engines_range()
+        idx = _ay_node_http_json(AY_NODE_INDEX_URLS)
+        avail = [r.get("version") for r in idx
+                 if isinstance(r, dict) and r.get("version")]
+        tv = _engines_pick_version(expr, avail)
+        if not tv:
+            out["reason"] = "version-resolve"
+            _ay_node_log("FAIL version-resolve expr=%r avail=%d（engines 不可解析/无满足版，维持现状）"
+                         % (expr, len(avail)))
+            return out
+        out["version"] = tv
+        cur = _ay_node_current_v()
+        if cur == tv and os.path.exists(_ay_node_flagpath(tv)):
+            _ay_node_log("SKIP done=%s node=%s（幂等闸命中）" % (tv, cur))
+            out.update(ok=True, skipped=True)
+            return out
+        fname = "node-%s-linux-arm64.tar.xz" % tv
+        part = AY_NODE_ROOT + "/." + fname + ".part"
+        unpack = AY_NODE_ROOT + "/.unpack-" + tv
+        dest = AY_NODE_ROOT + "/" + tv
+        cache_bin = AY_NODE_CACHE + "/" + tv + "/bin/node"
+        if not (os.path.exists(cache_bin) and os.path.exists(dest + "/bin/node")):
+            # 正本缺失才走下载（缓存自愈/正本复用先走，免重下 §4.1 步骤 3-4）
+            if not os.path.exists(dest + "/bin/node"):
+                os.makedirs(AY_NODE_ROOT, exist_ok=True)
+                got = None
+                for base in AY_NODE_DIST_URLS:
+                    try:
+                        got, n = _ay_node_download(base + "/" + tv + "/" + fname, part)
+                        want = _ay_node_expected_sha(tv, fname, base)
+                        if got != want:
+                            try:
+                                os.remove(part)
+                            except OSError:
+                                pass
+                            _ay_node_log("SHA MISMATCH from %s got=%s want=%s → 换源"
+                                         % (base, got[:12], want[:12]))
+                            continue
+                        out["bytes"] = n
+                        out["source"] = base
+                        out["sha256"] = got
+                        break
+                    except Exception as e:
+                        _ay_node_log("源失败 %s: %s" % (base, str(e)[:120]))
+                        try:
+                            os.remove(part)
+                        except OSError:
+                            pass
+                if got is None:
+                    out["reason"] = "download"
+                    _ay_node_log("FAIL download 双源皆败（引擎对 node 的 blocked 状态维持现状）")
+                    return out
+                try:
+                    with open(dest + ".sha256", "w", encoding="utf-8") as f:
+                        f.write("%s  %s\n" % (out["sha256"], fname))
+                except Exception:
+                    pass
+                # 抽取（.unpack → 原子改名到正本位；坏档即弃，.part 清理）
+                try:
+                    shutil.rmtree(unpack, ignore_errors=True)
+                    _ay_node_extract(part, unpack)
+                    if os.path.exists(dest):
+                        shutil.rmtree(dest)
+                    os.replace(unpack, dest)
+                except Exception as e:
+                    shutil.rmtree(unpack, ignore_errors=True)
+                    out["reason"] = "extract"
+                    _ay_node_log("FAIL extract: " + str(e)[:160])
+                    return out
+                finally:
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+        # 装载+切链+自证（引擎此刻必然未跑：T1 在 exec 前 / T2 在 stop 后 install 前）
+        ok, detail = _ay_node_link_cache(tv)
+        if not ok:
+            out["reason"] = "self-check"
+            out["detail"] = detail
+            _ay_node_log("FAIL " + detail)
+            return out
+        os.makedirs("/opt/dsh", exist_ok=True)
+        with open(_ay_node_flagpath(tv), "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " trigger=" + trigger + "\n")
+        _ay_node_prune_old(tv)
+        out["ok"] = True
+        out["ms"] = int((time.time() - t0) * 1000)
+        _ay_node_log("OK %s bytes=%s ms=%d（正本 %s）" % (tv, out.get("bytes", "-"), out["ms"], dest))
+        return out
+    except Exception as exc:
+        out["error"] = str(exc)[:200]
+        _ay_node_log("FAIL %s: %s" % (out.get("reason") or trigger, str(exc)[:200]))
+        return out
+
+
+def _ay_node_guard_sh_text():
+    """B3 守卫轻脚本正本（~20 行 sh，只判断+拉旗，零下载零依赖，§5.2）：
+    node 与 done 标记一致→秒过；否则拉 pending 旗，launcher.py 看门狗消费旗子跑
+    完整 ensure。任何路径都 exit 0（绝不挡引擎 exec——旧 node 照跑）。"""
+    return "#!/bin/sh\n" \
+        "# ay-ensure-node.sh — node 自更新守卫（launcher.py 拉起链预落 /opt/dsh-app/）\n" \
+        "# 职责=只判断+拉旗（设计稿 §5.2）；重活（下载/校验/抽取/切链）全在 launcher.py 侧。\n" \
+        "DONE=$(ls /opt/dsh/.node-ensure-done-* 2>/dev/null | head -1)\n" \
+        "CURV=$(/opt/node/bin/node --version 2>/dev/null)\n" \
+        "if [ -n \"$DONE\" ] && [ -n \"$CURV\" ]; then\n" \
+        "    TV=$(basename \"$DONE\" | sed 's/^\\.node-ensure-done-//')\n" \
+        "    [ \"$TV\" = \"$CURV\" ] && exit 0\n" \
+        "fi\n" \
+        "mkdir -p /opt/dsh 2>/dev/null\n" \
+        "touch /opt/dsh/.node-ensure-pending 2>/dev/null\n" \
+        "exit 0\n"
+
+
+def _ay_ensure_guard_deploy():
+    """守卫脚本落位 /opt/dsh-app/ay-ensure-node.sh（幂等，同内容不重写；失败不阻断）。"""
+    try:
+        os.makedirs("/opt/dsh-app", exist_ok=True)
+        txt = _ay_node_guard_sh_text()
+        try:
+            with open(AY_NODE_GUARD_SH, "r", encoding="utf-8") as f:
+                if f.read() == txt:
+                    return True
+        except Exception:
+            pass
+        tmp = AY_NODE_GUARD_SH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(txt)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, AY_NODE_GUARD_SH)
+        return True
+    except Exception as e:
+        _ay_node_log("守卫脚本落位失败（不阻断）: " + str(e)[:120])
+        return False
+
+
+def _ay_node_watchdog():
+    """pending 旗看门狗（daemon）：60s 周期；旗在→消费（先删旗防重复）跑 ensure。"""
+    while True:
+        time.sleep(60)
+        try:
+            if os.path.exists(AY_NODE_PENDING):
+                try:
+                    os.remove(AY_NODE_PENDING)
+                except OSError:
+                    pass
+                ensure_node(trigger="pending-flag")
+        except Exception:
+            pass
+
+
+def _ay_node_boot():
+    """T1 启动守卫（后台线程，绝不阻塞面板启动）：守卫脚本落位 → ensure 幂等跑
+    （done+node 匹配秒回 SKIP；否则真下载）→ 进 pending 看门狗循环。"""
+    try:
+        _ay_ensure_guard_deploy()
+    except Exception:
+        pass
+    try:
+        ensure_node(trigger="boot")
+    except Exception:
+        pass
+    try:
+        _ay_node_watchdog()
+    except Exception:
+        pass
 
 
 GITEE_BASE_RE = re.compile(r'^rootfs-base-([0-9]{8})-r([0-9]+?)(?:\.tar\.xz)?$', re.I)
@@ -3317,6 +3920,10 @@ def _engine_worker(target):
         if not stop_res.get("ok") and "pidfile 不存在" not in str(stop_res.get("error", "")):
             raise RuntimeError("停实例失败: " + str(stop_res.get("error")))
         _engine_set(step="npm install @deepseek-ai/dsh@" + target)
+        # node-ensure T3（2026-12-25 vc131/vc135 批）：fresh 首装链前置——npm install
+        # 前 node 先就位（幂等：done+node 匹配秒回）；失败不阻断，npm 照试（诚实降级）。
+        # 此刻实例已停，切链无热换风险。
+        ensure_node(trigger="engine-worker")
         r1 = subprocess.run(["npm", "install", "@deepseek-ai/dsh@" + target,
                              "--registry=https://registry.npmjs.org"],
                             cwd=ENGINE_DIR, capture_output=True, text=True, timeout=600)
@@ -3461,6 +4068,17 @@ def api_engine_update(body):
             npm = _npm_latest_compare()
         except Exception as exc:
             npm = {"ok": False, "error": str(exc)[:100]}
+        if npm.get("blocked") and npm.get("engines"):
+            # node-ensure T2（2026-12-25 vc131/vc135 批）：升级链 blocked 前置——
+            # node 闸拦死升级时先跑 ensure（幂等，引擎此刻未跑热换风险=0），成功后
+            # 重查 node_ok 翻 true → 落到下方 upgrade_pending 分支正常发 npm 升级引导；
+            # 失败维持 blocked 现状（诚实降级，引导文案不变）。
+            _er = ensure_node(trigger="engine-update")
+            if _er.get("ok"):
+                try:
+                    npm = _npm_latest_compare()
+                except Exception:
+                    pass
         if npm.get("upgrade_pending") and npm.get("target"):
             return {"ok": False, "self_mode": True, "channel": "npm",
                     "deep_link": npm["deep_link"],
@@ -5082,9 +5700,18 @@ function ekRender(s){
   // npm latest（registry 查询）、是否需更新（compare 判定）；数据源=同一套
   // _engine_local_version/_npm_latest_compare（与案3/案5 对齐链同源，不造第三套）。
   const npmUpd = !!(p.npm && p.npm.ok && p.npm.upgrade_pending);
+  // vc136（2026-12-25 "更新引擎按钮点不了"排障）：blocked 态摘要行不说谎——
+  // 旧文案在此态显「npm 最新 X · 已最新」（upgrade_pending=false 落 else 分支），
+  // 与 ekNote 的「可升级被拦」自相矛盾误导李浩（vc129 三 tag 后 blocked 态首次
+  // 可达：latest=0.4.0-alpha.1，实跑坐实）。真话=有差+被拦+node 差距+channels 三线现值。
+  const npmBlocked = !!(p.npm && p.npm.ok && p.npm.blocked);
+  const npmUpdSuffix = npmUpd ? ' · ⬆ 可升级'
+      : (npmBlocked ? (' · ⚠ 有新（被拦：需 node ' + (p.npm.engines || '?')
+          + '，当前 ' + (p.npm.node || '?') + '）')
+         : ' · 已最新');
   $('ekVer').textContent = selfMode ? ('当前 ' + (p.local_now || '未知')
       + ' · npm 最新 ' + (p.npm && p.npm.ok ? (p.npm.latest || '未知') : '查询失败')
-      + (npmUpd ? ' · ⬆ 可升级' : ' · 已最新')
+      + npmUpdSuffix
       + (ev && ev.upstream ? ' · APK 资产 ' + (ev.upstream.runtime_version || '未知') : ''))
     : ('当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查')
       + (npmUpd ? ' · ⬆ 可升级' : ''));
@@ -5103,6 +5730,13 @@ function ekRender(s){
       ? (p.npm.blocked ? ('最新 ' + p.npm.latest + '（被 node 门槛拦：' + p.npm.blocked + '）')
          : (p.npm.upgrade_pending ? ('可升级 ' + p.npm.local + ' → ' + p.npm.latest) : '已是最新 ' + (p.npm.latest || p.npm.local || '未知')))
       : ('对比失败: ' + (p.npm.error || '未知'))]);
+  // vc136：channels 三线现值透出（vc129 后端已透传，前端此前没显）——"检测到最新"
+  // 到底是哪条线一眼看全（stable/next/alpha；某线查询失败显 '-'，不编值）。
+  if(p.npm && p.npm.ok && p.npm.channels){
+    const ch = p.npm.channels;
+    rows.push(['通道线', 'stable ' + (ch.stable || '-') + ' · next ' + (ch.next || '-')
+      + ' · alpha ' + (ch.alpha || '-') + (p.npm.blocked ? '（升级按钮保持禁用：先整包升级补 node）' : '')]);
+  }
   // vc81 ③d：实包不可读（残骸态）显性化——不再静默"已是最新"
   if(p.npm && p.npm.local_unreadable) rows.push(['⚠ 实包状态', p.npm.local_unreadable]);
   // vc134：gitee 行文案三分——有更新资产（含大小未知不虚报）/基线已是最新/未开通。
@@ -5134,7 +5768,9 @@ function ekRender(s){
       : !!(!ekDeployPending && p.latest && p.latest !== p.local_now);
   $('btnEkUpdate').textContent = ekDeployPending ? '更新待部署 · 经 APP 重解包'
       : (selfMode ? (p.npm && p.npm.upgrade_pending ? '升级引擎 · 线上源（经 APP）'
-         : (p.gitee && p.gitee.available ? '整包升级 · gitee 资产（经 APP）' : '更新方式（APP 侧）'))
+         : (p.gitee && p.gitee.available ? '整包升级 · gitee 资产（经 APP）'
+         : (p.npm && p.npm.ok && p.npm.blocked ? '升级被拦 · 待整包补 node'
+            : '更新方式（APP 侧）')))
       : '更新引擎');
   // vc125 防并发闸：ekBusy（升级在途）时按钮硬禁——由 ekRender 单点写 disabled，
   // 不靠 onclick 里散置（案N 单写者纪律）；busy 期文案不显示「确认升级？」（禁点态）。
@@ -6273,6 +6909,10 @@ def api_tts_status():
 def run():
     _tts_bridge_bootstrap()
     _asr_bootstrap()
+    # node-ensure T1（2026-12-25 vc131/vc135 批）：启动守卫后台线程——守卫脚本落位
+    # /opt/dsh-app/（B3 件）+ ensure 幂等跑 + pending 看门狗；零阻塞（daemon），
+    # 失败全 log-only。面板主链照常。
+    threading.Thread(target=_ay_node_boot, daemon=True).start()
     os.makedirs(LOGS_DIR, exist_ok=True)
     # vc80：备份正位目录随面板启动创建（此前全文无一处创建 BK_ROOT，备份动作必报
     # "备份正位不可用"）。备份属辅助功能，创建失败不阻断面板启动，记日志留痕。
