@@ -3654,15 +3654,38 @@ def ensure_node(trigger="boot"):
             return out
         out["version"] = tv
         cur = _ay_node_current_v()
-        if cur == tv and os.path.exists(_ay_node_flagpath(tv)):
-            _ay_node_log("SKIP done=%s node=%s（幂等闸命中）" % (tv, cur))
+        cache_bin = AY_NODE_CACHE + "/" + tv + "/bin/node"  # 前置（幂等闸体检要用）
+        # 幂等闸升级（12-26 第二轮升级失败根治）：旧闸只验 /opt 链 node 健康，
+        # "缓存存在但 npm 坏"（=vc131 事故遗留形态）永远 SKIP 不修——标记在+node
+        # 活着就当一切正常，npm 一炸到天荒地老。现改缓存完整性体检：
+        #   node 证=缓存 node 直跑 -v；npm 证=缓存 npm 直跑 --version；
+        #   symlink 证=bin 三件在位（npm/npx 必须是可解析 symlink）。
+        # 任一不过 → 不 SKIP，走重铺（删坏缓存→正本 cp -a→stub 体检→双证→ACTIVE，
+        # 见 _ay_node_link_cache；正本 stub 已是正确相对路径，重铺即用）。
+        def _cache_ok():
+            try:
+                b = cache_bin.rsplit("/", 1)[0]
+                if not (os.path.islink(b + "/npm") and os.path.islink(b + "/npx")):
+                    return False
+                r1 = subprocess.run([cache_bin, "--version"], capture_output=True,
+                                    text=True, timeout=10)
+                if r1.returncode != 0 or not (r1.stdout or "").strip().startswith("v"):
+                    return False
+                r2 = subprocess.run([cache_bin, b + "/npm", "--version"],
+                                    capture_output=True, text=True, timeout=15)
+                return r2.returncode == 0 and bool((r2.stdout or "").strip())
+            except Exception:
+                return False
+        if cur == tv and os.path.exists(_ay_node_flagpath(tv)) and _cache_ok():
+            _ay_node_log("SKIP done=%s node=%s（幂等闸命中：缓存完整性体检过）" % (tv, cur))
             out.update(ok=True, skipped=True)
             return out
+        if cur == tv and os.path.exists(_ay_node_flagpath(tv)) and not _cache_ok():
+            _ay_node_log("幂等闸体检不过（缓存存在但 npm/node 链坏）→ 走重铺")
         fname = "node-%s-linux-arm64.tar.xz" % tv
         part = AY_NODE_ROOT + "/." + fname + ".part"
         unpack = AY_NODE_ROOT + "/.unpack-" + tv
         dest = AY_NODE_ROOT + "/" + tv
-        cache_bin = AY_NODE_CACHE + "/" + tv + "/bin/node"
         if not (os.path.exists(cache_bin) and os.path.exists(dest + "/bin/node")):
             # 正本缺失才走下载（缓存自愈/正本复用先走，免重下 §4.1 步骤 3-4）
             if not os.path.exists(dest + "/bin/node"):
