@@ -224,10 +224,10 @@ lazy.resetIndexCache()
 const evilStart = Date.now()
 const evil = await lazy.lazySearch({ regex: '(a+)+$' }, { manifestPath: evilManifest })
 const evilWall = Date.now() - evilStart
-check('灾难性回溯：worker 超时杀掉（500ms 上限，报回带模式与超时原因）',
+check('灾难性回溯：worker 超时杀掉（2000ms 上限，报回带模式与超时原因）',
   evil.ok === false && evil.meta.mode === 'regex' && evil.text.includes('硬超时') && evil.text.includes('(a+)+$'),
   evil.text)
-check('灾难性回溯：引擎不卡（主线程墙钟 <5s；护栏线程在 500ms 量级被 terminate）',
+check('灾难性回溯：引擎不卡（主线程墙钟 <5s；护栏线程在 2000ms 量级被 terminate）',
   evilWall < 5000, `wall=${evilWall}ms`)
 // worker 正常路径单独锁：匹配为真
 const matchTrue = await lazy.evalRegexInWorker('echo', 'u', 'tools/echo_sync.js\necho 工具')
@@ -376,6 +376,100 @@ check('lazy 归一：shapeLazySearch 字段与 schema 完全一致',
 const shapedCall = lazy.shapeLazyCall({ ok: true, status: 'started', name: 'x', mode: 'async', text: 't', taskId: 'tk-1', hint: 'h', error: '' })
 check('lazy 归一：shapeLazyCall 字段与 schema 完全一致',
   JSON.stringify(Object.keys(shapedCall).sort()) === JSON.stringify(['error', 'hint', 'mode', 'name', 'ok', 'status', 'taskId', 'text']), JSON.stringify(Object.keys(shapedCall)))
+
+/* ------------------------------------------------------------------ *
+ * 7b. 真机注入路径（2026-12-26 二轮修复回归）：不复用 mock——按真实插件
+ *     注册路径 apply() 实例化 toolkit（lazy 分支），从注册面直接调 execute
+ *     （宿主同款调用形态 def.execute(args, exec)），断言：
+ *     ① toolbox_search 回执过 LAZY_SEARCH_SCHEMA 值校验（required 全在、
+ *        无额外键、单类型——复刻宿主 validateJsonSchemaValue）；
+ *     ② toolbox_call 真调通清单内 sync 脚本工具（真 spawn node）；
+ *     ③ async 工具真受理回 taskId（真 startDetachedTask 注入链）；
+ *     ④ 调用失败路径（查无此名/参数错）回执同样过 schema。
+ *     上轮教训=单测 mock 注入绿了、真机注入链断（executeManifestTool 未
+ *     import / 原始形状直透）——这一段就是堵那个洞。
+ * ------------------------------------------------------------------ */
+
+/** 宿主值校验复刻：required 全在、无额外键、每字段单类型（含嵌套 items/properties）。 */
+function validateAgainstSchema(value, schema, path = 'value') {
+  const problems = []
+  if (schema?.type === 'object') {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      problems.push(`${path} must be object`)
+      return problems
+    }
+    const props = schema.properties ?? {}
+    for (const key of schema.required ?? []) {
+      if (!(key in value)) problems.push(`missing required property "${path}.${key}"`)
+    }
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (!(key in props)) problems.push(`"${path}.${key}" is not a declared property (additionalProperties: false)`)
+      }
+    }
+    for (const [key, sub] of Object.entries(props)) {
+      if (key in value) problems.push(...validateAgainstSchema(value[key], sub, `${path}.${key}`))
+    }
+    return problems
+  }
+  const type = schema?.type
+  if (type === 'string' && typeof value !== 'string') problems.push(`${path} must be string`)
+  if (type === 'boolean' && typeof value !== 'boolean') problems.push(`${path} must be boolean`)
+  if (type === 'integer' && (!Number.isInteger(value))) problems.push(`${path} must be integer`)
+  if (type === 'array' && !Array.isArray(value)) problems.push(`${path} must be array`)
+  if (type === 'array' && Array.isArray(value) && schema.items) {
+    value.forEach((item, i) => problems.push(...validateAgainstSchema(item, schema.items, `${path}[${i}]`)))
+  }
+  return problems
+}
+
+const liveDefs = []
+const liveApi = tk.apply(makeCtx(liveDefs), { usageEnabled: false, manifestPath, lazyMode: true })
+const searchDef = liveDefs.find((def) => def.name === 'toolbox_search')
+const callDef = liveDefs.find((def) => def.name === 'toolbox_call')
+check('真机注入路径：lazy 分支注册面拿到两个元工具 def（带 execute）',
+  searchDef && callDef && typeof searchDef.execute === 'function' && typeof callDef.execute === 'function',
+  JSON.stringify(liveDefs.map((def) => def.name)))
+
+// ① search：宿主同款直接调 execute，回执过 schema 值校验（缺陷 1 回归锁）
+const liveSearch = await searchDef.execute({ query: '回显' }, {})
+const searchProblems = validateAgainstSchema(liveSearch, searchDef.output.schema)
+check('真机注入路径：toolbox_search execute 回执过 LAZY_SEARCH_SCHEMA 值校验（无 meta 透传/四必填齐全）',
+  searchProblems.length === 0 && liveSearch.mode === 'keyword' && liveSearch.ok === true,
+  JSON.stringify({ problems: searchProblems, value: liveSearch }))
+check('真机注入路径：search 回执文本含命中（keyword 生效）', liveSearch.text.includes('echo_tool'), liveSearch.text)
+
+// ② call：真调清单内 sync 脚本工具（真 spawn node，executeManifestTool 真注入——缺陷 2 回归锁）
+const liveCall = await callDef.execute({ name: 'echo_tool', args: JSON.stringify({ target: '真机注入路径' }) }, {})
+const callProblems = validateAgainstSchema(liveCall, callDef.output.schema)
+check('真机注入路径：toolbox_call execute 真调通 sync 脚本（不再 ReferenceError）',
+  callProblems.length === 0 && liveCall.ok === true && liveCall.status === 'success' && liveCall.mode === 'sync' && liveCall.taskId === '',
+  JSON.stringify({ problems: callProblems, value: liveCall }))
+check('真机注入路径：sync 脚本真跑（stdout 经 composeReport 回来，参数透传）',
+  liveCall.text.includes('echo 完成') && liveCall.text.includes('真机注入路径'), liveCall.text)
+
+// ③ async 受理：真 startDetachedTask 注入链（exec 无 agent → no-agent 留痕形态）
+asyncMod.clearTasks()
+const liveAsync = await callDef.execute({ name: 'slow_tool' }, {})
+const liveAsyncProblems = validateAgainstSchema(liveAsync, callDef.output.schema)
+check('真机注入路径：async 工具真受理（status=started + taskId，回执过 schema）',
+  liveAsyncProblems.length === 0 && liveAsync.ok === true && liveAsync.status === 'started' && /^tk-[0-9a-f]{8}$/.test(liveAsync.taskId) && liveAsync.hint !== '',
+  JSON.stringify({ problems: liveAsyncProblems, value: liveAsync }))
+const liveRecord = await asyncMod.waitForTask(liveAsync.taskId)
+check('真机注入路径：async 后台任务走完投递机制', liveRecord && ['sent', 'failed', 'no-agent'].includes(liveRecord.delivery), JSON.stringify(liveRecord && record0(liveRecord)))
+
+function record0(rec) { return { status: rec.status, delivery: rec.delivery, summary: rec.summary } }
+
+// ④ 失败路径回执同样过 schema（查无此名 / 参数校验失败）
+const liveMiss = await callDef.execute({ name: 'no_such_tool_xyz' }, {})
+const liveMissProblems = validateAgainstSchema(liveMiss, callDef.output.schema)
+check('真机注入路径：查无此名回执过 schema 且给候选', liveMissProblems.length === 0 && liveMiss.ok === false && liveMiss.text.includes('echo_tool'), JSON.stringify({ problems: liveMissProblems, value: liveMiss }))
+const liveBadArgs = await callDef.execute({ name: 'echo_tool', args: JSON.stringify({ wrong: 1 }) }, {})
+const liveBadArgsProblems = validateAgainstSchema(liveBadArgs, callDef.output.schema)
+check('真机注入路径：参数校验失败回执过 schema 且带用法原文', liveBadArgsProblems.length === 0 && liveBadArgs.ok === false && liveBadArgs.text.includes('echo_tool 用法'), JSON.stringify({ problems: liveBadArgsProblems, value: liveBadArgs }))
+const liveSearchBad = await searchDef.execute({ query: '完全不存在的东西xyzzy' }, {})
+const liveSearchBadProblems = validateAgainstSchema(liveSearchBad, searchDef.output.schema)
+check('真机注入路径：search 查无结果回执过 schema（导航兜底）', liveSearchBadProblems.length === 0 && liveSearchBad.ok === false && liveSearchBad.text.includes('全部类目'), JSON.stringify({ problems: liveSearchBadProblems, value: liveSearchBad }))
 
 /* ------------------------------------------------------------------ *
  * 8. 老清单向后兼容：没有新字段的清单照常工作
