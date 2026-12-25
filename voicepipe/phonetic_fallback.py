@@ -23,7 +23,7 @@
 """
 import re
 
-__all__ = ["transliterate", "PHRASE_WORDS", "LETTER_NAMES"]
+__all__ = ["transliterate", "PHRASE_WORDS", "LETTER_NAMES", "oov_only"]
 
 # ---------------------------------------------------------------- 块① 整词表
 # 键一律小写；命中按原词大小写形态复刻（全大写→全大写、首大→首大）。
@@ -353,6 +353,56 @@ def _compound(tok: str) -> str:
     TTS 念不出的符号）。don't→东特、mother-in-law→马泽因乐。"""
     parts = re.split(r"['-]", tok)
     return "".join(_word_phonetic(p) for p in parts if p)
+
+
+def oov_only(text: str, known_words) -> str:
+    """仅替换 known_words 之外的英文词为谐音；已知词原样保留，交给 IPA 原音链。
+
+    known_words 为小写英文词集合（cmudict 可查且 IPA 映射成功 + 本句已注入 lexicon 的词）。
+    中文/数字/标点/空白零接触；大小写按原样保留。
+    """
+    if not text:
+        return text
+    known = set(known_words or ())
+    out = []
+    i, n = 0, len(text)
+    buf: list = []
+
+    def flush() -> None:
+        if buf:
+            out.append("".join(buf))
+            buf.clear()
+
+    while i < n:
+        ch = text[i]
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", "-") and buf:
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt and (("a" <= nxt <= "z") or ("A" <= nxt <= "Z")):
+                buf.append(ch)   # 词内撇号/连字符（don't / mother-in-law）
+                i += 1
+                continue
+            flush()              # 悬空撇号/连字符：断词
+            out.append(ch)
+            i += 1
+            continue
+        flush()
+        out.append(ch)
+        i += 1
+    flush()
+    res = []
+    for tok in out:
+        if _ALL_ASCII.match(tok):
+            res.append(tok if tok.lower() in known else _word_phonetic(tok))
+        elif _WORDISH.match(tok):
+            res.append("".join(p if p.lower() in known else _word_phonetic(p)
+                               for p in re.split(r"['-]", tok) if p))
+        else:
+            res.append(tok)
+    return "".join(res)
 
 
 def transliterate(text: str, enabled: bool = True) -> str:

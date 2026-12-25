@@ -105,6 +105,32 @@ def fastdl_fetch(urls, dest, expect_bytes=None, expect_sha256=None, nseg=4,
                 os.replace(tmp, dest)
                 return {"ok": True, "url": url, "size": size, "sha256": sha}
             total = _probe_size(url, timeout)
+            if not total and expect_bytes:
+                # 源不返回 Range/Content-Length（PC 上 hf-mirror CDN 常见）：退单流整件下载，
+                # 仍按 expect_bytes / expect_sha256 逐字节闸门验收，不牺牲完整性。
+                tmp = dest + ".part"
+                with urllib.request.urlopen(
+                    urllib.request.Request(url, headers=_UA), timeout=timeout
+                ) as r, open(tmp, "wb") as fo:
+                    while True:
+                        ch = r.read(1 << 17)
+                        if not ch:
+                            break
+                        fo.write(ch)
+                        if progress:
+                            progress(len(ch))
+                        if stop and stop():
+                            raise RuntimeError("fastdl_core: aborted by stop()")
+                got = os.path.getsize(tmp)
+                if got != expect_bytes:
+                    os.remove(tmp)
+                    raise IOError("single-stream size %d != expect %d" % (got, expect_bytes))
+                sha = _sha256_of(tmp)
+                if expect_sha256 and not sha.startswith(expect_sha256):
+                    os.remove(tmp)
+                    raise RuntimeError("single-stream sha mismatch got %s" % sha[:12])
+                os.replace(tmp, dest)
+                return {"ok": True, "url": url, "size": got, "sha256": sha}
             if not total:
                 raise IOError("cannot probe size")
             if expect_bytes and total != expect_bytes:

@@ -31,13 +31,25 @@ if not _MODELS_ROOT:
     if os.path.basename(_parent) == "src":
         _MODELS_ROOT = os.path.join(os.path.dirname(_parent), "models")
     else:
-        _candidates = [
-            "/sdcard/1/dsh/models",
-            os.path.join(os.path.expanduser("~"), ".dsh-launch", "models"),
-            os.path.join(os.path.expanduser("~"), "dsh", "models"),
-        ]
-        _MODELS_ROOT = next((c for c in _candidates if os.path.isdir(c)),
-                            _candidates[0] if os.path.isdir("/sdcard") else _candidates[1])
+        # 包布局：从 cwd 向上找当前会话工作区根（与 asr_server._default_models_root 同链）
+        _cur = os.path.abspath(os.getcwd())
+        for _ in range(8):
+            if (os.path.isfile(os.path.join(_cur, "src", "voicepipe", "asr_server.py"))
+                    or os.path.isfile(os.path.join(_cur, "源码", "dsh-aiyayi", "voicepipe", "asr_server.py"))):
+                _MODELS_ROOT = os.path.join(_cur, "models")
+                break
+            _up = os.path.dirname(_cur)
+            if _up == _cur:
+                break
+            _cur = _up
+        if not _MODELS_ROOT:
+            _candidates = [
+                "/sdcard/1/dsh/models",
+                os.path.join(os.path.expanduser("~"), ".dsh-launch", "models"),
+                os.path.join(os.path.expanduser("~"), "dsh", "models"),
+            ]
+            _MODELS_ROOT = next((c for c in _candidates if os.path.isdir(c)),
+                                _candidates[0] if os.path.isdir("/sdcard") else _candidates[1])
 MODELS_ROOT = _MODELS_ROOT
 MODEL_DIR = os.path.join(MODELS_ROOT, "speaker")
 MODEL_CANDIDATES = [

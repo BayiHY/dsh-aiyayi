@@ -87,12 +87,12 @@
   </div>
   <div style="font-size:12px; color:#8fa1b3; margin:6px 0; line-height:1.6;">当前生效目录：<strong id="mdActive" style="color:#e8eef4;">–</strong> · 齐装 <strong id="mdReady" style="color:#e8eef4;">–</strong></div>
   <div style="font-size:11px; color:#8fa1b3; margin:4px 0 10px; line-height:1.6;" id="mdMissing"></div>
-  <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-    <button class="btn" id="mdPick" style="flex:none;">📁 选择手机目录</button>
+    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+    <button class="btn" id="mdPick" style="flex:none;">📁 选择目录</button>
     <input id="mdCustom" placeholder="高级：手输绝对路径" style="flex:1; min-width:200px; background:#10141a; color:#dde3ea; border:1px solid #2c3a49; border-radius:8px; padding:8px; font-size:13px;">
     <button class="btn" id="mdUseCustom">用此目录</button>
     <button class="btn" id="mdUseDefault">用默认目录</button>
-    <button class="btn" id="mdDownload" style="display:none;">下载缺失件</button>
+    <button class="btn" id="mdDownload" style="display:none;">下载全部缺失件（含语音输入+TTS）</button>
   </div>
   <div id="mdBrowser" style="display:none; margin-top:10px; border:1px solid #2c3a49; border-radius:8px; padding:10px; background:#0b0f14;">
     <div style="font-size:12px; color:#8fa1b3; margin-bottom:8px; word-break:break-all;">当前位置：<strong id="mdBrowPath" style="color:#e8eef4;">/sdcard</strong></div>
@@ -103,7 +103,7 @@
       <button class="btn" id="mdBrowClose">关闭</button>
     </div>
   </div>
-  <div style="font-size:11px; color:#8fa1b3; margin-top:8px; line-height:1.6;">切换前会校验八件模型齐装，不齐拒绝并提示缺几件。默认目录=工作区根下 models/（服务端自动推，PC 侧自动落对应位）。改完服务自动重启生效。</div>
+    <div style="font-size:11px; color:#8fa1b3; margin-top:8px; line-height:1.6;">切换目录不因缺件被拦：会把当前已有模型件补迁到目标目录（不覆盖目标已有文件），缺的件再点「下载全部缺失件（含语音输入+TTS）」补齐；若只需本地 TTS 模型，请在 DSH 页面右键朗读开关选「本地TTS」，那条链只下当前引擎的 TTS 件。默认目录=当前会话工作区下 models/。改完服务自动重启生效。</div>
 </div>
 
 <div id="speakerPage" style="display:none; width:min(560px,94vw); margin:10px 0 30px;">
@@ -652,7 +652,31 @@ function saveIntent(v) { try { localStorage.setItem(VFINTENT_KEY, v ? "1" : "0")
 
 // ---------- 模型目录（2026-12-23 定案：两级候选+状态行，重启带 AIYAYI_MODELS_DIR 生效）----------
 const VFMODELS_KEY = "vf-models-dir"; // localStorage 存自定义目录；空=用默认
-const VF_SERVICE_CMD = "cd /sdcard/1/dsh/src/voice-freehands && AIYAYI_MODELS_DIR=<目录> python3 asr_server.py --port 8737";
+const VF_SERVICE_CMD = "AIYAYI_MODELS_DIR=<目录> python3 asr_server.py --port 8737";
+// 当前会话工作区（2026-12-25 李浩定「默认当前工作区目录」）：
+// 8737 服务进程 cwd 常是 npm 包目录/启动目录，与当前会话工作区无关；
+// 由 DSH GUI 经 X-DSH-Origin 头或 URL 参数传工作区绝对路径，上报给服务端记 _SESSION_CWD，
+// 服务端仅在「未显式指定模型目录」时用它解析默认 <工作区>/models。
+const VF_SESSION_CWD_KEY = "vf-session-cwd";
+function mdReadSessionCwd() {
+  try {
+    const qs = new URLSearchParams(location.search);
+    const fromUrl = qs.get("cwd") || qs.get("workspace");
+    if (fromUrl) return fromUrl;
+    return localStorage.getItem(VF_SESSION_CWD_KEY) || "";
+  } catch (_) { return ""; }
+}
+async function mdReportSessionCwd(cwd) {
+  if (!cwd) return false;
+  try {
+    const r = await fetch("/models/session-cwd", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd }),
+    });
+    return r.ok;
+  } catch (_) { return false; }
+}
 function mdShow(msg, isErr) {
   const el = $("mdMissing");
   el.textContent = msg || "";
@@ -660,26 +684,29 @@ function mdShow(msg, isErr) {
 }
 async function mdRefresh() {
   try {
+    const cwd = mdReadSessionCwd();
+    if (cwd) await mdReportSessionCwd(cwd);
     const j = await (await fetch("/health")).json();
     const tot = parseInt((j.modelCount || "").split("/")[1], 10) || 8;
     $("mdActive").textContent = j.modelsRoot || "未知";
     $("mdReady").textContent = j.ready && j.ready.length === 0 ? (j.modelCount + " ✓") : (j.modelCount || "–");
     if (j.ready && j.ready.length) {
-      mdShow("未就绪 " + (tot - j.ready.length) + "/" + tot + "（引擎 " + (j.ttsEngine || "?") + "），缺：" + j.ready.join("、") + "。可点「下载缺失件」自动补齐（进度可见，断点续传）。", true);
+      mdShow("未就绪 " + (tot - j.ready.length) + "/" + tot + "（引擎 " + (j.ttsEngine || "?") + "），缺：" + j.ready.join("、") + "。可点「下载全部缺失件（含语音输入+TTS）」按全量补齐（进度可见，断点续传）。", true);
       $("mdDownload").style.display = "";
     } else { mdShow(""); $("mdDownload").style.display = "none"; }
   } catch (e) { $("mdActive").textContent = "服务不通"; $("mdReady").textContent = "–"; mdShow("探活失败: " + e.message, true); }
   $("mdCustom").value = localStorage.getItem(VFMODELS_KEY) || "";
 }
-// 一键下载缺失件（2026-12-23 李浩拍板"现在落地"）：开下→轮询 progress→全齐后自动 /models/apply 重启生效
+// 全量一键下载缺失件（语音页「模型目录」入口）：显式 group:"all"，与 DSH 「选本地TTS」的
+// group:"tts" 分流；开下→轮询 progress→全齐后自动 /models/apply 重启生效
 async function mdDownloadMissing() {
   const btn = $("mdDownload");
   btn.disabled = true;
   try {
-    const r = await fetch("/models/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const r = await fetch("/models/download", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ group: "all" }) });
     const j = await r.json();
     if (!j.ok) { mdShow("下载启动失败: " + (j.error || r.status), true); return; }
-    if (j.state === "ready") { mdShow("八件已齐"); await mdRefresh(); return; }
+    if (j.state === "ready") { mdShow("全量件已齐"); await mdRefresh(); return; }
     mdShow("下载中…", false);
     for (;;) {
       await new Promise((res) => setTimeout(res, 1000));
@@ -692,7 +719,7 @@ async function mdDownloadMissing() {
     await mdRefresh();
     const h = await (await fetch("/health")).json();
     if (h.ready && h.ready.length === 0) {
-      mdShow("八件齐 ✓，重启服务生效…");
+      mdShow("全量件齐 ✓，重启服务生效…");
       try { await fetch("/models/apply", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
       for (let i = 0; i < 20; i++) {
         await new Promise((res) => setTimeout(res, 1000));
@@ -702,32 +729,50 @@ async function mdDownloadMissing() {
       mdShow("下载完成，服务已重启生效 ✓");
     } else {
       const p = await (await fetch("/models/download/progress")).json();
-      mdShow("仍有缺失/失败：" + ((p.failed || []).join("、") || "见服务日志") + "。可再点一次「下载缺失件」重试（断点续传）。", true);
+      mdShow("仍有缺失/失败：" + ((p.failed || []).join("、") || "见服务日志") + "。可再点一次「下载全部缺失件（含语音输入+TTS）」重试（断点续传）。", true);
       btn.disabled = false;
     }
   } catch (e) { mdShow("下载失败: " + e.message, true); btn.disabled = false; }
 }
 $("mdDownload").addEventListener("click", mdDownloadMissing);
 
-// ---------- 目录点选浏览（2026-12-23 李浩定：选手机目录不手输；起点=/sdcard 根）----------
-let mdBrowCur = "/sdcard";
+// ---------- 目录点选浏览（2026-12-25 平台自适应：起点由 /models/browse 的 root 决定）----------
+let mdBrowCur = "";
+let mdBrowRoot = "";
+let mdBrowRoots = [];
 async function mdBrowOpen(path) {
   try {
-    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || "/sdcard"));
+    const r = await fetch("/models/browse?path=" + encodeURIComponent(path || ""));
     const j = await r.json();
     if (!j.ok) { $("mdBrowList").innerHTML = '<div style="color:#e07070;font-size:12px;">' + (j.error || "读不了") + "</div>"; return false; }
+    mdBrowRoots = j.roots || [j.root || j.path];
+    mdBrowRoot = j.root || j.path;
     mdBrowCur = j.path;
     $("mdBrowPath").textContent = j.path;
     const list = $("mdBrowList");
     list.innerHTML = "";
+    // PC 多盘符根：顶部给盘符快捷行（C:\、D:\、G:\ …），可直接从任意盘起选
+    if (mdBrowRoots.length > 1) {
+      const drives = document.createElement("div");
+      drives.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;";
+      mdBrowRoots.forEach((d) => {
+        const b = document.createElement("button");
+        b.className = "btn";
+        b.textContent = d;
+        b.style.cssText = "padding:4px 10px;" + (d === mdBrowRoot ? "border-color:#6fa8dc;color:#fff;" : "");
+        b.addEventListener("click", () => mdBrowOpen(d));
+        drives.appendChild(b);
+      });
+      list.appendChild(drives);
+    }
     (j.dirs || []).forEach((name) => {
       const row = document.createElement("div");
       row.textContent = "📁 " + name;
       row.style.cssText = "padding:7px 10px; cursor:pointer; border-radius:6px; font-size:13px; color:#dde3ea; background:#10141a;";
-      row.addEventListener("click", () => mdBrowOpen(j.path === "/" ? "/" + name : j.path.replace(/\/$/, "") + "/" + name));
+      row.addEventListener("click", () => mdBrowOpen(j.path.replace(/[\\/]$/, "") + (/^[A-Za-z]:$/.test(j.path) ? "\\" : "/") + name));
       list.appendChild(row);
     });
-    if (!(j.dirs || []).length) list.innerHTML = '<div style="color:#8fa1b3;font-size:12px;">（无子目录）</div>';
+    if (!(j.dirs || []).length && mdBrowRoots.length <= 1) list.innerHTML = '<div style="color:#8fa1b3;font-size:12px;">（无子目录）</div>';
     $("mdBrowUp").style.display = j.parent ? "" : "none";
     return true;
   } catch (e) {
@@ -738,41 +783,77 @@ async function mdBrowOpen(path) {
 $("mdPick").addEventListener("click", async () => {
   const box = $("mdBrowser");
   box.style.display = box.style.display === "none" ? "block" : "none";
-  if (box.style.display === "block") await mdBrowOpen("/sdcard");
+  if (box.style.display === "block") await mdBrowOpen("");
 });
-$("mdBrowUp").addEventListener("click", () => { if (mdBrowCur !== "/sdcard") mdBrowOpen(mdBrowCur.replace(/\/[^/]+$/, "") || "/sdcard"); });
+$("mdBrowUp").addEventListener("click", () => {
+  if (!mdBrowRoots.length) return;
+  const parent = mdBrowCur.replace(/[\\/][^\\/]+$/, "");
+  if (parent && parent !== mdBrowCur && mdBrowRoots.some((r) => r === parent || mdBrowCur.toLowerCase().startsWith(r.toLowerCase()))) mdBrowOpen(parent);
+});
 $("mdBrowSelect").addEventListener("click", () => {
   $("mdCustom").value = mdBrowCur;
   $("mdBrowser").style.display = "none";
-  mdShow("已选 " + mdBrowCur + "，点「用此目录」走校验切换");
+  mdShow("已选 " + mdBrowCur + "，点「用此目录」切换（已有模型随迁，缺件可补下载）");
 });
 $("mdBrowClose").addEventListener("click", () => { $("mdBrowser").style.display = "none"; });
 async function mdSwitch(dir) {
-  // 切换前八件齐装校验：走服务端同口径（前端 fetch /health 拿不到自定义目录的清单，
-  // 用一个轻量校验端点；端点不在时退回拒绝提示）。
-  mdShow("校验中…");
-  let j = null;
+  // 2026-12-25 李浩：切换目录不因缺件被拒；合法路径校验→迁移已有模型→应用重启→缺件留给补下载。
+  console.info("[VF-MODELS] mdSwitch start dir=", dir);
+  mdShow("校验目录…");
+  let chk;
   try {
-    const r = await fetch("/models/check?dir=" + encodeURIComponent(dir));
-    j = await r.json();
-  } catch (_) {}
-  if (!j || !j.ok) { mdShow("校验失败（服务不通或目录不可读）", true); return; }
-  if (j.missing && j.missing.length) {
-    mdShow("拒绝切换：该目录缺 " + j.missing.length + " 件——" + j.missing.join("、"), true);
-    return;
+    chk = await (await fetch("/models/check?dir=" + encodeURIComponent(dir))).json();
+  } catch (e) { mdShow("校验失败（服务不通）: " + e.message, true); return; }
+  if (!chk || !chk.ok) { mdShow("目录不合法：" + ((chk && chk.error) || "不可读"), true); return; }
+  const cur = (await (await fetch("/health")).json().catch(() => ({}))).modelsRoot || "";
+  console.info("[VF-MODELS] mdSwitch check ok dir=", chk.dir, "cur=", cur);
+  if (cur && cur.toLowerCase() !== chk.dir.toLowerCase()) {
+    mdShow("迁移已有模型件（不覆盖目标同名文件）…", false);
+    try {
+      const mr = await fetch("/models/migrate", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ src: cur, dst: chk.dir }),
+      });
+      console.info("[VF-MODELS] migrate request status=", mr.status, "src=", cur, "dst=", chk.dir);
+      if (mr.ok) {
+        for (let i = 0; i < 300; i++) {
+          await new Promise((res) => setTimeout(res, 500));
+          const p = await (await fetch("/models/migrate/progress")).json().catch(() => ({}));
+          if (p.running) {
+            mdShow("迁移中…已复制 " + (p.copied || []).length + " 件，跳过 " + (p.skipped || 0) + " 件", false);
+            continue;
+          }
+          console.info("[VF-MODELS] migrate done copied=", (p.copied || []).length,
+            "skipped=", p.skipped, "failed=", p.failed, "error=", p.error);
+          if (p.failed && p.failed.length) {
+            mdShow("部分模型迁移失败：" + p.failed.join("、") + "；可点「下载全部缺失件」补齐", true);
+          } else {
+            mdShow("迁移完成：复制 " + (p.copied || []).length + " 件，跳过 " + (p.skipped || 0) + " 件", false);
+          }
+          break;
+        }
+      }
+    } catch (e) { mdShow("迁移请求失败：" + e.message + "，切换仍继续，缺件可下载补齐", true); }
   }
   localStorage.setItem(VFMODELS_KEY, dir);
-  mdShow("齐装 ✓，重启服务生效…");
+  mdShow("切换目录并重启服务生效…");
   try {
-    await fetch("/models/apply", { method: "POST", headers: { "Content-Type": "application/json" },
+    const ar = await fetch("/models/apply", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir }) });
-  } catch (_) {}
+    console.info("[VF-MODELS] apply status=", ar.status, "dir=", dir);
+  } catch (e) { console.warn("[VF-MODELS] apply error=", e); }
   // 重启后重新探活（重启带 AIYAYI_MODELS_DIR；服务端 apply 端点负责换环境变量重启）
   for (let i = 0; i < 20; i++) {
     await new Promise((res) => setTimeout(res, 1000));
     try { const h = await (await fetch("/health")).json(); if (h.ok) break; } catch (_) {}
   }
   await mdRefresh();
+  const h2 = await (await fetch("/health")).json().catch(() => ({}));
+  console.info("[VF-MODELS] mdSwitch end modelsRoot=", h2.modelsRoot, "ready=", h2.ready);
+  if (h2.ready && h2.ready.length) {
+    mdShow("已切到 " + (h2.modelsRoot || dir) + "；缺 " + h2.ready.length + "/" + (h2.modelCount || "?") +
+      " 件（" + h2.ready.join("、") + "），可点「下载全部缺失件（含语音输入+TTS）」补齐", true);
+  }
 }
 $("btnModelDir").addEventListener("click", async () => {
   $("modelDirPage").style.display = "block";

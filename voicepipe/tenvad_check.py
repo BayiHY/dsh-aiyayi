@@ -29,11 +29,21 @@ import numpy as np
 
 
 def _default_models_root():
-    """与 asr_server._default_models_root 同链（2026-12-24 开箱化）：
-    env > 服务目录父目录名是 src → src 父目录/models > 持久区候选。"""
+    """与 asr_server._default_models_root 同链（2026-12-25 工作区根优先）：
+    env > 服务目录父目录名是 src → src 父目录/models > cwd 向上搜工作区根/models
+    > 持久区候选。"""
     parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if os.path.basename(parent) == "src":
         return os.path.join(os.path.dirname(parent), "models")
+    cur = os.path.abspath(os.getcwd())
+    for _ in range(8):
+        if (os.path.isfile(os.path.join(cur, "src", "voicepipe", "asr_server.py"))
+                or os.path.isfile(os.path.join(cur, "源码", "dsh-aiyayi", "voicepipe", "asr_server.py"))):
+            return os.path.join(cur, "models")
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
     home = os.path.expanduser("~")
     candidates = [
         "/sdcard/1/dsh/models",
