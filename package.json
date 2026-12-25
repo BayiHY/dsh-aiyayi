@@ -39,6 +39,7 @@
     "./toolkit": "./lib/toolkit.js",
     "./toolkit-async": "./lib/toolkit-async.js",
     "./toolkit-manifest": "./lib/toolkit-manifest.js",
+    "./toolkit-lazy": "./lib/toolkit-lazy.js",
     "./icon": "./icon.svg",
     "./client": "./lib/client.js"
   },
