@@ -5118,9 +5118,18 @@ function ekRender(s){
   // npm latest（registry 查询）、是否需更新（compare 判定）；数据源=同一套
   // _engine_local_version/_npm_latest_compare（与案3/案5 对齐链同源，不造第三套）。
   const npmUpd = !!(p.npm && p.npm.ok && p.npm.upgrade_pending);
+  // vc136（2026-12-25 "更新引擎按钮点不了"排障）：blocked 态摘要行不说谎——
+  // 旧文案在此态显「npm 最新 X · 已最新」（upgrade_pending=false 落 else 分支），
+  // 与 ekNote 的「可升级被拦」自相矛盾误导李浩（vc129 三 tag 后 blocked 态首次
+  // 可达：latest=0.4.0-alpha.1，实跑坐实）。真话=有差+被拦+node 差距+channels 三线现值。
+  const npmBlocked = !!(p.npm && p.npm.ok && p.npm.blocked);
+  const npmUpdSuffix = npmUpd ? ' · ⬆ 可升级'
+      : (npmBlocked ? (' · ⚠ 有新（被拦：需 node ' + (p.npm.engines || '?')
+          + '，当前 ' + (p.npm.node || '?') + '）')
+         : ' · 已最新');
   $('ekVer').textContent = selfMode ? ('当前 ' + (p.local_now || '未知')
       + ' · npm 最新 ' + (p.npm && p.npm.ok ? (p.npm.latest || '未知') : '查询失败')
-      + (npmUpd ? ' · ⬆ 可升级' : ' · 已最新')
+      + npmUpdSuffix
       + (ev && ev.upstream ? ' · APK 资产 ' + (ev.upstream.runtime_version || '未知') : ''))
     : ('当前 ' + (p.local_now || '未知') + ' · 最新 ' + (p.latest || '未检查')
       + (npmUpd ? ' · ⬆ 可升级' : ''));
@@ -5139,6 +5148,13 @@ function ekRender(s){
       ? (p.npm.blocked ? ('最新 ' + p.npm.latest + '（被 node 门槛拦：' + p.npm.blocked + '）')
          : (p.npm.upgrade_pending ? ('可升级 ' + p.npm.local + ' → ' + p.npm.latest) : '已是最新 ' + (p.npm.latest || p.npm.local || '未知')))
       : ('对比失败: ' + (p.npm.error || '未知'))]);
+  // vc136：channels 三线现值透出（vc129 后端已透传，前端此前没显）——"检测到最新"
+  // 到底是哪条线一眼看全（stable/next/alpha；某线查询失败显 '-'，不编值）。
+  if(p.npm && p.npm.ok && p.npm.channels){
+    const ch = p.npm.channels;
+    rows.push(['通道线', 'stable ' + (ch.stable || '-') + ' · next ' + (ch.next || '-')
+      + ' · alpha ' + (ch.alpha || '-') + (p.npm.blocked ? '（升级按钮保持禁用：先整包升级补 node）' : '')]);
+  }
   // vc81 ③d：实包不可读（残骸态）显性化——不再静默"已是最新"
   if(p.npm && p.npm.local_unreadable) rows.push(['⚠ 实包状态', p.npm.local_unreadable]);
   // vc134：gitee 行文案三分——有更新资产（含大小未知不虚报）/基线已是最新/未开通。
@@ -5170,7 +5186,9 @@ function ekRender(s){
       : !!(!ekDeployPending && p.latest && p.latest !== p.local_now);
   $('btnEkUpdate').textContent = ekDeployPending ? '更新待部署 · 经 APP 重解包'
       : (selfMode ? (p.npm && p.npm.upgrade_pending ? '升级引擎 · 线上源（经 APP）'
-         : (p.gitee && p.gitee.available ? '整包升级 · gitee 资产（经 APP）' : '更新方式（APP 侧）'))
+         : (p.gitee && p.gitee.available ? '整包升级 · gitee 资产（经 APP）'
+         : (p.npm && p.npm.ok && p.npm.blocked ? '升级被拦 · 待整包补 node'
+            : '更新方式（APP 侧）')))
       : '更新引擎');
   // vc125 防并发闸：ekBusy（升级在途）时按钮硬禁——由 ekRender 单点写 disabled，
   // 不靠 onclick 里散置（案N 单写者纪律）；busy 期文案不显示「确认升级？」（禁点态）。
