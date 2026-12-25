@@ -52,7 +52,7 @@
 
 **娅伊面板**（aiyayi-launcher）是 DSH 引擎的 Android 手机壳：不用电脑装插件，在手机上直接跑起一个带阿依娅伊的引擎。
 
-- **下载**：到 releases 页取 `panel-<版本>-alpha.apk`（tag 命名 `panel-<版本>`），最新版本以 releases 列表里最新的 `panel-*` tag 为准。示例（0.6.71-alpha）：[GitCode](https://gitcode.com/BayiHY/dsh-aiyayi/releases/tag/panel-0.6.71-alpha) · [Gitee](https://gitee.com/BayiHY/dsh-aiyayi/releases/tag/panel-0.6.71-alpha)。
+- **下载**：到 releases 页取 `panel-<版本>-alpha.apk`（tag 命名 `panel-<版本>`），最新版本以 releases 列表里最新的 `panel-*` tag 为准。示例（0.6.98-alpha）：[GitCode](https://gitcode.com/BayiHY/dsh-aiyayi/releases/tag/panel-0.6.98-alpha) · [Gitee](https://gitee.com/BayiHY/dsh-aiyayi/releases/tag/panel-0.6.98-alpha)。
 - **安装**：下载 apk 后安装（系统会要求允许未知来源应用）。
 - **首启自动链（无需手动配置）**：首次启动自动引导环境——先扫本地已有的 base 包（有则直接导入、零下载），没有则自动下载 base（双源容灾，下载中按钮呈灰态）→ 校验 → 导入（带进度）→ 引擎与插件自动安装最新版 → 就绪后自动跳到控制页。全程无人值守，只在全新状态触发一次；中途失败会进入报丧态，可人工接管处理。
 
