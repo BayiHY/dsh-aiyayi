@@ -3281,6 +3281,70 @@ def _ay_node_current_v():
         return None
 
 
+def _ay_node_npm_ok(cache):
+    """npm 双证之二：用缓存 node 直跑缓存 bin/npm --version（显式 node 路径，
+    零 PATH/shebang 依赖），rc=0 且输出版本号才算好；好→返回版本串，坏→None。
+    【2026-12-25 生产事故根修】FUSE 摊平把 bin/npm 变成 54B stub（内容=
+    npm-cli.js 本体，其内 require('../lib/cli.js') 相对路径在 bin/ 位解析不到）
+    → node -v 过而 npm 必炸 MODULE_NOT_FOUND。自证只跑 node --version 检不出，
+    生产侧 npm 全炸后才暴露。此探针=第二道闸，专抓"入口坏"。"""
+    try:
+        r = subprocess.run([cache + "/bin/node", cache + "/bin/npm", "--version"],
+                           capture_output=True, text=True, timeout=15)
+        v = (r.stdout or "").strip()
+        return v if r.returncode == 0 and bool(v) else None
+    except Exception:
+        return False
+
+
+def _ay_node_rebuild_bin_links(cache):
+    """stub 体检（FUSE 摊平根治）：cp -a 后 bin/ 下 npm/npx/corepack 若是常规
+    文件且指向 _ORIG_LINKS 已知目标 → 按 _ORIG_LINKS 重建正确相对 symlink
+    （缓存位 /data/local/tmp 支持 symlink，实测过）；判定不了（内容异常/
+    目标缺失）不动+log，绝不猜着重建。【硬闸】任一已知目标文件不存在 →
+    npm 侧结构性缺损，整体失败：删缓存返回 False（下次重走 ensure 全链），
+    不放半残缓存进 ACTIVE。"""
+    lib_nm = cache + "/lib/node_modules/npm"
+    known = {"npm": lib_nm + "/bin/npm-cli.js",
+             "npx": lib_nm + "/bin/npx-cli.js"}
+    for name, tgt in known.items():
+        if not os.path.isfile(tgt):
+            _ay_node_log("STUB 体检 %s：npm 包体缺 %s → 缓存不可用，删除重装" % (name, tgt))
+            shutil.rmtree(cache, ignore_errors=True)
+            return False
+    try:
+        for name, tgt in known.items():
+            p = cache + "/bin/" + name
+            if os.path.islink(p):
+                continue  # 已是 symlink：cp -a 保真成功或已重建，不动
+            if os.path.isfile(p):
+                with open(p, "rb") as f:
+                    head = f.read(512)
+                looks_stub = (head.lstrip().startswith(b"#!") and len(head) <= 4096
+                              and (b"require(" in head or b"cli.js" in head))
+                if looks_stub or len(head) <= 512:
+                    tmp = p + ".rebuild"
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    os.symlink(os.path.relpath(tgt, cache + "/bin"), tmp)
+                    os.replace(tmp, p)
+                    _ay_node_log("STUB 体检 %s：摊平 stub → 相对 symlink 重建（FUSE 无 symlink 的解法）" % name)
+            # corepack：本 dist 无该件（lib/node_modules 只有 npm），缺失=正常，不建
+        # cli 执行位补刀（symlink exec 走目标权限，无 x 位=126 Permission denied，
+        # 23:18 现场实测）——FUSE 摊平会把 exec 位抹掉。
+        for tgt in known.values():
+            try:
+                os.chmod(tgt, 0o755)
+            except OSError:
+                pass
+        return True
+    except Exception as e:
+        _ay_node_log("STUB 体检异常（不阻断，真伪由 npm 双证兜底）: " + str(e)[:160])
+        return True
+
+
 def _ay_node_engines_range():
     """引擎 engines.node 现值（盘上实包 package.json）；读不到返回 None。"""
     try:
@@ -3471,6 +3535,11 @@ def _ay_node_link_cache(tv):
                 os.chmod(p, 0o755)
             except OSError:
                 pass
+    # ★stub 体检（2026-12-25 生产事故根治）：/sdcard FUSE 无 symlink——正本 bin/
+    # 的 npm/npx/corepack 落位即摊平常规文件，cp -a 忠实带病。此处重建相对
+    # symlink；结构性缺损直接失败（删缓存），绝不放半残缓存进 ACTIVE。
+    if not _ay_node_rebuild_bin_links(cache):
+        return False, "npm 包体缺损（STUB 体检硬闸），缓存已清，重走 ensure 全链"
     # 首装链运行库兜底（探针实测：rootfs 缺 libatomic 时 v26 体 rc=127）——
     # 用缓存副本预扫 ldd 缺失，缺→Ubuntu pool 全局补库（_ay_node_compat_libs）。
     probe_bin = cache + "/bin/.node-probe"
@@ -3485,11 +3554,8 @@ def _ay_node_link_cache(tv):
             os.remove(probe_bin)
         except OSError:
             pass
-    try:
-        with open(cache + "/ACTIVE", "w", encoding="utf-8") as f:
-            f.write(tv + "\n" + time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
-    except Exception:
-        pass
+    # ACTIVE 旗改到双证通过后写（2026-12-25 收口）：旧序在自证前写，坏入口缓存也留
+    # ACTIVE——现按"双证全过→ACTIVE 落地"（见函数尾 return True 前）。
     # node.real 原生实体保留锚（首次切时改名保留；永删=红线 §3.3）
     if os.path.exists(node_p) and not os.path.islink(node_p) and not os.path.exists(real_p):
         os.rename(node_p, real_p)
@@ -3502,11 +3568,21 @@ def _ay_node_link_cache(tv):
                 _ay_symlink_atomic(tgt, bin_dir + "/" + name)
             except Exception:
                 pass
-    # 自证闸：切完必是好的（坏版本自证闸 §3.2）
+    # 自证闸（2026-12-25 事故后升级双证）：node -v 只证 node 本体，npm 入口坏
+    # 检不出（vc131 批生产事故实锤）——npm --version 第二证全过才算好。
+    # 任一证不过 → 回滚 node.real + npm/npx/corepack 链还原 _ORIG_LINKS，
+    # 返回失败；ACTIVE 旗只由双证全过写。
     v = _ay_node_current_v()
-    if v == tv:
-        return True, "node -v=" + v
-    _ay_node_log("SELF-CHECK FAIL got=%s want=%s → 回滚 node.real" % (v, tv))
+    npm_v = _ay_node_npm_ok(cache) if v == tv else None
+    if v == tv and npm_v:
+        try:  # 双证全过 → ACTIVE 旗落地（只在此处写）
+            with open(cache + "/ACTIVE", "w", encoding="utf-8") as f:
+                f.write(tv + "\n" + time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        except Exception:
+            pass
+        return True, "node -v=" + v + " npm -v=" + npm_v
+    _ay_node_log("SELF-CHECK FAIL got=%s want=%s npm_ok=%s → 回滚 node.real"
+                 % (v, tv, bool(npm_v)))
     try:
         if os.path.islink(node_p):
             os.remove(node_p)
@@ -3580,16 +3656,17 @@ def ensure_node(trigger="boot"):
                 got = None
                 for base in AY_NODE_DIST_URLS:
                     try:
-                        got, n = _ay_node_download(base + "/" + tv + "/" + fname, part)
+                        dl, n = _ay_node_download(base + "/" + tv + "/" + fname, part)
                         want = _ay_node_expected_sha(tv, fname, base)
-                        if got != want:
+                        if dl != want:
                             try:
                                 os.remove(part)
                             except OSError:
                                 pass
                             _ay_node_log("SHA MISMATCH from %s got=%s want=%s → 换源"
-                                         % (base, got[:12], want[:12]))
+                                         % (base, dl[:12], want[:12]))
                             continue
+                        got = dl
                         out["bytes"] = n
                         out["source"] = base
                         out["sha256"] = got
@@ -3610,6 +3687,13 @@ def ensure_node(trigger="boot"):
                 except Exception:
                     pass
                 # 抽取（.unpack → 原子改名到正本位；坏档即弃，.part 清理）
+                # ★FUSE 坑备忘（2026-12-25 vc131 生产事故）：/sdcard FUSE 存不了
+                # symlink——官方 tarball 里 bin/npm、bin/npx 的 symlink 会在抽取时被
+                # 摊平成"目标内容"的常规文件（bin/npm=54B stub，内部相对路径在 bin/
+                # 位解析不到）。正本位保持 stub 常规文件即可，别试图在 /sdcard 建
+                # symlink；缓存装载（_ay_node_link_cache→_ay_node_rebuild_bin_links）
+                # 时按 _ORIG_LINKS 重建正确相对 symlink——重建动作只在 /data/local/tmp
+                # （支持 symlink）做。
                 try:
                     shutil.rmtree(unpack, ignore_errors=True)
                     _ay_node_extract(part, unpack)
