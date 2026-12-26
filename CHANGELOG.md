@@ -5,6 +5,14 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.36.0（2026-12-26）
+- **新增：工具箱 lazy（按需检索）模式**——清单工具一多时每轮固定吃大量工具面 token，新配置 `lazyMode: true`（cordis.patch.yml 的 toolkit 条目 config）把清单条目**不展开注册**，工具面只挂 `toolbox_search`（关键词分词/正则/精确名/类目四模式互斥检索，查无结果必给最近似候选+类目导航）与 `toolbox_call`（按 name 调度，参数在调度器层按用法校验、失败回用法原文）两个元工具，随用随查、查到即用。清单热改按 mtime 自动重读（零 reload）；清单损坏报条目名+行号+原因不静默；正则求值放 worker 线程 2 秒硬超时（灾难性回溯不堵主线程）；capabilities/requires enforce 与 sync/async 分流沿用 expanded 同一套。默认（不配置）expanded 行为零变化。升级后重启引擎生效（cordis.patch.yml 静态注册）。
+- **修复：engine_whoami PC 侧门牌号不可得**——PC 引擎探测链三处断点补全：host 进程 cmdline 探测（PowerShell CIM，dsh-desktop-host 特征）剥引擎根与 --port；engine 候选链插 Windows 层（host cmdline --port → netstat 监听端口 401 甄别——唯一候选才给值、多候选不猜并如实列候选）；dsh 候选链插引擎 asar 包与插件装位两层兜底（近似口径如实标注）；记忆设备档案默认路径 win32 动态推导（AIYAYI_ARCHIVE_PATH → ~/.dsh/aiyayi/location.json 指路 → 本机默认记忆根），不再默认 Android 路径。
+- **修复：desktop profile patch 死块**——cordis.patch.yml 里 17 块 id 定向覆盖从未生效（合成期 not found 静默跳过：覆盖目标不在 loader 条目树），已清除并备案（含逐块原文）；profile 层覆盖 preset config.plugins 内子条目属结构性打不中，toolkit 配置请写 bundle 层（包内 cordis.patch.yml）。
+- **改进：语音投递"投测试句"与 PC 发音习惯收编**——GUI 到 8737 的投递链对齐（PC 已鉴权同源直投、待投队列轮询），发音习惯三层（polyphone 多音字词表/text_norm 数字 TN/polyphone_sync 热注入）文件入库随包分发；升级后重启引擎生效（voicepipe 服务重启带载）。
+- **变更：正则求值超时档 500ms→2000ms**（工具箱 lazy 检索的 regex 护栏）——worker 线程启动抖动不再误杀正常求值，灾难性回溯仍 2 秒内硬杀。
+- 无破坏性变更；expanded（默认）工具面行为与 1.35.x 完全一致。
+
 ## 1.35.5（2026-12-25）
 - **变更：检索员/小伙伴预设拆除 web_search**——DeepSeek 搜索后端配额不可靠（402 余额不足实测），联网查询一律走自家封装的 aiyayi_fetch（静态抓取）与 aiyayi_cdp（动态渲染/登录态）。tool-web 配置加 `search: false`（web_fetch 仍注册，按提示词纪律默认不用、简报点名才可调）；检索员预设新增回传指引（完成时整理成一条消息发回派单方，无 send_message 则写进最终回复，禁走注入类通道）。升级后重启引擎生效（cordis.patch.yml 静态注册）；无破坏性变更。
 - **修复：检索员/小伙伴预设激活失败**——预设里插入过两行只有 id 没有 name 的冗余条目，DSH 预设激活判据要求插件行 name 必为字符串 → 整个预设被摘（subagent 派出的小伙伴/检索员全起不来）。删除冗余行修复；升级后重启引擎生效（cordis.patch.yml 静态注册）。
