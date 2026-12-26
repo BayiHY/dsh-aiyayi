@@ -1,0 +1,93 @@
+// 复读回退（2026-12-26）：历史消息/从未生成过音频的消息，matcha 重听走"按内容现合成"。
+// 根因：enqueueMatchaSentence fineSplit-off 分支整段直入队 → 重播聚合 ≤3000 字成单段巨条，
+// 8737 串行合成首句等全段（实测 220 字 4.5s / 1000 字 15.6s）撞 20s 超时 → 失败链。
+// 修法：fineSplit-off 分支改走与晓晓 enqueueEdgeSentence / replayWithLedger 同一套
+// splitSentencesForSpeech 切句入队；无文本消息给 flashToast 轻提示。
+// 本测试两层：① splitter 纯函数行为（经 __testing）；② 源码结构守卫（三条路径共用同一
+// 切分器、巨条直入队已被移除、无文本轻提示在位）。
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import path from "node:path";
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const clientPath = path.join(root, "lib", "client.js");
+
+// ---- 加载插件 factory（浏览器桩，与 client-tts-clean.test.mjs 同款最小桩） ----
+let captured;
+const store = new Map();
+globalThis.localStorage = {
+	getItem: (key) => (store.has(String(key)) ? store.get(String(key)) : null),
+	setItem: (key, value) => void store.set(String(key), String(value)),
+	removeItem: (key) => void store.delete(String(key)),
+	clear: () => store.clear(),
+};
+globalThis.window = {
+	__ModuleLoader__: { load: (m) => { captured = m; } },
+	location: { port: "" },
+};
+await import(pathToFileURL(clientPath).href);
+assert.ok(captured?.factory, "client.js 应通过 window.__ModuleLoader__.load 注册 factory");
+
+const pluginExports = captured.factory(() => {
+	throw new Error("factory 顶层不应 require（本测试只测纯函数与源码结构）");
+});
+const { splitSentencesForSpeech } = pluginExports.__testing ?? {};
+assert.equal(typeof splitSentencesForSpeech, "function", "exports.__testing.splitSentencesForSpeech 应存在");
+
+// ---- splitter 纯函数行为 ----
+test("句界切分：句号/叹号/问号/换行为切点，句首标点剥除", () => {
+	assert.deepEqual(splitSentencesForSpeech("你好。今天不错！真的吗？\n下一句。"), ["你好。", "今天不错！", "真的吗？", "下一句。"]);
+});
+
+test("句首剥除：破折号/逗号开头的句不念出记号", () => {
+	assert.deepEqual(splitSentencesForSpeech("——嗯。，好的。"), ["嗯。", "好的。"]);
+});
+
+test("220 字兜底：无标点长文按 STREAM_SENTENCE_MAX 切块", () => {
+	const long = "a".repeat(500);
+	const out = splitSentencesForSpeech(long);
+	assert.equal(out.length, 3);
+	assert.deepEqual(out.map((s) => s.length), [220, 220, 60]);
+});
+
+test("恒等变换：完整单句进单句出（自动朗读上游句界不变的口径）", () => {
+	assert.deepEqual(splitSentencesForSpeech("这是一句完整的话。"), ["这是一句完整的话。"]);
+});
+
+test("空输入与纯空白：返回空数组（消费端零入队）", () => {
+	assert.deepEqual(splitSentencesForSpeech(""), []);
+	assert.deepEqual(splitSentencesForSpeech("   \n  "), []);
+});
+
+// ---- 源码结构守卫 ----
+const src = readFileSync(clientPath, "utf8");
+
+function blockBetween(startMark, endMark) {
+	const a = src.indexOf(startMark);
+	assert.ok(a >= 0, "找不到起点标记: " + startMark);
+	const b = src.indexOf(endMark, a + startMark.length);
+	assert.ok(b > a, "找不到终点标记: " + endMark);
+	return src.slice(a, b);
+}
+
+test("守卫：matcha fineSplit-off 分支走共享切句器（复读回退在位）", () => {
+	const block = blockBetween("if (!matchaFineSplitActive()) {", "maintainMatchaPrefetch();");
+	assert.ok(block.includes("splitSentencesForSpeech(String(text ?? \"\"))"), "fineSplit-off 分支应调用 splitSentencesForSpeech");
+});
+
+test("守卫：整段直入队的巨条路径已移除", () => {
+	assert.ok(!src.includes("matchaQueue.push({ text: String(text ?? \"\"), key: matchaNextKey++ });"), "不应再有整段直入队");
+});
+
+test("守卫：晓晓 enqueueEdgeSentence 与重播账本共用同一 splitter", () => {
+	const edge = blockBetween("function enqueueEdgeSentence", "maintainEdgePrefetch();");
+	assert.ok(edge.includes("splitSentencesForSpeech(String(text ?? \"\"))"), "enqueueEdgeSentence 应走共享切句器");
+	const replay = blockBetween("function replayWithLedger", "startPlaybackLedger();");
+	assert.ok(replay.includes("splitSentencesForSpeech(cleanFull)"), "replayWithLedger 应走共享切句器");
+});
+
+test("守卫：重听无文本给 flashToast 轻提示（不静默不炸 UI）", () => {
+	assert.ok(src.includes("flashToast(\"♪ 这条没有可朗读的文本\")"), "onReplayClick 无文本分支应有 flashToast 提示");
+});
