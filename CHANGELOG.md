@@ -5,6 +5,9 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.36.3（2026-12-26）
+- **补发：他线 6f67f9a 两处 recall 修复进入 npm 包**——npm 1.36.2 已发布时其 tgz 不含随后合入 HEAD（a0b5cfb）的两处 recall 修复，npm 同号不可覆盖，故以本独立 patch 补发：①修复 recall 撞「regex + timeline」崩溃（时间线分支误把正则裸条目按 `{score,item}` 解包，`hit.item` 全 undefined → `stampKey(undefined.time)` 抛错）；②修复 recall 正则通路漏扫核心记忆（`scanCorpus` 增 `includeCore` 读路径开关，regex 检索与 query 同语义含核心 memory.md，写路径 regex-replace 仍不碰核心）。升级后重启引擎生效（lib 静态注册）。
+
 ## 1.36.2（2026-12-26）
 - **修复：recall 撞「regex + timeline」崩溃**〔他线 6f67f9a〕——`mode:"timeline"` 与 `regex` 同传时报 "Cannot read properties of undefined (reading 'time')"：时间线分支把正则路径返回的裸条目当带分数命中（`{score,item}`）解包，`hit.item` 全 undefined。修后 regex + timeline 正常出线（带日期条目按时间戳升序、无日期条目按既有口径不入线并计数），正则命中的 `line`/`abs` 内部字段照旧裁剪出结果（不触 output schema）。升级后重启引擎生效（lib 静态注册）。
 - **修复：recall 正则通路漏扫核心记忆**〔他线 6f67f9a〕——regex 检索此前只扫分类树，核心 memory.md 的条目永远搜不到（与工具"核心记忆+整棵分类档案树"的契约不符，也是 scanCorpus docstring 写了"核心+分类树"却没实现的那半句）。修后 regex 通路与 query 同语义含核心；regex-replace 写路径仍不碰核心，行为不变。升级后重启引擎生效。
