@@ -6,7 +6,9 @@
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
 ## 1.36.2（2026-12-26）
-- **修复：engine_whoami 在宿主工具执行环境报"未发现 401 伺服端口"**——根因是宿主给 `execFileSync` 注入 `shell: true`，而 1.36.1 的 Windows 探测用 argv 数组传带引号/管道的 PowerShell 命令，经 cmd.exe 重拼被拆坏，host 进程探测失效。改为双形态自适应执行（`shell:true` 走整命令串 + PowerShell UTF-16LE EncodedCommand，免 cmd 元字符；`shell:false` 保持 argv），netstat/curl 同款适配；新增动态端口（重启每次变）与双形态单测。升级后重启引擎生效（lib 静态注册）。
+- **修复：recall 撞「regex + timeline」崩溃**〔他线 6f67f9a〕——`mode:"timeline"` 与 `regex` 同传时报 "Cannot read properties of undefined (reading 'time')"：时间线分支把正则路径返回的裸条目当带分数命中（`{score,item}`）解包，`hit.item` 全 undefined。修后 regex + timeline 正常出线（带日期条目按时间戳升序、无日期条目按既有口径不入线并计数），正则命中的 `line`/`abs` 内部字段照旧裁剪出结果（不触 output schema）。升级后重启引擎生效（lib 静态注册）。
+- **修复：recall 正则通路漏扫核心记忆**〔他线 6f67f9a〕——regex 检索此前只扫分类树，核心 memory.md 的条目永远搜不到（与工具"核心记忆+整棵分类档案树"的契约不符，也是 scanCorpus docstring 写了"核心+分类树"却没实现的那半句）。修后 regex 通路与 query 同语义含核心；regex-replace 写路径仍不碰核心，行为不变。升级后重启引擎生效。
+- **修复：engine_whoami 在宿主工具执行环境报"未发现 401 伺服端口"**〔本线 f880896〕——根因是宿主给 `execFileSync` 注入 `shell: true`，而 1.36.1 的 Windows 探测用 argv 数组传带引号/管道的 PowerShell 命令，经 cmd.exe 重拼被拆坏，host 进程探测失效。改为双形态自适应执行（`shell:true` 走整命令串 + PowerShell UTF-16LE EncodedCommand，免 cmd 元字符；`shell:false` 保持 argv），netstat/curl 同款适配；新增动态端口（重启每次变）与双形态单测。升级后重启引擎生效（lib 静态注册）。
 
 ## 1.36.1（2026-12-26）
 - **修复：engine_whoami PC 引擎端口甄别**——host PID 过滤监听端口为空时（CIM 取到的进程未必是监听进程）回退全机 LISTENING 端口；netstat 解析改为"行含 LISTENING + 行尾数字 PID"不硬依赖列序（中文系统表头兼容）；401 响应体按 GUI 特征串（「Connect to this Host」）区分 GUI 与 API 端口，GUI 唯一时优先给值、多候选不猜如实列集。升级后重启引擎生效（lib 静态注册）。
