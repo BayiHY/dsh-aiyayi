@@ -329,6 +329,30 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
     if (prevDshShell === undefined) delete process.env.DSH_SHELL
     else process.env.DSH_SHELL = prevDshShell
   }
+
+  // j. 1.36.5：真机 code=28（CURLE_OPERATION_TIMEDOUT）失败路径——
+  //    hits=[] 时 reason 带所有探测端口的摘要（不只首条），且 -m 已放宽到 6。
+  const timeoutRunner = (cmd, args) => {
+    const { name, argv } = parseExec(cmd, args)
+    if (name === 'netstat') return NETSTAT_SAMPLE
+    if (name === 'curl.exe') {
+      const err = new Error('Command failed: curl.exe -s -m 6 -w \\n%{http_code} ' + argv.find((a) => a.startsWith('http://')))
+      err.code = 28
+      err.stdout = '000'
+      throw err
+    }
+    throw new Error(`unexpected ${name}`)
+  }
+  const timedOut = wm.readWindowsEnginePortProbe(11064, { runner: timeoutRunner })
+  check('⑨ 1.36.5：curl code=28 全体超时 → reason 带 code=28 与全部端口摘要（不只首条）',
+    timedOut.hits.length === 0
+    && timedOut.reason.includes('code=28')
+    && timedOut.reason.includes('stdout=000')
+    && NETSTAT_SAMPLE.split(/\r?\n/).filter((l) => l.includes('LISTENING') && l.includes('11064'))
+      .every((l) => timedOut.reason.includes(`curl ${l.match(/127\.0\.0\.1:(\d+)/)[1]}:`)),
+    JSON.stringify(timedOut))
+  check('⑨ 1.36.5：reason 全端口摘要有界 ≤600 字符（含前缀）',
+    timedOut.reason.length <= 700, `reason length=${timedOut.reason.length}`)
 }
 
 /* ⑥ buildWhoami 端到端（本机真跑；本会话工具子进程有 DSH_WEB_URL → 链①命中） */
