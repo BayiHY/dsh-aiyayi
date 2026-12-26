@@ -65,6 +65,7 @@
     "!voicepipe/server.stdout",
     "!voicepipe/*.part",
     "!voicepipe/*.pyc",
+    "!voicepipe/*.bak*",
     "cordis.patch.yml",
     "icon.svg",
     "README.md",

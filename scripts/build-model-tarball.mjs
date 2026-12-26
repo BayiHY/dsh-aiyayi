@@ -48,7 +48,16 @@ if (!modelVersion || !existsSync(join(MODEL_SRC, 'package.json'))) {
     ? readdirSync(TOOLS_DIR).filter((n) => /^dsh-aiyayi-model-.+\.tgz$/.test(n))
     : []
   if (existing.length) {
-    console.warn(`[build-model-tarball] WARN: model 源不可读（${MODEL_SRC}），沿用包内已有 ${existing.join(', ')}`)
+    // 2026-12-26 病根修（李浩拍板）：沿用历史 tgz 曾只有一行 WARN 易被淹没——
+    // 1.36.0 打包时 0.2.9→0.1.2 静默倒退靠人眼抓回。这里 stderr 多行大警示。
+    console.error(`[build-model-tarball] ⚠⚠⚠ 发布警示（model 源不可读，prepack 将沿用包内已有 tgz，不重打）：`)
+    console.error(`[build-model-tarball] ⚠ 沿用清单：${existing.join(', ')}`)
+    console.error(`[build-model-tarball] ⚠ 包内 model 版本 = 文件名所示。发布前务必与上版发布对照：`)
+    console.error(`[build-model-tarball] ⚠   npm view dsh-aiyayi@<上版> dist.tarball 下载解包看 tools/ ——`)
+    console.error(`[build-model-tarball] ⚠   版本低于上版 = 升级用户侧静默降级（本次事故：1.36.0差点 0.2.9→0.1.2）。`)
+    if (existing.length > 1) {
+      console.error(`[build-model-tarball] ⚠ 多版本并存将【全部】进包——只该留发布态那份，删除其余。`)
+    }
     process.exit(0)
   }
   fail(`model 源不可读（${MODEL_SRC}）且包内无历史 tgz——拒绝打没 model 的包（设 AIYAYI_MODEL_SRC 指到 model 仓）`)
