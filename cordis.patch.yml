@@ -926,6 +926,13 @@
             name: 'dsh-aiyayi/net'
           - id: aiyayi-doc
             name: 'dsh-aiyayi/doc'
+          # 检索员专用搜索四工具（2026-12-26 PRESET-MIGRATE-1226）：
+          # wiki_baike_fetch / url_probe_batch / serp_extract / bili_search。
+          # 挂载先例照 aiyayi-net：lib/retriever-search.js 声明服务，工具实现脚本
+          # 住 <记忆根>/toolbox/*.js（机器本地件，经 AIYAYI_TOOLBOX_ARGS 协议调用），
+          # 脚本缺失/失败都结构化报错。只挂本行 = 检索员专属，主会话/百宝袋无此四工具。
+          - id: aiyayi-retriever-search
+            name: 'dsh-aiyayi/retriever-search'
           - id: compaction
             name: cordis:group
             group: true
