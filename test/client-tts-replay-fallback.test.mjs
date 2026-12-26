@@ -33,9 +33,10 @@ assert.ok(captured?.factory, "client.js 应通过 window.__ModuleLoader__.load �
 const pluginExports = captured.factory(() => {
 	throw new Error("factory 顶层不应 require（本测试只测纯函数与源码结构）");
 });
-const { splitSentencesForSpeech, matchaRememberServerEngine } = pluginExports.__testing ?? {};
+const { splitSentencesForSpeech, matchaRememberServerEngine, matchaFetchToCache } = pluginExports.__testing ?? {};
 assert.equal(typeof matchaRememberServerEngine, "function", "exports.__testing.matchaRememberServerEngine 应存在");
 assert.equal(typeof splitSentencesForSpeech, "function", "exports.__testing.splitSentencesForSpeech 应存在");
+assert.equal(typeof matchaFetchToCache, "function", "exports.__testing.matchaFetchToCache 应存在");
 
 // ---- splitter 纯函数行为 ----
 test("句界切分：句号/叹号/问号/换行为切点，句首标点剥除", () => {
@@ -114,4 +115,28 @@ test("判据去重无重复值；非法引擎名不落盘", () => {
 	matchaRememberServerEngine("");
 	matchaRememberServerEngine(undefined);
 	assert.equal(store.get("dsh-aiyayi-tts.serverEngine"), undefined, "非法名不得落盘");
+});
+
+// ---- 在途去重守卫（2026-12-27 复读提速）：并发同句共享同一合成请求 ----
+// 根因：replayWithLedger 3 路 worker 对队首句 matchaFetchToCache 后，maintainMatchaPrefetch
+// 又为同一句建槽再发一路——8737 串行锁下重复请求排在真实消费请求之前，首声被顶到队尾。
+test("在途去重：并发同句只发一次 POST，pump 与 worker 共享同一 promise", async () => {
+	let posts = 0;
+	const origFetch = globalThis.fetch;
+	globalThis.fetch = async () => {
+		posts += 1;
+		await new Promise((r) => setTimeout(r, 30)); // 模拟合成窗口
+		return { ok: true, blob: async () => new Blob([new Uint8Array([1, 2, 3])]) };
+	};
+	try {
+		const [a, b] = await Promise.all([matchaFetchToCache("去重探针句。"), matchaFetchToCache("去重探针句。")]);
+		assert.equal(posts, 1, "并发同句应只发一次 POST");
+		assert.ok(a instanceof Blob && b instanceof Blob, "两路都拿到同一音频 blob");
+		// 结算后再次请求：命中 matchaAudioCache，仍零 POST
+		const c = await matchaFetchToCache("去重探针句。");
+		assert.equal(posts, 1, "结算后应走缓存不再发 POST");
+		assert.ok(c instanceof Blob);
+	} finally {
+		globalThis.fetch = origFetch;
+	}
 });
