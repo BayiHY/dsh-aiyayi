@@ -33,7 +33,8 @@ assert.ok(captured?.factory, "client.js 应通过 window.__ModuleLoader__.load �
 const pluginExports = captured.factory(() => {
 	throw new Error("factory 顶层不应 require（本测试只测纯函数与源码结构）");
 });
-const { splitSentencesForSpeech } = pluginExports.__testing ?? {};
+const { splitSentencesForSpeech, matchaRememberServerEngine } = pluginExports.__testing ?? {};
+assert.equal(typeof matchaRememberServerEngine, "function", "exports.__testing.matchaRememberServerEngine 应存在");
 assert.equal(typeof splitSentencesForSpeech, "function", "exports.__testing.splitSentencesForSpeech 应存在");
 
 // ---- splitter 纯函数行为 ----
@@ -90,4 +91,27 @@ test("守卫：晓晓 enqueueEdgeSentence 与重播账本共用同一 splitter",
 
 test("守卫：重听无文本给 flashToast 轻提示（不静默不炸 UI）", () => {
 	assert.ok(src.includes("flashToast(\"♪ 这条没有可朗读的文本\")"), "onReplayClick 无文本分支应有 flashToast 提示");
+});
+
+// ---- matchaRememberServerEngine 引擎名判据守卫（2026-12-26 续单） ----
+// 合法集与 8737 服务端 TTS_ENGINE 白名单对齐：matcha/baker/melo 三值
+// （voicepipe/asr_server.py L290-292：not in 三值集合则回落 matcha；/tts/ready 原样透传）。
+test("判据收全服务端合法引擎名：matcha/baker/melo 都落盘 serverEngine", () => {
+	store.delete("dsh-aiyayi-tts.serverEngine");
+	for (const eng of ["matcha", "baker", "melo"]) {
+		store.delete("dsh-aiyayi-tts.serverEngine");
+		matchaRememberServerEngine(eng);
+		assert.equal(store.get("dsh-aiyayi-tts.serverEngine"), eng, eng + " 应被记录");
+	}
+});
+test("判据去重无重复值；非法引擎名不落盘", () => {
+	const body = src.match(/function matchaRememberServerEngine[\s\S]*?\n\t\t\}/)?.[0];
+	assert.ok(body, "找不到 matchaRememberServerEngine 函数体");
+	const eqs = [...body.matchAll(/=== "([a-z]+)"/g)].map((m) => m[1]);
+	assert.deepEqual(eqs.sort(), ["baker", "matcha", "melo"], "判据应恰为三值、无重复");
+	store.delete("dsh-aiyayi-tts.serverEngine");
+	matchaRememberServerEngine("melo-tts");
+	matchaRememberServerEngine("");
+	matchaRememberServerEngine(undefined);
+	assert.equal(store.get("dsh-aiyayi-tts.serverEngine"), undefined, "非法名不得落盘");
 });
