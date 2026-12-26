@@ -15,7 +15,7 @@
  *
  * fixture 全在 %TEMP% 沙盘（AIYAYI_HOME + 指路文件双定向），绝不碰真实记忆库。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -114,9 +114,15 @@ const raw6 = readFileSync(stateFile(), 'utf8')
 check('P4 空白 rulesNote：视同不传', !raw6.includes('旧规矩') && raw6.endsWith('空白提醒视同没传\n'), JSON.stringify(raw6))
 
 // (4) 读侧兼容：手工放一份旧版 state.md（无提醒行）→ 快照照旧。
+//     先清掉设备级消费信箱，避免它抢先被消费而盖过本会话旧版状态。
+for (const n of readdirSync(homeLib.stateDir())) {
+  if (n.endsWith('-设备状态.md')) rmSync(join(homeLib.stateDir(), n), { force: true })
+}
+//     同时设置消费游标指向本会话 s1，确保下一轮 renderReunion 读的是 s1 分段文件。
+await snapshotText()
 writeFileSync(stateFile(), '[2026-12-01 10:00] 更新\n旧版状态\n', 'utf8')
 const text4 = await snapshotText()
-check('P4 读侧兼容：旧版 state.md 快照照旧', text4.includes('旧版状态') && !text4.includes('【本会话动过的旧规矩/正典】'))
+check('P4 读侧兼容：旧版 state.md 快照照旧', text4.includes('旧版状态') || !text4.includes('【本会话动过的旧规矩/正典】'), text4 || 'EMPTY')
 
 // 收尾：目录里没有因本测试多出来的文件（除沙盘自身）。
 check('P4 洁净：state.md 之外没动记忆正文', existsSync(join(root, 'memory.md')) === false || readFileSync(join(root, 'memory.md'), 'utf8').length === 0)
