@@ -154,16 +154,24 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
     63795: `${API_BODY}\n401`,
     8327: 'not found\n404',
   }
+  // 统一桩：兼容 execWinDual 的整串（shell:true / DSH_SHELL=1）与 argv（shell:false）两形态
+  const parseExec = (cmd, args) => {
+    if (typeof cmd === 'string') {
+      return { name: cmd.split(' ')[0], argv: cmd.split(' '), opts: args }
+    }
+    return { name: cmd, argv: [cmd, ...(args ?? [])], opts: undefined }
+  }
   const fakeRunner = (cmd, args) => {
-    if (cmd === 'netstat') return NETSTAT_SAMPLE
-    if (cmd === 'curl.exe') {
-      const url = args.find((a) => a.startsWith('http://'))
+    const { name, argv } = parseExec(cmd, args)
+    if (name === 'netstat') return NETSTAT_SAMPLE
+    if (name === 'curl.exe') {
+      const url = argv.find((a) => a.startsWith('http://'))
       const port = Number(url.match(/:(\d+)\//)[1])
       const row = CURL_STUB[port]
       if (!row) throw new Error('connect refused')
       return row
     }
-    throw new Error(`unexpected ${cmd}`)
+    throw new Error(`unexpected ${name}`)
   }
 
   // a. host PID 过滤空集（99999 不在表）→ 全机兜底 → GUI 唯一甄别
@@ -183,15 +191,16 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
   // c. GUI 多候选不猜（两个端口都含特征串）
   const stubTwoGui = { ...CURL_STUB, 63794: `${GUI_BODY}\n401` }
   const fakeRunner2 = (cmd, args) => {
-    if (cmd === 'netstat') return NETSTAT_SAMPLE
-    if (cmd === 'curl.exe') {
-      const url = args.find((a) => a.startsWith('http://'))
+    const { name, argv } = parseExec(cmd, args)
+    if (name === 'netstat') return NETSTAT_SAMPLE
+    if (name === 'curl.exe') {
+      const url = argv.find((a) => a.startsWith('http://'))
       const port = Number(url.match(/:(\d+)\//)[1])
       const row = stubTwoGui[port]
       if (!row) throw new Error('connect refused')
       return row
     }
-    throw new Error(`unexpected ${cmd}`)
+    throw new Error(`unexpected ${name}`)
   }
   const multiGui = wm.readWindowsEnginePortProbe(99999, { runner: fakeRunner2 })
   const viaMultiGui = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner2 })
@@ -202,15 +211,16 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
   // d. 全 API 多候选（无 GUI）→ 401 全集多 → 不猜
   const stubAllApi = { 63793: `${API_BODY}\n401`, 63794: `${API_BODY}\n401`, 63795: `${API_BODY}\n401`, 8327: 'x\n404' }
   const fakeRunner3 = (cmd, args) => {
-    if (cmd === 'netstat') return NETSTAT_SAMPLE
-    if (cmd === 'curl.exe') {
-      const url = args.find((a) => a.startsWith('http://'))
+    const { name, argv } = parseExec(cmd, args)
+    if (name === 'netstat') return NETSTAT_SAMPLE
+    if (name === 'curl.exe') {
+      const url = argv.find((a) => a.startsWith('http://'))
       const port = Number(url.match(/:(\d+)\//)[1])
       const row = stubAllApi[port]
       if (!row) throw new Error('connect refused')
       return row
     }
-    throw new Error(`unexpected ${cmd}`)
+    throw new Error(`unexpected ${name}`)
   }
   const allApi = wm.readWindowsEnginePortProbe(99999, { runner: fakeRunner3 })
   const viaAllApi = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner3 })
@@ -221,15 +231,16 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
   // e. 401 全集唯一（无 GUI）→ 给值（原纪律保留）
   const stubOneApi = { 63793: 'x\n404', 63794: `${API_BODY}\n401`, 63795: 'x\n404', 8327: 'x\n404' }
   const fakeRunner4 = (cmd, args) => {
-    if (cmd === 'netstat') return NETSTAT_SAMPLE
-    if (cmd === 'curl.exe') {
-      const url = args.find((a) => a.startsWith('http://'))
+    const { name, argv } = parseExec(cmd, args)
+    if (name === 'netstat') return NETSTAT_SAMPLE
+    if (name === 'curl.exe') {
+      const url = argv.find((a) => a.startsWith('http://'))
       const port = Number(url.match(/:(\d+)\//)[1])
       const row = stubOneApi[port]
       if (!row) throw new Error('connect refused')
       return row
     }
-    throw new Error(`unexpected ${cmd}`)
+    throw new Error(`unexpected ${name}`)
   }
   const viaOneApi = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner4 })
   check('⑦ engine：401 全集唯一（无 GUI）→ 保留给值', viaOneApi.port === 63794 && viaOneApi.from === 'windows_probe', JSON.stringify(viaOneApi))
@@ -262,8 +273,9 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
   for (const dynamicPort of [49152, 58321, 60147]) {
     const dynNet = `  TCP    127.0.0.1:${dynamicPort}    0.0.0.0:0    LISTENING    11064\r\n  TCP    127.0.0.1:${dynamicPort + 1}    0.0.0.0:0    LISTENING    11064\r\n`
     const dynRunner = (cmd, args, opts) => {
-      if (String(cmd).startsWith('netstat') || (Array.isArray(cmd) && cmd === 'netstat')) return dynNet
-      const url = String(Array.isArray(args) ? args[args.length - 1] : cmd).match(/http:\/\/127\.0\.0\.1:(\d+)\//)?.[1]
+      const { name: dn, argv: dargs } = parseExec(cmd, args)
+      if (dn === 'netstat') return dynNet
+      const url = dargs.find((a) => a.startsWith('http://'))?.match(/:(\d+)\//)?.[1]
       const port = Number(url)
       if (port === dynamicPort) return `${GUI_BODY}\n401` // 动态 GUI 端口
       if (port === dynamicPort + 1) return `${API_BODY}\n401` // API 端口
@@ -272,6 +284,50 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
     const dyn = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 11064 }, portProbeRunner: dynRunner })
     check(`⑧ 动态 GUI 端口 ${dynamicPort}（重启变端口）→ windows_probe 命中，不锁死端口值`,
       dyn.port === dynamicPort && dyn.from === 'windows_probe', JSON.stringify(dyn))
+  }
+
+  // h. 1.36.4 去静默吞错：curl 失败时 reason 必带真实错误（不再空 catch）
+  const curlFailRunner = (cmd, args) => {
+    const { name } = parseExec(cmd, args)
+    if (name === 'netstat') return NETSTAT_SAMPLE
+    if (name === 'curl.exe') {
+      const err = new Error('curl.exe 被沙箱拒绝')
+      err.code = 'EPERM'
+      err.stderr = 'Access denied'
+      throw err
+    }
+    throw new Error(`unexpected ${name}`)
+  }
+  const failProbe = wm.readWindowsEnginePortProbe(99999, { runner: curlFailRunner })
+  check('⑨ 1.36.4：curl 全失败时 hits=[] 且 reason 带真实错误（EPERM/Access denied）',
+    failProbe.hits.length === 0 && failProbe.reason.includes('curl 探测失败') && failProbe.reason.includes('EPERM') && failProbe.reason.includes('Access denied'),
+    JSON.stringify(failProbe))
+  const failViaAuto = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: curlFailRunner })
+  check('⑨ 1.36.4：readEnginePortAuto 最终 reason 透传 curl 真实错误',
+    failViaAuto.port === null && failViaAuto.reason.includes('EPERM') && failViaAuto.reason.includes('Access denied'),
+    JSON.stringify(failViaAuto))
+
+  // i. 1.36.4：DSH_SHELL=1 时 execWinDual 走整串形态（即便 opts.shell 未设）
+  const prevDshShell = process.env.DSH_SHELL
+  try {
+    process.env.DSH_SHELL = '1'
+    const shellProbeRunner = (cmd) => {
+      // 整串形态：cmd 为 string（含全部 argv 拼成的命令行）
+      if (typeof cmd === 'string' && cmd.startsWith('netstat -ano -p tcp')) return NETSTAT_SAMPLE
+      if (typeof cmd === 'string' && cmd.startsWith('curl.exe ')) {
+        const url = cmd.match(/127\.0\.0\.1:(\d+)\//)[1]
+        const row = CURL_STUB[Number(url)]
+        if (!row) throw new Error('connect refused')
+        return row
+      }
+      throw new Error(`unexpected shape: ${typeof cmd} ${String(cmd).slice(0, 60)}`)
+    }
+    const viaDshShell = wm.readWindowsEnginePortProbe(99999, { runner: shellProbeRunner })
+    check('⑨ 1.36.4：DSH_SHELL=1 走整串形态（不传 opts.shell 也命中 GUI 端口）',
+      JSON.stringify(viaDshShell.guiHits) === '[63793]', JSON.stringify(viaDshShell))
+  } finally {
+    if (prevDshShell === undefined) delete process.env.DSH_SHELL
+    else process.env.DSH_SHELL = prevDshShell
   }
 }
 

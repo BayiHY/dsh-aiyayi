@@ -5,6 +5,9 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.36.4（2026-12-26）
+- **修复：engine_whoami Windows 端口探测去静默吞错、兼容 DSH_SHELL=1**——curl 子探测的每个失败不再被空 catch 吞掉，首条真实错误（status/code/stdout/stderr/message，有界截断）写进 `probe.reason` 并透传到最终 reason，让"401 伺服端口不可得"能直接看见 curl 的真实失败原因；PowerShell CIM 与 netstat 的 catch 同样留有界诊断；`execWinDual` / `buildWhoami` 兼容宿主 `DSH_SHELL=1` 的整串形态。**不含探测顺序/判据变更**。升级后重启引擎生效（lib 静态注册）。
+
 ## 1.36.3（2026-12-26）
 - **补发：他线 6f67f9a 两处 recall 修复进入 npm 包**——npm 1.36.2 已发布时其 tgz 不含随后合入 HEAD（a0b5cfb）的两处 recall 修复，npm 同号不可覆盖，故以本独立 patch 补发：①修复 recall 撞「regex + timeline」崩溃（时间线分支误把正则裸条目按 `{score,item}` 解包，`hit.item` 全 undefined → `stampKey(undefined.time)` 抛错）；②修复 recall 正则通路漏扫核心记忆（`scanCorpus` 增 `includeCore` 读路径开关，regex 检索与 query 同语义含核心 memory.md，写路径 regex-replace 仍不碰核心）。升级后重启引擎生效（lib 静态注册）。
 
