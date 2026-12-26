@@ -28,37 +28,38 @@ import threading
 import numpy as np
 
 
+# 模型根统一走 asr_server._default_models_root()（2026-12-26 根因修复）：
+# 与 speaker_gate 同链，避免服务进程 cwd=desktop 时落到空 ~/.dsh-launch/models
+# 导致 TENVAD-ERROR fail-open；惰性导入防循环 import，asr_server 启动期显式
+# 调用 bind_models_root() 注入同一个根并同步重算 MODEL_PATH。
 def _default_models_root():
-    """与 asr_server._default_models_root 同链（2026-12-25 工作区根优先）：
-    env > 服务目录父目录名是 src → src 父目录/models > cwd 向上搜工作区根/models
-    > 持久区候选。"""
-    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if os.path.basename(parent) == "src":
-        return os.path.join(os.path.dirname(parent), "models")
-    cur = os.path.abspath(os.getcwd())
-    for _ in range(8):
-        if (os.path.isfile(os.path.join(cur, "src", "voicepipe", "asr_server.py"))
-                or os.path.isfile(os.path.join(cur, "源码", "dsh-aiyayi", "voicepipe", "asr_server.py"))):
-            return os.path.join(cur, "models")
-        up = os.path.dirname(cur)
-        if up == cur:
-            break
-        cur = up
-    home = os.path.expanduser("~")
-    candidates = [
-        "/sdcard/1/dsh/models",
-        os.path.join(home, ".dsh-launch", "models"),
-        os.path.join(home, "dsh", "models"),
-    ]
-    for c in candidates:
-        if os.path.isdir(c):
-            return c
-    return candidates[0] if os.path.isdir("/sdcard") else candidates[1]
+    try:
+        import asr_server
+        return asr_server._default_models_root()
+    except Exception:
+        home = os.path.expanduser("~")
+        candidates = [
+            "/sdcard/1/dsh/models",
+            os.path.join(home, ".dsh-launch", "models"),
+            os.path.join(home, "dsh", "models"),
+        ]
+        for c in candidates:
+            if os.path.isdir(c):
+                return c
+        return candidates[0] if os.path.isdir("/sdcard") else candidates[1]
 
 
-# 模型根跟 asr_server 同一口径：AIYAYI_MODELS_DIR 覆盖，默认=本文件上两级/models
 MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or _default_models_root()
 MODEL_PATH = os.path.join(MODELS_ROOT, "vad", "ten-vad.onnx")
+
+
+def bind_models_root(root):
+    """由 asr_server 启动时注入权威模型根，同步重算 import 期派生的 MODEL_PATH。"""
+    global MODELS_ROOT, MODEL_PATH
+    if not root:
+        return
+    MODELS_ROOT = root
+    MODEL_PATH = os.path.join(root, "vad", "ten-vad.onnx")
 DEFAULT_THRESHOLD = float(os.environ.get("VF_TENVAD_THRESHOLD", "0.5"))  # 11:56 双回归定：0.5=真嗓31/31零误杀+短杂拦8/11（0.4只拦3/11，min_speech对0.28s固定粒度无效）
 DEFAULT_MIN_SILENCE = 0.5
 DEFAULT_MIN_SPEECH = 0.25

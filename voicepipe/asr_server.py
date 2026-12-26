@@ -36,11 +36,14 @@ import time
 import fastdl_core  # 分段并发下载核心（2026-12-23 落链，与 asr_server 同目录）
 import phonetic_fallback  # 英文谐音兜底（2026-12-24 李浩令）：英文词→中文谐音，治 lexicon OOV 跳读
 import eng_g2p  # 英文 G2P 原音链（2026-12-25）：cmudict IPA 注入 lexicon + OfflineTts 热重建
+import text_norm  # TTS 文本规范化最前层（2026-12-25 数字读法决策与时间戳 TN）
+import polyphone_sync  # 中文发音习惯 polyphone.txt 热注入 + 正则上下文消歧
 import subprocess  # 依赖自愈（pip 当前解释器安装 sherpa_onnx / nltk）
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+_IS_PC = os.name == "nt" or not os.path.isdir("/sdcard")
 VENDOR_DIR = os.path.join(ROOT, "vendor")
 
 
@@ -751,11 +754,9 @@ def models_ready(root: str = None):
 #    speaker-recongition-models（官方拼写错误 tag），12-21 走通源，HEAD 28,281,139 对上
 #  - punct：gh-proxy → GitHub release punctuation-models 的 int8 tar.bz2（64,717,756B，
 #    解包抽 model.int8.onnx=75,519,198；12-21 实录解包落位；tar Accept-Ranges: bytes 已验）
-#  - silero/ten-vad/3dspeaker_advanced/gtcrn：原仅 Android 本地源=SV-Keyboard 仓 assets
-#    正本（/sdcard/1/dsh/src/SV-Keyboard/...）。2026-12-25 PC 实测该路径不存在（PC 全盘
-#    亦无 SV-Keyboard 仓/四件文件），导致四件反复报 local source missing。PC 端补齐
-#    gh-proxy 远端源（HEAD/Range 实测通过）：advanced CAM++ / silero_vad 与原生字节数
-#    完全一致；ten-vad/gtcrn 在官方 release 未找到同名字节匹配资源，仍需 SV-Keyboard 正本。
+#  - silero/ten-vad/3dspeaker_advanced/gtcrn：本地源=SV-Keyboard 仓 assets 正本
+#    （12-21 实录"assets 有正本另路复制就位"；四件 SHA 与部署件逐字节一致已验；
+#     远端 v5 系字节不匹配 2204103!=643854，绝不混用）
 DL_SOURCES = {
     "asr/sense-voice-small-int8/model.int8.onnx": {
         "urls": ["https://www.modelscope.cn/api/v1/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/repo?Revision=master&FilePath=model.int8.onnx"],
@@ -764,24 +765,28 @@ DL_SOURCES = {
         "urls": ["https://www.modelscope.cn/api/v1/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/repo?Revision=master&FilePath=tokens.txt"],
         "expect_bytes": 315894},
     "speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx": {
-        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
-                 "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"],
-        "expect_bytes": 28281164},
+        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/campp/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"],
+        # 官方 release Content-Length=28281165（HEAD/Range 实测），下链期望与落盘一致，
+        # 避免 _dl_worker 因 1B 差把已下成的 28MB 件判缺失反复重下。
+        "expect_bytes": 28281165},
     "speaker/campplus_sv_zh-cn_16k-common.onnx": {
         "urls": ["https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"],
         "expect_bytes": 28281139},
     "vad/silero_vad.onnx": {
-        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/vad/silero_vad.onnx",
-                 "https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"],
+        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/vad/silero_vad.onnx"],
         "expect_bytes": 643854},
     "vad/ten-vad.onnx": {
-        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/vad/ten-vad.onnx"],
+        # 2026-12-26：手机-3092 01:08 将正本备份到 voicepipe 仓 c585da9（双远端齐），
+        # blobs/<blob-sha> 内容指纹永不漂；local 首源留给 Android，PC 缺失自动走匿名 raw。
+        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/vad/ten-vad.onnx",
+                 "https://raw.gitcode.com/BayiHY/voicepipe/blobs/fbf6103317ff9341e456f9c180062eb8c34a6778/models/vad/ten-vad.onnx"],
         "expect_bytes": 332211},
     "punct/model.int8.onnx": {
         "urls": ["tar+https://gh-proxy.com/https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2"],
         "expect_bytes": 75519198},
     "denoiser/gtcrn_simple.onnx": {
-        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/denoiser/gtcrn_simple.onnx"],
+        "urls": ["local:/sdcard/1/dsh/src/SV-Keyboard/SV-Keyboard-main/app/src/main/assets/denoiser/gtcrn_simple.onnx",
+                 "https://raw.gitcode.com/BayiHY/voicepipe/blobs/99012f53b64fb78e8734af9ef9b97a6a41e95649/models/denoiser/gtcrn_simple.onnx"],
         "expect_bytes": 535638},
     # 流式 zipformer 双语 int8（2026-12-23 考证：hf-mirror 当日恢复可用，HEAD 逐件对账；
     # 12-21 当日超时的结论只对当时成立，源可用性随时间变化，考证结论要带日期）。
@@ -1037,12 +1042,8 @@ def _dl_one(rel, target_root):
                 return True
             # 普通 http(s) 直链：fastdl_core 分段并发（Range 断点续传+SHA 闸）
             tmp = dest + ".part"
-            # 12-25：官方 release 的 CAM++ advanced 为 28281165B，旧 SV-Keyboard 正本
-            # 28281164B（1B 头差）。只在 expect_bytes 上给 ±1B 容差，fastdl_core 内部
-            # 仍按实际探测 total 做分段与 SHA 闸，避免误拒合法上游。
-            expect_for_dl = expect + 1 if expect == 28281164 else expect
             r = fastdl_core.fastdl_fetch(
-                [src], tmp, expect_bytes=expect_for_dl, expect_sha256=expect_sha,
+                [src], tmp, expect_bytes=expect, expect_sha256=expect_sha,
                 nseg=FASTDL_SEG, timeout=90, progress=_prog,
                 log=lambda m: _dl_log(m))
             if not r.get("ok"):
@@ -1134,7 +1135,7 @@ def api_models_download_progress():
     """GET /models/download/progress: 当前批进度快照。"""
     with _dl_lock:
         snap = {k: _dl_state[k] for k in ("running", "total", "done", "current", "currentPct", "failed")}
-        snap["logTail"] = _dl_state["log"][-5:]
+        snap["logTail"] = _dl_state["log"][-20:]
     return snap
 
 
@@ -1431,17 +1432,54 @@ def make_wav(pcm: bytes, rate: int) -> bytes:
 ENGINE_BASE = "http://127.0.0.1:3092"
 _deliver_impl = None  # 由 retriever 取证后注入；见 deliver.py
 
-def deliver_text(text: str, mode: str = "queue", session_id: str = ""):
+def deliver_text(text: str, mode: str = "queue", session_id: str = "",
+                 engine_origin: str = ""):
     """投递包装（二期段3 起支持 mode；2026-12-23 起支持显式 session_id 定向投递）。
 
     session_id 空=服务端回退挑选（updatedAt 最新、**不限预设**——李浩 2026-12-23
     口径）；非空=显式定向（session- 前缀校验，裸 UUID=子代理会话在门口拦）。
+    engine_origin：2026-12-24 症状一修复（远端 7acc341 并回）——按请求 origin
+    现选引擎 base+token（服务进程 env 无 DSH_WEB_URL 时旧模块级 ORIGIN 冻结在
+    错误端口）。
     """
     global _deliver_impl
     if _deliver_impl is None:
         import deliver  # 同目录 deliver.py
         _deliver_impl = deliver.deliver_text
-    return _deliver_impl(text, mode=mode, session_id=session_id)
+    return _deliver_impl(text, mode=mode, session_id=session_id,
+                         engine_origin=engine_origin)
+
+# 2026-12-26 PC 会话登记（deliver 通道）：GUI 同源已鉴权拿到当前 sessionId /
+# engineOrigin，登记到这里供 /deliver 优先取用；绝不收 token、绝不写盘/日志。
+_pc_session_lock = threading.Lock()
+_pc_session = {"sessionId": "", "engineOrigin": "", "cwd": ""}
+# PC 内存待投队列（仅内存、零 token 交接）：/deliver 收到文本后入队，
+# 已鉴权 GUI 侧轮询 /deliver/pending 取走并同源 session/prompt 直投，再回写
+# /deliver/result。不落盘、不记日志正文、进程退出即清空。
+_pc_deliver_lock = threading.Lock()
+_pc_deliver_queue = []
+_pc_deliver_seq = [0]
+_pc_deliver_results = {}
+
+
+def _set_pc_session(obj):
+    sid = str(obj.get("sessionId") or "").strip()
+    org = str(obj.get("engineOrigin") or "").strip()
+    cwd = str(obj.get("cwd") or "").strip()
+    import re as _re
+    if sid and not sid.startswith("session-"):
+        raise ValueError("sessionId 须 session- 前缀")
+    if org and not _re.match(r"^https?://(?:127\.0\.0\.1|localhost):\d+$", org.rstrip("/")):
+        raise ValueError("engineOrigin 须本机 http URL")
+    with _pc_session_lock:
+        if sid:
+            _pc_session["sessionId"] = sid
+        if org:
+            _pc_session["engineOrigin"] = org.rstrip("/")
+        if cwd:
+            _pc_session["cwd"] = cwd
+    return dict(_pc_session)
+
 
 # ---------------------------------------------------------------- HTTP
 MIME = {
@@ -1504,7 +1542,7 @@ class Handler(BaseHTTPRequestHandler):
         # 2026-12-23：放行自定义 header（GUI 跨源 3092→8737 要带 X-Target-Session，
         # 独立语音页已带 X-Voice-Wake/X-VAD-Start/End；缺了它预检就 403 拦掉真请求）
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-Target-Session, X-Voice-Wake, X-VAD-Start, X-VAD-End, X-DSH-Origin")
+                         "Content-Type, X-Target-Session, X-Voice-Wake, X-VAD-Start, X-VAD-End, X-Engine-Origin")
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
@@ -1574,6 +1612,20 @@ class Handler(BaseHTTPRequestHandler):
                 cwd = _SESSION_CWD
             self._json(200, {"ok": True, "cwd": cwd,
                              "defaultModelsRoot": _session_workspace_models_root()})
+        elif path == "/session-context":
+            with _pc_session_lock:
+                self._json(200, {"ok": True, **_pc_session})
+        elif path == "/deliver/pending":
+            # GUI 侧短轮询取走待投文本（FIFO；浏览器同源 cookie 已鉴权）
+            with _pc_deliver_lock:
+                item = _pc_deliver_queue.pop(0) if _pc_deliver_queue else None
+            self._json(200, {"ok": True, "item": item})
+        elif path == "/deliver/result":
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            qid = str((qs.get("id") or [""])[0]).strip()
+            with _pc_deliver_lock:
+                res = _pc_deliver_results.pop(qid, None)
+            self._json(200, {"ok": True, "result": res})
         elif path == "/models/migrate":
             self._json(405, {"ok": False, "error": "migrate 走 POST"})
         elif path == "/models/migrate/progress":
@@ -1655,6 +1707,27 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._json(400, {"error": str(e)})
             return
+        if path == "/session-context":
+            try:
+                obj = json.loads(body.decode("utf-8"))
+                st = _set_pc_session(obj)
+                self._json(200, {"ok": True, **st})
+            except Exception as e:
+                self._json(400, {"ok": False, "error": str(e)})
+        if path == "/deliver/result":
+            try:
+                obj = json.loads(body.decode("utf-8") or "{}")
+                qid = str(obj.get("id") or "").strip()
+                with _pc_deliver_lock:
+                    if qid:
+                        _pc_deliver_results[qid] = {
+                            "ok": bool(obj.get("ok")),
+                            "error": str(obj.get("error") or ""),
+                            "sessionId": str(obj.get("sessionId") or ""),
+                        }
+                self._json(200, {"ok": True})
+            except Exception as e:
+                self._json(400, {"ok": False, "error": str(e)})
         if path == "/voice/config":
             # 插话模式开关（2026-12-23 定案）：前端语音页"插话模式"开关切换，
             # 内存态热生效免重启。请求体 {bargein: true|false}；无体=读当前态。
@@ -1719,7 +1792,7 @@ class Handler(BaseHTTPRequestHandler):
             if d:
                 env["AIYAYI_MODELS_DIR"] = d
             else:
-                env.pop("AIYAYI_MODELS_DIR", None)  # 空=回落默认（工作区根/models）
+                env.pop("AIYAYI_MODELS_DIR", None)  # 空=回落默认（当前会话工作区/models）
             log("MODELS-APPLY dir=%r prev=%s → execve restart" % (d or "(default)", MODELS_ROOT))
             self._json(200, {"ok": True, "dir": d or MODELS_ROOT, "restarting": True})
             # 给响应留 flush 窗口后原位重生（sys.executable 保证同一解释器）
@@ -1817,6 +1890,11 @@ class Handler(BaseHTTPRequestHandler):
             # 依赖缺失（nltk/cmudict/tagger）触发自愈；自愈失败不静默退回谐音，明确报错。
             # phon=False 时整条英文处理跳过（保留请求级对照能力）。
             g2p_info = {"path": "none", "added": 0, "reloaded": False}
+            try:
+                _lx, _tk = _tts_lexicon_paths()
+                polyphone_sync.maybe_polyphone_sync(ROOT, _lx, _tk, log)
+            except Exception as _e:  # noqa: BLE001 习惯层异常不挡合成
+                log("TTS-POLY sync fail: %r" % (_e,))
             if phon:
                 lex_p, tok_p = _tts_lexicon_paths()
                 if os.path.isfile(lex_p) and _tts_deps_probe()["ok"]:
@@ -1852,8 +1930,7 @@ class Handler(BaseHTTPRequestHandler):
                     g2p_info["path"] = "ipa"
                     g2p_info["added"] = added
                     g2p_info["reloaded"] = bool(added)
-                # 仅对 cmudict 未覆盖（或 IPA 映射失败）的英文词走谐音兜底；
-                # IPA 原音优先于 PHRASE_WORDS（2026-12-25 李浩：英文单词要用原音、别用谐音）。
+                # 仅对 cmudict 未覆盖（或 IPA 映射失败）的英文词走谐音兜底
                 if phonetic_fallback is not None:
                     known = eng_g2p.ipa_word_set(text, eng_g2p._load_tokens(tok_p)) if os.path.isfile(tok_p) else set()
                     t_pho = phonetic_fallback.oov_only(text, known)
@@ -1873,6 +1950,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 import numpy as np
                 t0 = time.time()
+                text = _tts_prepare_text(text)
                 with _tts_synth_lock:
                     audio = tts.generate(text[:1000], speed=speed)
                 samples = np.asarray(audio.samples, dtype=np.float32).ravel()
@@ -1916,6 +1994,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 会话（header 透传先例=X-VAD-Start/End），GUI 用它在响应里核对链路；
                 # 真正消费在 /deliver（body targetSession 或同名 header）。
                 _tgt_hdr = (self.headers.get("X-Target-Session") or "").strip()
+                # 2026-12-24 症状一修复（远端 7acc341 并回）：GUI 页面把自身 origin
+                # 随 X-Engine-Origin 带上来（/asr 回显、/deliver 消费）——deliver
+                # 按请求 origin 现选引擎 base，不再依赖服务进程 env 提示链。
+                _org_hdr = (self.headers.get("X-Engine-Origin") or "").strip()
                 # 声纹门禁（专注模式默认开）：非主人声连 /asr 都不打，直接 403
                 prof_raw = None
                 try:
@@ -2011,6 +2093,8 @@ class Handler(BaseHTTPRequestHandler):
                 resp = {"text": text, "ms": ms}
                 if _tgt_hdr:
                     resp["targetSession"] = _tgt_hdr  # 回显（不截断，供前端核对）
+                if _org_hdr:
+                    resp["engineOrigin"] = _org_hdr  # 回显（12-24 症状一修复配套）
                 if gate_enabled:
                     # 09:52 多 focus 身份：pass 时带说话人（投递前缀用）
                     if g.get("speaker"):
@@ -2205,8 +2289,32 @@ class Handler(BaseHTTPRequestHandler):
                 # 不限预设）==== body.targetSession 优先，X-Target-Session header 兜底
                 # （双通道，GUI 两侧都好传）；防呆=deliver.pick_target 门口 session- 前缀
                 # 校验，裸 UUID（子代理会话）报 400 拒投；非法形状一律 400 零痕迹。
+                with _pc_session_lock:
+                    _reg_sid = _pc_session["sessionId"]
+                    _reg_org = _pc_session["engineOrigin"]
+                    _reg_cwd = _pc_session["cwd"]
                 _sid = str(obj.get("targetSession") or "").strip() or \
-                    (self.headers.get("X-Target-Session") or "").strip()
+                    (self.headers.get("X-Target-Session") or "").strip() or _reg_sid
+                _origin = (str(obj.get("engineOrigin") or "").strip()
+                           or (self.headers.get("X-Engine-Origin") or "").strip()
+                           or _reg_org)
+                if _reg_cwd and not os.environ.get("VF_CHAIR_CWD"):
+                    import deliver as _deliver_mod
+                    _deliver_mod.CHAIR_CWD = _reg_cwd
+                # 投递统一加 [语音] 前缀（李浩点单 07:45）＋多 focus 身份前缀（09:52）
+                prefix = "[语音·%s] " % (speaker or "未知")
+                # PC 无明文 token：入内存待投队列，由已鉴权 GUI 同源直投（A1）
+                if _IS_PC and not os.environ.get("VF_ENGINE_BASE") and not os.environ.get("VF_TOKEN_CFG"):
+                    with _pc_deliver_lock:
+                        _pc_deliver_seq[0] += 1
+                        qid = "d%d" % _pc_deliver_seq[0]
+                        _pc_deliver_queue.append({"id": qid, "text": prefix + text,
+                                                  "mode": mode, "sessionId": _sid,
+                                                  "ts": time.strftime("%Y-%m-%d %H:%M:%S")})
+                    log("DELIVER-QUEUED id=%s mode=%s sid=%s" % (qid, mode, _sid[:24] or "-"))
+                    self._json(200, {"ok": True, "queued": True, "id": qid,
+                                     "message": "已转交 GUI 投递"})
+                    return
                 if _sid and not _sid.startswith("session-"):
                     log("DELIVER 400 sid-shape=%r" % _sid[:20])
                     self._json(400, {"error": "targetSession 须 session- 前缀（裸 UUID=子代理会话，不投）",
@@ -2214,9 +2322,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if _sid:
                     log("DELIVER-TARGET explicit sid=%s" % _sid[:24])
-                # 投递统一加 [语音] 前缀（李浩点单 07:45）＋多 focus 身份前缀（09:52）
-                prefix = "[语音·%s] " % (speaker or "未知")
-                res = deliver_text(prefix + text, mode=mode, session_id=_sid)
+                res = deliver_text(prefix + text, mode=mode, session_id=_sid,
+                                   engine_origin=_origin)
                 log("DELIVER 200 mode=%s text30=%r sid=%s accepted=%s"
                     % (mode, (prefix + text)[:30], (res or {}).get("sessionId", "?")[:18],
                        (res or {}).get("accepted")))
@@ -2227,6 +2334,33 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": str(e)})
         else:
             self._json(404, {"error": "no route", "path": path})
+
+# ---------------------------------------------------------------- TTS 文本规范化 + 中文发音习惯（2026-12-25 李浩令）
+# 管线最前层：TN（数字读法决策/时间戳/连字符）→ polyphone 正则上下文消歧 →
+# polyphone 词组热注入 → 英文 G2P IPA 原音 → 音节谐音兜底 → OfflineTts。
+# 所有变更走原子写+备份链，lexicon 任何重写前先并入 polyphone/现学英文词，保证不丢。
+def _tts_prepare_text(text):
+    """合成前文本规范化链（TN → polyphone 正则消歧 → 词组日志）。返回送 TTS 的文本。"""
+    if not text:
+        return text
+    try:
+        t, n1 = text_norm.normalize(text)
+        t, n2 = text_norm.split_hyphen_alnum(t)
+        hit = n1 + n2
+        if hit:
+            log("TTS-TN hit=%d text40=%r -> %r" % (hit, text[:40], t[:60]))
+    except Exception as e:  # noqa: BLE001
+        log("TTS-TN fail: %r" % (e,))
+        t = text
+    try:
+        t = polyphone_sync.prepare_text(t, ROOT, log)
+        n_word = polyphone_sync.polyphone_hits(t, ROOT)
+        if n_word:
+            log("TTS-POLY words hit=%d text40=%r" % (n_word, text[:40]))
+    except Exception as e:  # noqa: BLE001
+        log("TTS-POLY rules fail: %r" % (e,))
+    return t
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -2245,6 +2379,11 @@ def main():
             ASR_CORE.ensure()
         except Exception as e:
             log("WARN: preload failed: %r —— 服务仍启动（/asr 将 503）: %r" % (e, e))
+    # 2026-12-26 根因修复：把权威模型根注入两个子模块，同步重算 import 期派生的
+    # MODEL_DIR / MODEL_CANDIDATES / MODEL_PATH，杜绝 cwd 漂移时 speaker_gate /
+    # tenvad_check 各自猜到空 ~/.dsh-launch/models（CAM++ / TenVAD 双缺）。
+    speaker_gate.bind_models_root(MODELS_ROOT)
+    tenvad_check.bind_models_root(MODELS_ROOT)
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     # 实例身份：日志打全（跨实例对账锚——08:46 副本实例占主位 27 分钟无人察觉的洞）
     log("listening on http://127.0.0.1:%d instance=%s" % (args.port, INSTANCE_ID))
@@ -2255,4 +2394,14 @@ def main():
     srv.serve_forever()
 
 if __name__ == "__main__":
+    # 12-25 结构加固（手机侧 e0d9e51 并回）：启动前清自身目录 __pycache__——
+    # sdcard(fuse) mtime 不可靠，引擎重启后由 voice-ensure/面板拉起的实例曾两轮
+    # （23:55、01:19）import 到陈旧字节码（deliver 行为退回旧版=engineOrigin 链失效
+    # 连 3090），清掉强制按盘上源编译。PC 侧同样受益，不触碰任何其他文件。
+    import shutil as _shutil
+    try:
+        _shutil.rmtree(os.path.join(os.path.dirname(os.path.abspath(__file__)), "__pycache__"),
+                       ignore_errors=True)
+    except Exception:
+        pass
     main()

@@ -1,0 +1,115 @@
+# 多音字纠错词表（polyphone）
+#
+# 用途：中文多音字词组读音纠错。本文件每行一个词组+逐字拼音（与
+# lexicon.txt 同格式），服务启动与每次 TTS 合成前自动并入
+# matcha-icefall-zh-en 的 lexicon.txt——命中词组按本表读音整词读出，
+# 绕开单字默认读音歧义（例：「重申」chong2 shen1 不会被读成 zhong4）。
+#
+# 格式：词组 拼音1 拼音2 ...（拼音带调号，多音节轻音用 5，如 de1/er5）
+# 大小写不敏感；重复行以最后一次为准；用户可自行加行，无需重启——
+# 下一次 TTS 合成前会自动检测本文件变化并重新注入。
+#
+# 维护纪律（服务端自动执行，用户不用管）：写入走 tmp+os.replace 原子替换，
+# lexicon.txt 每批注入前自动留 .bak-日期 备份。
+#
+# —— 正则上下文消歧规则行（12-24 李浩授权追加）——
+# 格式：`目标字 替换字 | 正则`（竖线分隔；正则必须恰好两个捕获组：
+#   组1=前文语境、组2=目标字所在处，命中时把组2替换为"替换字"改变读音，
+#   只动合成输入不动原文；替换字必须与目标读音同音同调）。
+# 示例：数字（含汉字数字）后的"行"读 háng（同音字"航"），后面跟"人"除外。
+# 解析失败的规则行跳过+日志，不炸服务。优先级：规则层 > 词组层 > 谐音兜底。
+行 航 | ([0-9一二两三四五六七八九十百千万亿]+\s*)(行)(?![人们])
+长 掌 | ((?:会|能|要|想|快|就|开始|逐步|逐渐|已|已经|成)(?:长大)?)(长)(?=(?:大|成|出|得|为))
+长 常 | ((?:很|太|真|好|这么|那么|个子|头发|辫子|裙子|身高|身量|长度|路)(?:很)?)(长)(?!大|期|江|城|安|处|官)
+重申 chong2 shen1
+重庆 chong2 qing4
+银行 yin2 hang2
+长安 chang2 an1
+长大 zhang3 da4
+行李 xing2 li3
+重新 chong2 xin1
+重要 zhong4 yao4
+家族 jia1 zu2
+模样 mu2 yang4
+招呼 zhao1 hu5
+重量 zhong4 liang4
+教育 jiao4 yu4
+快乐 kuai4 le4
+朋友 peng2 you5
+时间 shi2 jian1
+知道 zhi1 dao4
+因为 yin1 wei4
+所以 suo3 yi3
+可以 ke3 yi3
+什么 shen2 me5
+怎么 zen3 me5
+这样 zhe4 yang4
+那样 na4 yang4
+我们 wo3 men5
+你们 ni3 men5
+他们 ta1 men5
+自己 zi4 ji3
+什么时候 shen2 me5 shi2 hou5
+时候 shi2 hou5
+
+# —— 绕口令词条（12-24 李浩考题：一行行行行行 极限演示）——
+# 规则层会把"数字后的行"改成航，词条按变体双写保证命中
+一航行行行行 yi1 hang2 hang2 hang2 hang2 hang2
+一行行行行行 yi1 hang2 hang2 hang2 hang2 hang2
+干一航 gan1 yi1 hang2
+干一行 gan1 yi1 hang2
+爱一航 ai4 yi1 hang2
+爱一行 ai4 yi1 hang2
+你行我也行 ni3 xing2 wo3 ye3 xing2
+行行 hang2 hang2
+行行行 hang2 hang2 hang2
+行行行行 hang2 hang2 hang2 hang2
+
+# —— lead 语录级歧义词条（12:47 考题：日志行读 háng）——
+# 真歧义词（这样行不行 xíng vs 这条日志行 háng）宽正则难写干净，
+# 用窄短语词条硬编码最安全。同类维护姿势：把整句或长短语作词条。
+不会有这行 bu4 hui4 zhe4 hang2
+这句不会有这行 zhe4 ju4 bu4 hui4 zhe4 hang2
+
+# —— lead 语录级歧义第二案（12:49：也行，就把这行改好就行——三层混排）——
+# 也行(xíng) 这行(háng=日志) 就行(xíng)。整句词条+分短语双保险：
+# 整句零歧义最稳；「就把这行改好」覆盖变体尾巴；「也行/就行」短词条全局无害
+# （默认读音本来就是 xíng，词条只是钉死防模型歧义）。
+也行，就把这行改好就行 ye3 xing2, jiu4 zhe4 hang2 gai3 hao3 jiu4 xing2
+也行就把这行改好就行 ye3 xing2 jiu4 zhe4 hang2 gai3 hao3 jiu4 xing2
+就把这行改好 jiu4 zhe4 hang2 gai3 hao3
+也行 ye3 xing2
+就行 jiu4 xing2
+
+# —— 李浩语料规则（13:00 定）：「这行」默认 háng ——
+# xíng 仅出现在「这也行」（「也行」词条覆盖）/「这不行」（无"这行"子串，
+# 自然不受影响）。「这样行不行」无连续"这行"子串，maximal 分词零冲突。
+# 长词条（不会有这行/也行就把这行改好就行）优先于本短词条。
+这行 zhe4 hang2
+
+# —— 李浩语料规则补充（13:02）：「能行」néng xíng——同「也行」解法，
+# 无 háng 用法全局生效，覆盖这能行/哪能行/不能行全家族。
+能行 neng2 xing2
+# —— 单字条目维护（13:05 尸检教训）——
+# 发现打包词典坏条目（如「行」单字读音异常）→ 直接修
+# /sdcard/1/dsh/models/tts/matcha-icefall-zh-en/lexicon.txt（对照官方 tar
+# 原文抄标准格式）+报 git；本文件只管词组/规则，单字以 lexicon 原生条目为准。
+
+# —— 长 字家族补缺（13:21 体检发现：单字「长」zhang3 被历史残渣顶掉已补回；
+# 长高/多长/先长后短 官方词表缺失补齐。生长/长短/长长 官方已带 cháng 系读音）——
+长高 zhang3 gao1
+多长 duo1 chang2
+先长后短 xian1 zhang3 hou4 duan3
+
+# —— 重 系技术语料（14:05 李浩 14:04 抓「重试」误读后批量补）——
+# voicepipe/技术语境最高频区，全部 chóng（chong2）
+重试 chong2 shi4
+重启 chong2 qi3
+重装 chong2 zhuang1
+重跑 chong2 pao3
+重建 chong2 jian4
+重发 chong2 fa1
+重传 chong2 chuan2
+重连 chong2 lian2
+重放 chong2 fang4
+重开 chong2 kai1

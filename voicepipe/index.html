@@ -516,6 +516,28 @@ async function doDeliver(item, text, speaker) {
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    if (j.queued) {
+      // PC 零 token 交接：文本已入内存待投队列，已鉴权 GUI 同源直投当前会话
+      setTag(item, "wait", "已转交 GUI 投递");
+      setState2("已转交 GUI 投递 ✓ " + text.slice(0, 16), "ok");
+      const qid = j.id;
+      let tries = 0;
+      const poll = async () => {
+        if (++tries > 30) return; // 最多 ~15s，GUI 未在线不永久挂起
+        const res = await fetch("/deliver/result?id=" + encodeURIComponent(qid)).catch(() => null);
+        const rj = res && await res.json().catch(() => null);
+        if (rj && rj.result) {
+          const ok = rj.result.ok;
+          setTag(item, ok ? "ok" : "err", ok ? "GUI 已投递 ✓" : ("GUI 投递失败: " + rj.result.error));
+          setState2(ok ? "GUI 已投递 ✓ " + text.slice(0, 16) : ("GUI 投递失败: " + rj.result.error),
+                    ok ? "ok" : "err");
+          return;
+        }
+        setTimeout(poll, 500);
+      };
+      setTimeout(poll, 500);
+      return;
+    }
     setTag(item, "ok", "已投递 ✓");
     setState2("已投递 ✓ " + text.slice(0, 16), "ok");
   } catch (e) {

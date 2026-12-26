@@ -30,19 +30,20 @@ import time
 import urllib.request
 import urllib.error
 
-# 2026-12-24 开箱化：引擎端口与 token 配置不再写死本机绝对路径——
-#   端口提示链：VF_ENGINE_BASE env > DSH_WEB_URL（引擎 spawn 子进程自带，
-#   实测 3092 形态）> cfg 文件自身 port；TOKEN_CFG 文件按端口提示匹配挑
-#   （多引擎共存的机器上选对正主，绝不把 3092 会话的语音错投 3090），
-#   无匹配回退首个存在的文件；VF_TOKEN_CFG env 仍最高优先。
-_TOKEN_CFG_CANDIDATES = [
+# 2026-12-26 PC 适配：引擎端口/token 不再写死 Android 路径，PC 上 /sdcard/...
+# 不存在时 import 期绝不崩。端口提示链：VF_ENGINE_BASE > DSH_WEB_URL（引擎 spawn
+# 子进程自带，PC 每次重启端口会变）> cfg 自身 port；token 文件优先 VF_TOKEN_CFG >
+# 按端口提示匹配的 runtime-url.json > Android 两路径。
+_ANDROID_TOKEN_CFGS = [
     "/sdcard/1/dsh/runtime-url.json",
     "/sdcard/1/dsh/runtime-url-selftest.json",  # 3092 = 自测引擎（本机 dev 正位）
 ]
-ENGINE_BASE = os.environ.get("VF_ENGINE_BASE") or "http://127.0.0.1:3092"
-TOKEN_CFG = os.environ.get("VF_TOKEN_CFG") or next(
-    (c for c in _TOKEN_CFG_CANDIDATES if os.path.isfile(c)), _TOKEN_CFG_CANDIDATES[-1])
-CHAIR_CWD = os.environ.get("VF_CHAIR_CWD") or "/sdcard/1/dsh"
+_PC_TOKEN_CFGS = [
+    os.path.join(os.path.expanduser("~"), ".dsh", "runtime-url.json"),
+    os.path.join(os.path.expanduser("~"), ".dsh-launch", "runtime-url.json"),
+]
+_TO_TOKEN_CFG_CANDIDATES = _ANDROID_TOKEN_CFGS + _PC_TOKEN_CFGS
+_IS_PC = os.name == "nt" or not os.path.isdir("/sdcard")
 
 
 def _port_hint():
@@ -51,6 +52,83 @@ def _port_hint():
     m = _re.search(r":(\d+)(?:/|$)", u)
     return int(m.group(1)) if m else None
 
+
+def _cfg_files():
+    """按当前平台排候选顺序：PC 优先 ~/.dsh/runtime-url.json，Android 优先 /sdcard。"""
+    if _IS_PC:
+        return _PC_TOKEN_CFGS + _ANDROID_TOKEN_CFGS
+    return _ANDROID_TOKEN_CFGS + _PC_TOKEN_CFGS
+
+
+def _read_cfg_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    token = cfg.get("token")
+    if not token and "token=" in (cfg.get("url") or ""):
+        token = cfg["url"].split("token=", 1)[1].split("&", 1)[0]
+    return cfg, token
+
+
+def _cfg(engine_origin=""):
+    """返回 (base, token, cfg_port)；按 engine_origin / env 提示端口现选，不冻结 Android 3092。"""
+    import re as _re
+    hint = _port_hint()
+    explicit = ""
+    m = _re.match(r"^https?://(?:127\.0\.0\.1|localhost):(\d+)$",
+                  str(engine_origin or "").strip().rstrip("/"))
+    if m:
+        hint = int(m.group(1))
+        explicit = "http://127.0.0.1:%d" % hint
+    env_base = os.environ.get("VF_ENGINE_BASE")
+    m2 = _re.match(r"^https?://(?:127\.0\.0\.1|localhost):(\d+)$",
+                   str(env_base or "").strip().rstrip("/"))
+    if m2 and not explicit:
+        hint = int(m2.group(1))
+        explicit = "http://127.0.0.1:%d" % hint
+    cfg_file = os.environ.get("VF_TOKEN_CFG")
+    cands = [c for c in _cfg_files() if os.path.isfile(c)]
+    chosen = None
+    if cfg_file and os.path.isfile(cfg_file):
+        chosen = cfg_file
+    elif cands:
+        match = None
+        if hint:
+            for c in cands:
+                cfg, _tok = _read_cfg_file(c)
+                if cfg and int(cfg.get("port") or 0) == hint:
+                    match = c
+                    break
+        chosen = match or cands[0]
+    cfg, token = _read_cfg_file(chosen) if chosen else (None, None)
+    port = int(cfg.get("port") or 0) if cfg else 0
+    if explicit:
+        base = explicit
+    elif port and (not hint or port == hint):
+        base = "http://127.0.0.1:%d" % port
+    elif _IS_PC:
+        base = os.environ.get("DSH_WEB_URL") or "http://127.0.0.1:%d" % (hint or 3092)
+    else:
+        base = "http://127.0.0.1:%d" % (hint or 3092)
+    return base.rstrip("/"), token, port
+
+
+def _engine_for(engine_origin=""):
+    base, token, _port = _cfg(engine_origin)
+    return base, token
+
+
+ENGINE_BASE, TOKEN, _INIT_PORT = _cfg()
+ORIGIN = ENGINE_BASE
+TOKEN_CFG = os.environ.get("VF_TOKEN_CFG") or next(
+    (c for c in _cfg_files() if os.path.isfile(c)), _cfg_files()[0])
+# PC 端当前会话工作区：优先 env，其次 GUI 经 /models/session-cwd 上报值（由
+# asr_server 注入）；Android 仍用 /sdcard/1/dsh。
+CHAIR_CWD = os.environ.get("VF_CHAIR_CWD") or (
+    "G:\阿依娅伊" if _IS_PC else "/sdcard/1/dsh")
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # 302/303 原样返回，由调用方读 Set-Cookie
@@ -58,36 +136,6 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)  # 绝不自动跟随 302（跟随=GET remote.mux=401 假象）
 COOKIES = {}
 _rpc_n = [0]
-
-
-def _cfg():
-    # 端口提示链：env VF_ENGINE_BASE / DSH_WEB_URL（引擎 spawn 子进程自带）优先，
-    # 据此挑 port 匹配的 cfg 文件（多引擎共存选对正主）；env VF_TOKEN_CFG 直接指定
-    # 文件时不匹配照用（显式指定=信任）。
-    hint = _port_hint()
-    cfg_file = os.environ.get("VF_TOKEN_CFG")
-    if not cfg_file:
-        cands = [c for c in _TOKEN_CFG_CANDIDATES if os.path.isfile(c)]
-        if cands:
-            match = None
-            for c in cands:
-                try:
-                    if int(json.load(open(c, encoding="utf-8")).get("port") or 0) == hint:
-                        match = c
-                        break
-                except (OSError, ValueError):
-                    continue
-            cfg_file = match or cands[0]
-        else:
-            cfg_file = _TOKEN_CFG_CANDIDATES[-1]
-    with open(cfg_file, encoding="utf-8") as f:
-        cfg = json.load(f)
-    token = cfg.get("token")
-    if not token and "token=" in (cfg.get("url") or ""):
-        token = cfg["url"].split("token=", 1)[1].split("&", 1)[0]
-    port = cfg.get("port")
-    base = ENGINE_BASE if port == 3092 else "http://127.0.0.1:%s" % port
-    return base, token
 
 
 def _capture(headers):
@@ -101,10 +149,12 @@ def _capture(headers):
         pass
 
 
-def _http(method, path, body=None, timeout=30):
-    req = urllib.request.Request(ORIGIN + path, method=method)
+def _http(method, path, body=None, timeout=30, base=None):
+    origin = (base or ORIGIN).rstrip("/")
+    host = origin.split("://", 1)[-1]  # 动态 Host 头：PC 端口不固定，不能写死 3092
+    req = urllib.request.Request(origin + path, method=method)
     req.add_header("Content-Type", "application/json")
-    req.add_header("Host", "127.0.0.1:3092")
+    req.add_header("Host", host)
     if COOKIES:
         req.add_header("Cookie", "; ".join("%s=%s" % (n, v) for n, v in COOKIES.items()))
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
@@ -119,14 +169,12 @@ def _http(method, path, body=None, timeout=30):
         return e.code, raw
 
 
-
-ORIGIN, TOKEN = _cfg()
-
-
-def connect(tries=2):
+def connect(tries=2, base=None, token=None):
     last = None
+    tok = token if token is not None else TOKEN
     for _ in range(tries):
-        code, _raw = _http("GET", "/connect?token=%s&interactions=none" % TOKEN, timeout=15)
+        code, _raw = _http("GET", "/connect?token=%s&interactions=none" % tok,
+                           timeout=15, base=base)
         if any(n.startswith("dsh-auth") for n in COOKIES):
             return True, code
         last = code
@@ -134,12 +182,13 @@ def connect(tries=2):
     raise RuntimeError("connect 未取得 dsh-auth cookie（HTTP %s）" % last)
 
 
-def api(method, args, timeout=30):
+def api(method, args, timeout=30, base=None):
     _rpc_n[0] += 1
     rpcid = "vf-%s-%d-%d" % (method.replace("/", "-"), int(time.time() * 1000) % 100000000, _rpc_n[0])
     body = {"type": "client-request", "rpcId": rpcid, "method": method, "payload": {"args": args}}
-    code, raw = _http("POST", "/api/" + method, body=body, timeout=timeout)
+    code, raw = _http("POST", "/api/" + method, body=body, timeout=timeout, base=base)
     return code, raw
+
 
 
 def _find_key(obj, key, out):
@@ -165,7 +214,7 @@ def _find_sessions(obj, out):
 
 
 def list_sessions():
-    code, raw = api("session/list", {"_request": {}})
+    code, raw = api("session/list", {"_request": {}}, base=base)
     if code != 200:
         raise RuntimeError("session/list HTTP %d: %s" % (code, raw[:200]))
     cands = []
@@ -213,15 +262,17 @@ def pick_target(rows, session_id=""):
     return pool[0]
 
 
-def deliver_text(text: str, mode: str = "queue", session_id: str = ""):
+def deliver_text(text: str, mode: str = "queue", session_id: str = "",
+                 engine_origin: str = ""):
     """把 text 作为用户消息投进主会话。返回证据 dict。
 
     mode: queue=排队（默认，不打断）；steer=插话模式（打断当前回复，唤醒词命中用）。
     session_id: 显式目标会话 id（2026-12-23 主路：GUI 点麦克风时的当前会话）；
     空=回退挑选（updatedAt 最新，不限预设）。
     """
-    connect()
-    rows = list_sessions()
+    base, token = _engine_for(engine_origin)
+    connect(base=base, token=token)
+    rows = list_sessions(base=base)
     tgt = pick_target(rows, session_id=session_id)
     body = {"request": {
         "sessionId": tgt["id"],
@@ -229,7 +280,7 @@ def deliver_text(text: str, mode: str = "queue", session_id: str = ""):
         "mode": mode,
         "content": [{"type": "text", "text": str(text)}],
     }}
-    code, raw = api("session/prompt", body, timeout=30)
+    code, raw = api("session/prompt", body, timeout=30, base=base)
     accepted = None
     try:
         acc = []
