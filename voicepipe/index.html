@@ -71,12 +71,12 @@
   <div id="stateLine">待机</div>
 </div>
 <div class="row">
-  <label class="tog"><input type="checkbox" id="autoDeliver">转写后自动投进主会话（刷新保留）</label>
+  <button class="btn" id="autoDeliver">自动投送</button>
+  <button class="btn" id="btnGate">专注模式</button>
+  <button class="btn" id="bargeinChk">插话模式</button>
   <button class="btn" id="btnModelDir">模型目录</button>
   <button class="btn" id="btnTest">投测试句</button>
   <button class="btn" id="btnEnroll">声纹管理</button>
-  <button class="btn" id="btnGate">专注模式</button>
-  <label class="tog"><input type="checkbox" id="bargeinChk">插话模式（说完立刻打断当前回复，不等排队）</label>
 </div>
 
 <!-- 模型目录面板（2026-12-23 定案：两级候选=设置目录(自定义)/默认工作区目录(models/)；已装目录不在候选链，只做状态行） -->
@@ -422,7 +422,7 @@ async function transcribe(audioF32, srcRate) {
   updateOrb();
   try {
     const hdrs = {};
-    if ($("bargeinChk") && $("bargeinChk").checked) hdrs["X-Voice-Wake"] = "1";
+    if ($("bargeinChk") && $("bargeinChk").dataset.on === "1") hdrs["X-Voice-Wake"] = "1";
     if (lastTrim && srcRate === 16000) {
       hdrs["X-VAD-Start"] = String(lastTrim.startSec);
       hdrs["X-VAD-End"] = String(lastTrim.endSec);
@@ -482,8 +482,8 @@ async function transcribe(audioF32, srcRate) {
     setState2("出字: " + (text ? text.slice(0, 24) : "（空）"), text ? "ok" : "err");
     if (!text) { setTag(item, "wait", "空结果"); return; }
     // 08:08 加急止血：幻觉污染会话成本高于手敲一次——默认手动确认投递
-    // （autoDeliver 勾选框仍在，勾上=自动；默认不勾等声纹门禁验收后恢复自动）
-    if ($("autoDeliver").checked) { await doDeliver(item, text, meta.dataset.speaker); return; }
+    // （自动投送按钮仍在，开=自动；默认关等声纹门禁验收后恢复自动）
+    if ($("autoDeliver").dataset.on === "1") { await doDeliver(item, text, meta.dataset.speaker); return; }
     setTag(item, "wait", "待确认");
     const btn = document.createElement("button");
     btn.className = "retry"; btn.textContent = "发送";
@@ -1147,8 +1147,20 @@ function stop() {
   sub.textContent = "已暂停";
 }
 
-$("autoDeliver").addEventListener("change", (e) => {
-  const s = loadSettings(); s.autoDeliver = e.target.checked; saveSettings(s);
+// 三开关统一样式（.btn 双态，配色与 #btnGate 同口径；真源/行为不变）
+function renderToggleButton(id, on) {
+  const b = $(id);
+  if (!b) return;
+  b.dataset.on = on ? "1" : "0";
+  b.style.borderColor = on ? "#3fa66a" : "#8fa1b3";
+  b.style.color = on ? "#6fd39a" : "#a9b9c9";
+}
+$("autoDeliver").addEventListener("click", () => {
+  const s = loadSettings(); const on = !s.autoDeliver;
+  s.autoDeliver = on; saveSettings(s); renderToggleButton("autoDeliver", on);
+});
+$("bargeinChk").addEventListener("click", () => {
+  renderToggleButton("bargeinChk", $("bargeinChk").dataset.on !== "1");
 });
 orb.addEventListener("click", () => { running ? stop() : start(); });
 $("btnTest").addEventListener("click", async () => {
@@ -1670,7 +1682,8 @@ $("btnGate").addEventListener("click", async () => {
   // 09:58 设置恢复：autoDeliver/阈值显示/免提意图
   try {
     const s = loadSettings();
-    $("autoDeliver").checked = !!s.autoDeliver;
+    $("autoDeliver").dataset.on = s.autoDeliver ? "1" : "0";
+    renderToggleButton("autoDeliver", !!s.autoDeliver);
     // 服务端是权威：门禁/阈值以 /speaker/state 为准，本地只做 UI 默认
     const st2 = await (await fetch("/speaker/state")).json();
     mThr.textContent = mThr.textContent.replace(/ · 门禁[^ ]*/, "");
