@@ -28,6 +28,13 @@ const libUrl = (file) => pathToFileURL(join(HERE, '..', 'lib', file)).href
 // whoami-local.test.mjs 的子进程口径同源。
 const CONTROLLED = ['DSH_WEB_URL', 'DSH_INSTALL_DIR']
 for (const key of CONTROLLED) delete process.env[key]
+// 1.36.1 补 Windows 实测探测（host cmdline + netstat/curl 401，优先级高于名牌）。
+// 本文件是沙盘测试：显式阻断真机探测，让沙盘名牌/不可得断言不被本机实际端口顶掉。
+const NO_WIN_PROBE = {
+  windowsHost: { text: '', pid: null },
+  portProbeRunner: () => { throw new Error('sandbox: Windows 实测探测已阻断') },
+}
+const sandboxWhoami = (opts = {}) => whoami.buildWhoami({ ...NO_WIN_PROBE, ...opts })
 
 const whoami = await import(libUrl('whoami.js'))
 const { apply: applyMemory, name: memoryName } = await import(libUrl('index.js'))
@@ -65,7 +72,7 @@ const NOW = new Date(2026, 11, 3, 20, 30, 0)
   )
   const r = whoami.readEnginePort(file)
   check('runtime-url 正常：port 取到', r.port === 3090 && r.reason === '', JSON.stringify(r))
-  const b = whoami.buildWhoami({ runtimeUrlPath: file, now: NOW })
+  const b = sandboxWhoami({ runtimeUrlPath: file, now: NOW })
   check('buildWhoami.engine=端口号字符串', b.engine === '3090', b.engine)
   const whole = JSON.stringify(b)
   check('token/url 绝不外带（SECRET 不出现在任何字段）', !whole.includes('SECRET_TOKEN') && !whole.includes('127.0.0.1:3090/?'), 'token 泄漏检查')
@@ -75,7 +82,7 @@ const NOW = new Date(2026, 11, 3, 20, 30, 0)
   mkdirSync(dir, { recursive: true })
   const r = whoami.readEnginePort(join(dir, 'runtime-url.json'))
   check('runtime-url 文件缺：port=null 且带缘由', r.port === null && r.reason.includes('文件不存在'), JSON.stringify(r))
-  const b = whoami.buildWhoami({ runtimeUrlPath: join(dir, 'runtime-url.json'), envVersionPath: '', archivePath: '/nonexistent/x.md', getpropPath: '/nonexistent/getprop', now: NOW })
+  const b = sandboxWhoami({ runtimeUrlPath: join(dir, 'runtime-url.json'), envVersionPath: '', archivePath: '/nonexistent/x.md', getpropPath: '/nonexistent/getprop', now: NOW })
   check('文件缺时 engine="不可得"', b.engine === whoami.UNKNOWN, b.engine)
   check('engine 不可得时 detail 带缘由', b.detail.includes('文件不存在'), b.detail)
 }
@@ -103,7 +110,7 @@ const NOW = new Date(2026, 11, 3, 20, 30, 0)
   check('env-version 路径空：不可得', r2.version === null, JSON.stringify(r2))
   const r3 = whoami.readDshVersion(join(dir, 'nope.json'))
   check('env-version 文件缺：不可得', r3.version === null && r3.reason.length > 0, JSON.stringify(r3))
-  const b = whoami.buildWhoami({ runtimeUrlPath: join(sandboxBase, 'r1', 'runtime-url.json'), envVersionPath: file, getpropPath: '/nonexistent/getprop', archivePath: '/nonexistent/x.md', now: NOW })
+  const b = sandboxWhoami({ runtimeUrlPath: join(sandboxBase, 'r1', 'runtime-url.json'), envVersionPath: file, getpropPath: '/nonexistent/getprop', archivePath: '/nonexistent/x.md', now: NOW })
   check('buildWhoami.dsh=版本串', b.dsh === 'r15-dsh0.2.2-rc.1-node24.22.1', b.dsh)
 }
 
@@ -138,7 +145,7 @@ const NOW = new Date(2026, 11, 3, 20, 30, 0)
 {
   // getprop 不可得（脚本路径不存在）→ PC 分支也没 hostname 注入不了，
   // 但 alias 也没档案 → device 走"不可得"。
-  const b = whoami.buildWhoami({
+  const b = sandboxWhoami({
     runtimeUrlPath: join(sandboxBase, 'r1', 'runtime-url.json'),
     envVersionPath: '',
     archivePath: '/nonexistent/x.md',
@@ -155,13 +162,13 @@ const NOW = new Date(2026, 11, 3, 20, 30, 0)
     check('getprop 不可得：buildWhoami 不抛错、字段齐', typeof b.device === 'string' && b.device.length > 0, b.device)
   }
 }
-checkAndroid('真机链路：device 含 Redmi', whoami.buildWhoami().device.includes('Redmi'), whoami.buildWhoami().device)
-checkAndroid('真机链路：device 含 Android 版本', /Android \d/.test(whoami.buildWhoami().device), whoami.buildWhoami().device)
-checkAndroid('真机链路：marketname 生效（Pro 款坐实动态查询）', whoami.buildWhoami().device.includes('K60 Pro'), whoami.buildWhoami().device)
+checkAndroid('真机链路：device 含 Redmi', sandboxWhoami().device.includes('Redmi'), sandboxWhoami().device)
+checkAndroid('真机链路：device 含 Android 版本', /Android \d/.test(sandboxWhoami().device), sandboxWhoami().device)
+checkAndroid('真机链路：marketname 生效（Pro 款坐实动态查询）', sandboxWhoami().device.includes('K60 Pro'), sandboxWhoami().device)
 
 /* ---------- 5) ts 形状 ---------- */
 {
-  const b = whoami.buildWhoami({ now: NOW, getpropPath: '/nonexistent/getprop', archivePath: '/nonexistent/x.md', runtimeUrlPath: join(sandboxBase, 'r1', 'runtime-url.json') })
+  const b = sandboxWhoami({ now: NOW, getpropPath: '/nonexistent/getprop', archivePath: '/nonexistent/x.md', runtimeUrlPath: join(sandboxBase, 'r1', 'runtime-url.json') })
   check('ts=YYYY-MM-DD HH:mm:ss', b.ts === '2026-12-03 20:30:00', b.ts)
 }
 
@@ -204,3 +211,4 @@ checkAndroid('真机链路：marketname 生效（Pro 款坐实动态查询）', 
 const total = ok ? 'PASS' : 'FAIL'
 console.log(`\nwhoami.test：${total}${skipped > 0 ? `（SKIP ${skipped}）` : ''}`)
 if (!ok) process.exit(1)
+

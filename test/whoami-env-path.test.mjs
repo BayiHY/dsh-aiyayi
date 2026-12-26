@@ -48,7 +48,12 @@ try {
     // 默认值常量不随 env 变（兜底口径保留）
     check('env 注入：默认路径常量仍在', m.RUNTIME_URL_DEFAULT_PATH === DEFAULT_RUNTIME && m.DEVICE_ARCHIVE_DEFAULT_PATH === DEFAULT_ARCHIVE, '')
     // 默认值流进 buildWhoami：engine 读的是注入路径的 port（webUrl/cmdline 显式空）
-    const b = await m.buildWhoami({ webUrl: '', cmdlineRaw: '' })
+    // 1.36.1 补 Windows 实测探测：显式阻断真机探测，让名牌路径注入用例恢复原语义。
+    const b = await m.buildWhoami({
+      webUrl: '', cmdlineRaw: '',
+      windowsHost: { text: '', pid: null },
+      portProbeRunner: () => { throw new Error('sandbox: Windows 实测探测已阻断') },
+    })
     check('env 注入：buildWhoami 默认路径吃到注入值（engine=4321）', b.engine === '4321', JSON.stringify({ engine: b.engine }))
     const a = m.readAlias(m.DEVICE_ARCHIVE_PATH, { port: 4321 })
     check('env 注入：readAlias 走注入档案', a.alias === '手机', JSON.stringify(a))
