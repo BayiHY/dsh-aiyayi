@@ -71,12 +71,12 @@
   <div id="stateLine">待机</div>
 </div>
 <div class="row">
+  <button class="btn" id="btnModelDir">模型目录</button>
+  <button class="btn" id="btnEnroll">声纹管理</button>
+  <button class="btn" id="btnTest">投测试句</button>
   <button class="btn" id="autoDeliver">自动投送</button>
   <button class="btn" id="btnGate">专注模式</button>
   <button class="btn" id="bargeinChk">插话模式</button>
-  <button class="btn" id="btnModelDir">模型目录</button>
-  <button class="btn" id="btnTest">投测试句</button>
-  <button class="btn" id="btnEnroll">声纹管理</button>
 </div>
 
 <!-- 模型目录面板（2026-12-23 定案：两级候选=设置目录(自定义)/默认工作区目录(models/)；已装目录不在候选链，只做状态行） -->
@@ -878,10 +878,9 @@ async function mdSwitch(dir) {
   }
 }
 $("btnModelDir").addEventListener("click", async () => {
-  $("modelDirPage").style.display = "block";
-  await mdRefresh();
+  if (toggleSubPage("models")) await mdRefresh();
 });
-$("mdClose").addEventListener("click", () => { $("modelDirPage").style.display = "none"; });
+$("mdClose").addEventListener("click", closeSubPages);
 $("mdUseCustom").addEventListener("click", () => {
   const dir = ($("mdCustom").value || "").trim();
   if (!dir) { mdShow("先填目录绝对路径", true); return; }
@@ -1147,13 +1146,33 @@ function stop() {
   sub.textContent = "已暂停";
 }
 
-// 三开关统一样式（.btn 双态，配色与 #btnGate 同口径；真源/行为不变）
+// 展开态激活配色同 .btn 开态（与 #btnGate 的绿系一致，不引入新样式家族）
 function renderToggleButton(id, on) {
   const b = $(id);
   if (!b) return;
   b.dataset.on = on ? "1" : "0";
   b.style.borderColor = on ? "#3fa66a" : "#8fa1b3";
   b.style.color = on ? "#6fd39a" : "#a9b9c9";
+}
+// 子面板互斥展开/收起：点同一按钮再点收起，点另一个自动收起前者；
+// 复用 renderToggleButton 的绿系激活配色；子面板「返回语音」共用翻回逻辑。
+function closeSubPages() {
+  $("modelDirPage").style.display = "none";
+  $("speakerPage").style.display = "none";
+  document.getElementById("log").style.display = "";
+  renderToggleButton("btnModelDir", false);
+  renderToggleButton("btnEnroll", false);
+}
+function toggleSubPage(kind) {
+  const pageId = kind === "models" ? "modelDirPage" : "speakerPage";
+  const btnId = kind === "models" ? "btnModelDir" : "btnEnroll";
+  const already = $(pageId).style.display === "block";
+  closeSubPages();
+  if (already) return false; // 再点一次=收起
+  $(pageId).style.display = "block";
+  document.getElementById("log").style.display = "none";
+  renderToggleButton(btnId, true);
+  return true;
 }
 $("autoDeliver").addEventListener("click", () => {
   const s = loadSettings(); const on = !s.autoDeliver;
@@ -1208,15 +1227,10 @@ async function enrollOnce(label, speaker) {
   return j.enrolled;
 }
 $("btnEnroll").addEventListener("click", async () => {
-  // 08:42 语义改造：不再直接触发注册录音，进声纹管理页
-  await refreshSpeakerPage();
-  $("speakerPage").style.display = "block";
-  document.getElementById("log").style.display = "none";
+  // 08:42 语义改造：不再直接触发注册录音，进声纹管理页；再点收起（toggle）
+  if (toggleSubPage("speakers")) await refreshSpeakerPage();
 });
-$("spClose").addEventListener("click", () => {
-  $("speakerPage").style.display = "none";
-  document.getElementById("log").style.display = "";
-});
+$("spClose").addEventListener("click", closeSubPages);
 
 async function refreshSpeakerPage() {
   try {
