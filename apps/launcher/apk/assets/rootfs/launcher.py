@@ -6611,6 +6611,59 @@ def _tts_stale_bridge_pids():
     return pids
 
 
+HEAL_PANEL_PORT = 3091  # 常驻面板端口（2026-12-26 实测：panel-port.json 旧快照 3081 已过时，现役面板监听 3091，标题「娅伊面板」核验）
+
+
+def _heal_knock_panel(path, probe_fn):
+    """TTS-FIX-1226（2026-12-26）：heal 钩子改"敲门员"——POST 常驻面板拉起端点，
+    由面板常驻 proot 拉服务。判别实验坐实：一次性 proot（--kill-on-exit）spawn 的
+    实例 30-60s 被回收成死循环，常驻面板 /api/asr/start、/api/tts/start 拉起的
+    实例稳定存活。本函数零 spawn、只发 HTTP（钩子侧 /usr/local/bin/python3 缺
+    numpy 的问题自然绕开）。POST 可达=回面板回执（实探未过时带真话）；POST
+    不可达（面板没起/端点缺失/超时）=返回 None，调用方回退原 spawn 链保底。"""
+    url = "http://127.0.0.1:%d%s" % (HEAL_PANEL_PORT, path)
+    rj = None
+    for attempt in (1, 2):
+        try:
+            req = urllib.request.Request(url, data=b"{}", method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                rj = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+            break
+        except Exception as exc:
+            if attempt == 2:
+                print("[aiyayi-launcher] heal 敲门不可达（127.0.0.1:%d%s: %s）——回退 spawn 链"
+                      % (HEAL_PANEL_PORT, path, str(exc)[:120]), flush=True)
+                return None
+            time.sleep(1.0)
+    if not isinstance(rj, dict):
+        rj = {"ok": False, "state": "down", "message": "面板回执非 dict: %r" % (rj,)}
+    # 实探收口（≤6s）：面板回执 ok 但服务还没热 → 钩子侧再探几秒，不凭回执报成功
+    if not rj.get("ok"):
+        return rj
+    for _ in range(6):
+        try:
+            if probe_fn():
+                return rj
+        except Exception:
+            pass
+        time.sleep(1.0)
+    return dict(rj, ok=False, state="down",
+                message="面板回执 ok 但钩子侧实探未过（%s）" % str(rj.get("message", ""))[:80])
+
+
+def _heal_probe_asr():
+    """heal 钩子侧 8737 实探（敲门员收口用）。"""
+    with urllib.request.urlopen("http://127.0.0.1:%d/health" % ASR_PORT, timeout=3) as _r:
+        return _r.status == 200
+
+
+def _heal_probe_tts():
+    """heal 钩子侧 52123 实探（敲门员收口用）。"""
+    with urllib.request.urlopen(TTS_BRIDGE_HEALTH, timeout=3) as _r:
+        return _r.status == 200
+
+
 def _tts_heal_bridge():
     """案6b：诊断→清 stale→拉→实探 的完整自愈链（--tts-heal 与 /api/tts/start 共用）。
     返回 dict（与 /api/tts/start 回执同形），纪律=实探通过才 ok:true。"""
@@ -7173,7 +7226,12 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--tts-heal":
         # 案6b（新判词版）：诊断→清 stale→拉→实探——实探通过才算成功；
         # 结果打印进 stdout（APP 侧钩子把尾 200 字进 EngineLog，实探证据可溯）。
-        _r = _tts_heal_bridge()
+        # TTS-FIX-1226（2026-12-26）：先敲门常驻面板 /api/tts/start（面板拉的实例
+        # 稳定存活，判别实验坐实）；面板不可达才回退本进程 spawn 链（保底，病根
+        # 场景 30-60s 被回收，但好过彻底没路径）。
+        _r = _heal_knock_panel("/api/tts/start", _heal_probe_tts)
+        if _r is None:
+            _r = _tts_heal_bridge()
         print("[aiyayi-launcher] TTS heal: ok=%s %s" % (_r.get("ok"), _r.get("message")), flush=True)
         if _r.get("out_tail"):
             print("[aiyayi-launcher] TTS heal out_tail: " + _r["out_tail"][-200:], flush=True)
@@ -7194,7 +7252,11 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--asr-heal":
         # 幂等快路径（_asr_alive 命中即 already）或实探拉起，结果落 stdout
         # （APP 侧钩子把尾 800 字进 EngineLog，实探证据可溯）。
-        _r = api_asr_start()
+        # TTS-FIX-1226（2026-12-26）：先敲门常驻面板 /api/asr/start（面板拉的实例
+        # 稳定存活，判别实验坐实）；面板不可达才回退本进程 spawn 链（保底）。
+        _r = _heal_knock_panel("/api/asr/start", _heal_probe_asr)
+        if _r is None:
+            _r = api_asr_start()
         print("[aiyayi-launcher] ASR heal: ok=%s %s" % (_r.get("ok"), _r.get("message")), flush=True)
         if _r.get("out_tail"):
             print("[aiyayi-launcher] ASR heal out_tail: " + _r["out_tail"][-200:], flush=True)
