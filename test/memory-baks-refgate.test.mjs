@@ -89,7 +89,9 @@ seed()
   const viaFull = result.blockedBaks.find((b) => b.name === 'rules.md.bak-20261207-120000')
   const viaShort = result.blockedBaks.find((b) => b.name === 'rules.md.bak-20261207-110000')
   check('120000 命中形态=full（全名）', viaFull?.refs.some((r) => r.via === 'full') === true, JSON.stringify(viaFull))
-  check('110000 命中形态=short（短形连坐；全名行没误归它——只有日记.md:1 一处）', viaShort?.refs.every((r) => r.via === 'short') === true && viaShort.refs.length === 1 && viaShort.refs[0].file === 'memories/日记.md' && viaShort.refs[0].line === 1, JSON.stringify(viaShort))
+  // refs[].file 是相对记忆根的真实路径，Windows 上是 memories\日记.md；归一分隔符做跨平台断言
+  const norm = (p) => String(p ?? '').replace(/\\/g, '/')
+  check('110000 命中形态=short（短形连坐；全名行没误归它——只有日记.md:1 一处）', viaShort?.refs.every((r) => r.via === 'short') === true && viaShort.refs.length === 1 && norm(viaShort.refs[0].file) === 'memories/日记.md' && viaShort.refs[0].line === 1, JSON.stringify(viaShort))
 }
 
 /* ================================================================== *

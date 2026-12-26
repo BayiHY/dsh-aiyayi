@@ -13,7 +13,19 @@ const clientPath = path.join(root, "lib", "client.js");
 
 // ---- 加载插件 factory（浏览器桩） ----
 let captured;
-globalThis.window = { __ModuleLoader__: { load: (m) => { captured = m; } } };
+// client.js factory 顶层现读 localStorage（开关/引擎/端点等），给最小内存桩：
+// 不写这个桩时 factory 在 L2830 getItem 直接 TypeError，24 条用例一条都跑不到。
+const store = new Map();
+globalThis.localStorage = {
+	getItem: (key) => (store.has(String(key)) ? store.get(String(key)) : null),
+	setItem: (key, value) => void store.set(String(key), String(value)),
+	removeItem: (key) => void store.delete(String(key)),
+	clear: () => store.clear(),
+};
+globalThis.window = {
+	__ModuleLoader__: { load: (m) => { captured = m; } },
+	location: { port: "" }, // factory 顶层按端口判 PC/Android
+};
 await import(pathToFileURL(clientPath).href);
 assert.ok(captured?.factory, "client.js 应通过 window.__ModuleLoader__.load 注册 factory");
 

@@ -11,7 +11,7 @@
  *  ④ 日期锚点（YYYYMMDD 数字串当子串）；
  *  ⑤ 无命中（零候选+口径提示句）。
  * 附加钉：limit 夹取、path 子目录限定与穿越拒绝、.md 容错（read-docs 补扩展名）、
- * .bak-* 跳过、输出末尾固定带"精读用 read-docs"口径句。
+ * .bak-* 跳过但文本类文档（无后缀/.txt/.json/.csv 等）纳入、输出末尾固定带"精读用 read-docs"口径句。
  *
  * fixture 全在 %TEMP% 沙盘（AIYAYI_HOME 双定向），真实记忆库零改动。
  */
@@ -55,7 +55,7 @@ apply({
 const organize = tools.get('memory_organize')
 const run = (args) => organize.execute(args)
 
-/* ---------------- fixture：docs/ 树三份文档 + 一份 .bak + 一份非 .md ---------------- */
+/* ---------------- fixture：docs/ 树三份 .md + 一份 .txt + 一份无后缀 + 一份 .bak + 一份二进制 ---------------- */
 writeFileSync(join(root, 'docs', 'manuals', '20261204-台账写法手册.md'), [
   '# 台账写法手册',
   '',
@@ -78,7 +78,9 @@ writeFileSync(join(root, 'docs', 'projects', '分期规划.md'), [
   '',
 ].join('\n'), 'utf8')
 writeFileSync(join(root, 'docs', 'manuals', '旧版台账写法手册.md.bak-20261201'), 'title 线索：台账写法旧版（应被跳过）', 'utf8')
-writeFileSync(join(root, 'docs', 'notes.txt'), '台账写法线索在 txt 里（.md 之外应被跳过）', 'utf8')
+writeFileSync(join(root, 'docs', 'notes.txt'), '台账写法线索在 txt 里（非 .md 文本类，应被纳入）', 'utf8')
+writeFileSync(join(root, 'docs', '20261226-交接台账线索'), '台账写法线索在无后缀文档里（应被纳入）', 'utf8')
+writeFileSync(join(root, 'docs', 'cover.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x74, 0x61, 0x69, 0x64, 0x61, 0x69, 0x20, 0x62, 0x69, 0x6e]))
 
 /* ---------------- 场景①：文件名命中（权重最高） ---------------- */
 {
@@ -148,9 +150,11 @@ writeFileSync(join(root, 'docs', 'notes.txt'), '台账写法线索在 txt 里（
   let emptyQueryRejected = false
   try { await run({ action: 'find-docs', query: '   ' }) } catch { emptyQueryRejected = true }
   check('附加：空 query 被拒（带修法提示）', emptyQueryRejected)
-  // .bak 与非 .md 不进候选
+  // .bak-* 与二进制跳过；非 .md 文本类（.txt / 无后缀）纳入候选
   const r3 = await run({ action: 'find-docs', query: '台账' })
-  check('附加：.bak-* 与非 .md 不进候选', !r3.candidates.some((item) => item.path.includes('.bak-') || item.path.endsWith('.txt')), JSON.stringify(r3.candidates?.map((c) => c.path)))
+  check('附加：.bak-* 与二进制不进候选', !r3.candidates.some((item) => item.path.includes('.bak-') || item.path.endsWith('.png')), JSON.stringify(r3.candidates?.map((c) => c.path)))
+  check('附加：.txt 文本类纳入候选', r3.candidates.some((item) => item.path === 'docs/notes.txt'), JSON.stringify(r3.candidates?.map((c) => c.path)))
+  check('附加：无后缀文本类纳入候选', r3.candidates.some((item) => item.path === 'docs/20261226-交接台账线索'), JSON.stringify(r3.candidates?.map((c) => c.path)))
 }
 
 /* ---------------- read-docs .md 容错（同批修法） ---------------- */
