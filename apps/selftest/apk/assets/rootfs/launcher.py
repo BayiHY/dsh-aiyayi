@@ -7073,9 +7073,35 @@ def _tts_bridge_bootstrap():
 # ======================================================================
 
 ASR_PORT = 8737
-ASR_SCRIPT = "/sdcard/1/dsh/src/voice-freehands/asr_server.py"
-ASR_CWD = "/sdcard/1/dsh/src/voice-freehands"
-ASR_OUT = "/sdcard/1/dsh/src/voice-freehands/server.stdout"   # 既有日志文件，追加不覆盖
+# 2026-12-27 voicepipe 正本归位 dsh-aiyayi 仓（李浩定案）：拉起路径同款优先级——
+# env AIYAYI_ASR_SERVER > dsh-aiyayi 仓内/包内 voicepipe/asr_server.py >
+# 独立仓 src/voicepipe（旧正本，已冻结为发布衍生，路径保留兜底）。
+# 与 lib/voice-ensure.js locateVoiceServer() 同链；旧名 voice-freehands 路径退役。
+# 解析在 import 期执行一次，结果仍是绝对路径常量，下游零改动。
+def _resolve_asr_script():
+    _env = os.environ.get("AIYAYI_ASR_SERVER", "")
+    if _env and os.path.isfile(_env):
+        return _env
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _dir = _here
+    for _ in range(8):
+        if os.path.basename(_dir) == "dsh-aiyayi":
+            _p = os.path.join(_dir, "voicepipe", "asr_server.py")
+            if os.path.isfile(_p):
+                return _p
+        _up = os.path.dirname(_dir)
+        if _up == _dir:
+            break
+        _dir = _up
+    for _p in ("/sdcard/1/dsh/src/dsh-aiyayi/voicepipe/asr_server.py",
+               "/sdcard/1/dsh/src/voicepipe/asr_server.py"):
+        if os.path.isfile(_p):
+            return _p
+    return "/sdcard/1/dsh/src/dsh-aiyayi/voicepipe/asr_server.py"
+
+ASR_SCRIPT = _resolve_asr_script()
+ASR_CWD = os.path.dirname(ASR_SCRIPT)
+ASR_OUT = os.path.join(ASR_CWD, "server.stdout")   # 既有日志文件，追加不覆盖
 ASR_HEAL_SENTINEL = "/tmp/.ay-asr-heal-last"
 
 
