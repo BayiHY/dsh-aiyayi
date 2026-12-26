@@ -5,6 +5,9 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.36.1（2026-12-26）
+- **修复：engine_whoami PC 引擎端口甄别**——host PID 过滤监听端口为空时（CIM 取到的进程未必是监听进程）回退全机 LISTENING 端口；netstat 解析改为"行含 LISTENING + 行尾数字 PID"不硬依赖列序（中文系统表头兼容）；401 响应体按 GUI 特征串（「Connect to this Host」）区分 GUI 与 API 端口，GUI 唯一时优先给值、多候选不猜如实列集。升级后重启引擎生效（lib 静态注册）。
+
 ## 1.36.0（2026-12-26）
 - **新增：工具箱 lazy（按需检索）模式**——清单工具一多时每轮固定吃大量工具面 token，新配置 `lazyMode: true`（cordis.patch.yml 的 toolkit 条目 config）把清单条目**不展开注册**，工具面只挂 `toolbox_search`（关键词分词/正则/精确名/类目四模式互斥检索，查无结果必给最近似候选+类目导航）与 `toolbox_call`（按 name 调度，参数在调度器层按用法校验、失败回用法原文）两个元工具，随用随查、查到即用。清单热改按 mtime 自动重读（零 reload）；清单损坏报条目名+行号+原因不静默；正则求值放 worker 线程 2 秒硬超时（灾难性回溯不堵主线程）；capabilities/requires enforce 与 sync/async 分流沿用 expanded 同一套。默认（不配置）expanded 行为零变化。升级后重启引擎生效（cordis.patch.yml 静态注册）。
 - **修复：engine_whoami PC 侧门牌号不可得**——PC 引擎探测链三处断点补全：host 进程 cmdline 探测（PowerShell CIM，dsh-desktop-host 特征）剥引擎根与 --port；engine 候选链插 Windows 层（host cmdline --port → netstat 监听端口 401 甄别——唯一候选才给值、多候选不猜并如实列候选）；dsh 候选链插引擎 asar 包与插件装位两层兜底（近似口径如实标注）；记忆设备档案默认路径 win32 动态推导（AIYAYI_ARCHIVE_PATH → ~/.dsh/aiyayi/location.json 指路 → 本机默认记忆根），不再默认 Android 路径。

@@ -70,16 +70,25 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
 
   // 多候选不猜：模拟探测返回多个 401 候选（用 pid=null 走不到 netstat，直接用注入路径测——
   // 这里用真实探测器注入桩：windowsHost 给真实样例 + pid=null，probe 空 → reason 报"未发现"）
-  const none = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: null } })
-  check('③ engine：cmdline 无 --port 且 pid 不可得 → 不猜，port=null',
-    none.port === null && none.from === 'none' && none.reason.includes('Windows 探测'), JSON.stringify(none))
+  // 空集兜底：注入全机无 LISTENING 的 netstat，避免真跑本机端口
+  const blankRunner = (cmd) => {
+    if (cmd === 'netstat') return '活动连接\r\n  协议 本地地址 外部地址 状态 PID\r\n'
+    throw new Error('curl should not be called on empty netstat')
+  }
+  const none = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: null }, portProbeRunner: blankRunner })
+  check('③ engine：cmdline 无 --port 且无 LISTENING 端口 → 不猜，port=null',
+    none.port === null && none.from === 'none' && none.reason.includes('Windows 探测未发现 401'), JSON.stringify(none))
 
-  // nameplate 兜底仍在（Windows 探测无果后落名牌链路）
+  // netstat 有端口但 curl 全拒（空 401 集）→ 名牌兜底链路仍在
   const sandbox = mkdtempSync(join(tmpdir(), 'aiyayi-whoami-win-'))
   const plate = join(sandbox, 'runtime-url.json')
   writeFileSync(plate, JSON.stringify({ port: 3093 }), 'utf8')
-  const viaPlate = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: plate, windowsHost: { text: REAL_HOST_CMDLINE, pid: null } })
-  check('③ engine：Windows 探测无果 → 名牌 runtime-url.json 兜底仍在', viaPlate.port === 3093 && viaPlate.from === 'nameplate', JSON.stringify(viaPlate))
+  const noCurlRunner = (cmd) => {
+    if (cmd === 'netstat') return '  TCP    127.0.0.1:63793    0.0.0.0:0    LISTENING    11064\r\n'
+    throw new Error('connect refused')
+  }
+  const viaPlate = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: plate, windowsHost: { text: REAL_HOST_CMDLINE, pid: null }, portProbeRunner: noCurlRunner })
+  check('③ engine：Windows 探测无 401 命中 → 名牌 runtime-url.json 兜底仍在', viaPlate.port === 3093 && viaPlate.from === 'nameplate', JSON.stringify(viaPlate))
   rmSync(sandbox, { recursive: true, force: true })
 }
 
@@ -118,6 +127,114 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
   rmSync(sandbox, { recursive: true, force: true })
 }
 
+/* ⑦ probe 真打（2026-12-26 whoami-check 插单）：真实 netstat 样例 + curl 桩——
+ *    堵"probe 真实路径从未被单测执行"的盲区。样例=本机 2026-12-26 实测 netstat 形态
+ *    （含中文表头行、IPv6 行、多进程）；curl 桩按端口模拟 GUI 401（12.9KB HTML 含
+ *    「Connect to this Host」）/API 401（107B JSON）/404/拒连。 */
+{
+  const NETSTAT_SAMPLE = [
+    '',
+    '活动连接',
+    '',
+    '  协议  本地地址          外部地址        状态           PID',
+    '  TCP    127.0.0.1:63793    0.0.0.0:0              LISTENING       11064',
+    '  TCP    127.0.0.1:63794    0.0.0.0:0              LISTENING       11064',
+    '  TCP    127.0.0.1:63795    0.0.0.0:0              LISTENING       11064',
+    '  TCP    127.0.0.1:8327     0.0.0.0:0              LISTENING       11064',
+    '  TCP    192.168.0.108:139  0.0.0.0:0              LISTENING       4',
+    '  TCP    [::]:445           [::]:0                 LISTENING       4',
+    '  UDP    127.0.0.1:5353     *:*',
+    '',
+  ].join('\r\n')
+  const GUI_BODY = '<!doctype html><html><body>' + 'x'.repeat(600) + 'Connect to this Host</body></html>'
+  const API_BODY = '{"error":{"message":"missing or invalid Authorization bearer","type":"unauthorized"}}'
+  const CURL_STUB = {
+    63793: `${GUI_BODY}\n401`,
+    63794: `${API_BODY}\n401`,
+    63795: `${API_BODY}\n401`,
+    8327: 'not found\n404',
+  }
+  const fakeRunner = (cmd, args) => {
+    if (cmd === 'netstat') return NETSTAT_SAMPLE
+    if (cmd === 'curl.exe') {
+      const url = args.find((a) => a.startsWith('http://'))
+      const port = Number(url.match(/:(\d+)\//)[1])
+      const row = CURL_STUB[port]
+      if (!row) throw new Error('connect refused')
+      return row
+    }
+    throw new Error(`unexpected ${cmd}`)
+  }
+
+  // a. host PID 过滤空集（99999 不在表）→ 全机兜底 → GUI 唯一甄别
+  const probe = wm.readWindowsEnginePortProbe(99999, { runner: fakeRunner })
+  check('⑦ probe：host PID 无监听 → 空集兜底全机 LISTENING（reason 如实）',
+    probe.reason.includes('回退全机') && probe.ports.includes(63793) && probe.ports.includes(445),
+    JSON.stringify({ ports: probe.ports, reason: probe.reason }))
+  check('⑦ probe：401 分流 GUI/API（特征串判据实测形态）',
+    JSON.stringify(probe.guiHits) === '[63793]' && JSON.stringify(probe.apiHits) === '[63794,63795]' && JSON.stringify(probe.hits) === '[63793,63794,63795]',
+    JSON.stringify({ guiHits: probe.guiHits, apiHits: probe.apiHits, hits: probe.hits }))
+
+  // b. readEnginePortAuto 端到端：GUI 唯一 → windows_probe 给值（GUI 优先）
+  const viaProbe = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner })
+  check('⑦ engine：空集兜底+GUI 唯一 → engine=GUI 端口（GUI 优先于 API 多候选）',
+    viaProbe.port === 63793 && viaProbe.from === 'windows_probe', JSON.stringify(viaProbe))
+
+  // c. GUI 多候选不猜（两个端口都含特征串）
+  const stubTwoGui = { ...CURL_STUB, 63794: `${GUI_BODY}\n401` }
+  const fakeRunner2 = (cmd, args) => {
+    if (cmd === 'netstat') return NETSTAT_SAMPLE
+    if (cmd === 'curl.exe') {
+      const url = args.find((a) => a.startsWith('http://'))
+      const port = Number(url.match(/:(\d+)\//)[1])
+      const row = stubTwoGui[port]
+      if (!row) throw new Error('connect refused')
+      return row
+    }
+    throw new Error(`unexpected ${cmd}`)
+  }
+  const multiGui = wm.readWindowsEnginePortProbe(99999, { runner: fakeRunner2 })
+  const viaMultiGui = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner2 })
+  check('⑦ engine：GUI 多候选 → 不猜如实列集',
+    JSON.stringify(multiGui.guiHits) === '[63793,63794]' && viaMultiGui.port === null && viaMultiGui.reason.includes('GUI 端口候选'),
+    JSON.stringify({ guiHits: multiGui.guiHits, viaMultiGui }))
+
+  // d. 全 API 多候选（无 GUI）→ 401 全集多 → 不猜
+  const stubAllApi = { 63793: `${API_BODY}\n401`, 63794: `${API_BODY}\n401`, 63795: `${API_BODY}\n401`, 8327: 'x\n404' }
+  const fakeRunner3 = (cmd, args) => {
+    if (cmd === 'netstat') return NETSTAT_SAMPLE
+    if (cmd === 'curl.exe') {
+      const url = args.find((a) => a.startsWith('http://'))
+      const port = Number(url.match(/:(\d+)\//)[1])
+      const row = stubAllApi[port]
+      if (!row) throw new Error('connect refused')
+      return row
+    }
+    throw new Error(`unexpected ${cmd}`)
+  }
+  const allApi = wm.readWindowsEnginePortProbe(99999, { runner: fakeRunner3 })
+  const viaAllApi = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner3 })
+  check('⑦ engine：无 GUI 且 API 多候选 → 不猜',
+    allApi.guiHits.length === 0 && allApi.apiHits.length === 3 && viaAllApi.port === null && viaAllApi.reason.includes('401 伺服端口候选'),
+    JSON.stringify({ apiHits: allApi.apiHits, viaAllApi }))
+
+  // e. 401 全集唯一（无 GUI）→ 给值（原纪律保留）
+  const stubOneApi = { 63793: 'x\n404', 63794: `${API_BODY}\n401`, 63795: 'x\n404', 8327: 'x\n404' }
+  const fakeRunner4 = (cmd, args) => {
+    if (cmd === 'netstat') return NETSTAT_SAMPLE
+    if (cmd === 'curl.exe') {
+      const url = args.find((a) => a.startsWith('http://'))
+      const port = Number(url.match(/:(\d+)\//)[1])
+      const row = stubOneApi[port]
+      if (!row) throw new Error('connect refused')
+      return row
+    }
+    throw new Error(`unexpected ${cmd}`)
+  }
+  const viaOneApi = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner4 })
+  check('⑦ engine：401 全集唯一（无 GUI）→ 保留给值', viaOneApi.port === 63794 && viaOneApi.from === 'windows_probe', JSON.stringify(viaOneApi))
+}
+
 /* ⑥ buildWhoami 端到端（本机真跑；本会话工具子进程有 DSH_WEB_URL → 链①命中） */
 {
   const endToEnd = wm.buildWhoami()
@@ -133,3 +250,5 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
 
 console.log(`\n${ok ? 'ALL PASS' : 'SOME FAILED'}`)
 process.exit(ok ? 0 : 1)
+
+
