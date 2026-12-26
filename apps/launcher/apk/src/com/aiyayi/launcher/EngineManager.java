@@ -2454,7 +2454,18 @@ public final class EngineManager {
                         300_000);
                 EngineLog.append(ctx, "[vc112] tgz 种子下载 exitCode=" + sr.exitCode + " "
                         + "file=" + seedDir + "/" + seedFile + " out=" + tail(sr.output, 300));
-                BootLogFeed.ok("[vc112] tgz 种子就位 " + seedDir + "/" + seedFile);
+                // hotfix（2026-12-25）：旧版只 try/catch 不看 exitCode——npm pack 失败
+                // （rc≠0、文件没下成）也报「种子就位」假 OK。真就位=rc==0 且目标文件存在，
+                // 否则走失败分支（保底件，绝不阻断主安装）。
+                java.io.File seedF = new java.io.File(seedDir, seedFile);
+                if (sr.exitCode == 0 && seedF.isFile() && seedF.length() > 0) {
+                    BootLogFeed.ok("[vc112] tgz 种子就位 " + seedDir + "/" + seedFile);
+                } else {
+                    EngineLog.append(ctx, "[vc112] tgz 种子未就位（exitCode=" + sr.exitCode
+                            + "，fileExists=" + seedF.isFile() + " size=" + seedF.length()
+                            + "）——不阻断主安装，主链 npm install 照常");
+                    BootLogFeed.fail("[vc112] tgz 种子未就位（不阻断主安装，主链 npm install 照常）");
+                }
             } catch (Throwable t) {
                 // 种子是保底，主链照跑；失败只记日志，绝不阻断引擎安装。
                 EngineLog.append(ctx, "[vc112] tgz 种子下载失败（不阻断主安装）：" + t.getMessage());
