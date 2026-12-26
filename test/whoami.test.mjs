@@ -205,6 +205,37 @@ checkAndroid('真机链路：marketname 生效（Pro 款坐实动态查询）', 
   check('engine_whoami output.schema 字段齐', def && ['engine', 'dsh', 'device', 'alias', 'ts', 'detail'].every((k) => def.output?.schema?.properties?.[k]), JSON.stringify(def?.output?.schema?.properties && Object.keys(def.output.schema.properties)))
   // 真跑一次注册体的 execute（真实环境文件，只读）——验证注册链路通。
   checkAndroid('注册体 execute 真跑：engine=3090', (await def.execute()).engine === '3090', JSON.stringify(await def.execute()))
+
+  // 2026-12-26 治本：宿主 ctx.webApp.getAdvertisedUrl() 真源注入（webUrl 快路），
+  // 绕开本体 curl 超时；且每次调用现算，端口随重启变不缓存死值。
+  const injectCalls = []
+  const makeWebCtx = (url) => ({
+    ...makeCtx(),
+    inject(names, fn) {
+      injectCalls.push(names)
+      const scope = {
+        get: (name) => (name === 'webApp' ? { getAdvertisedUrl: () => url() } : undefined),
+        webServer: { getOrigin: () => 'http://127.0.0.1:1' },
+      }
+      fn(scope)
+      return () => {}
+    },
+  })
+  let advertised = 'http://127.0.0.1:58364'
+  const webDefs = []
+  applyMemory(makeWebCtx(() => advertised))
+  const webDef = webDefs.find((d) => d.name === 'engine_whoami')
+  // 上面 makeCtx 闭包共享 toolDefs（同一数组），取最后注册的 engine_whoami
+  const liveDef = toolDefs.filter((d) => d.name === 'engine_whoami').pop()
+  check('webUrl 治本：apply(ctx) 调 ctx.inject 取 connection/webServer',
+    injectCalls.some((names) => names.includes('connection') && names.includes('webServer')), JSON.stringify(injectCalls))
+  const fast1 = await liveDef.execute()
+  check('webUrl 快路：注入 advertised URL 时 engine=58364、from=dsh_web_url（不触发 Windows 探测）',
+    fast1.engine === '58364' && fast1.engineFrom === 'dsh_web_url', JSON.stringify({ engine: fast1.engine, from: fast1.engineFrom, detail: fast1.detail.split('\n')[1] }))
+  advertised = 'http://127.0.0.1:62460' // 模拟重启换端口
+  const fast2 = await liveDef.execute()
+  check('webUrl 快路 lazy：端口随 advertised URL 现算变化（不缓存死值）',
+    fast2.engine === '62460' && fast2.engineFrom === 'dsh_web_url', JSON.stringify({ engine: fast2.engine, from: fast2.engineFrom }))
 }
 
 /* ---------- 收尾 ---------- */
