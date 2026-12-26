@@ -257,3 +257,72 @@
   - silero_vad/ten-vad/3dspeaker_advanced/gtcrn 四件：**本地源=SV-Keyboard 仓 assets 正本**（12-21 实录"assets 有正本另路复制就位"；四件 SHA 与部署件逐字节一致已验）。远端 v5 系字节不匹配（jsdelivr master 2,204,103B ≠ 643,854B），绝不混用。
 - **实现**：asr_server.py DL_SOURCES 表+`_dl_worker`（串行、.part 原子改名、Range 断点续传、字节数校验通过才落位、磁盘空间<需求+500MB 拒绝、防重入）；POST /models/download {dir?}、GET /models/download/progress。前端"模型目录"面板缺件时出"下载缺失件"按钮→轮询进度→全齐自动 /models/apply 重启生效。
 - **冒烟实录**：ten-vad.onnx（332KB 最小件）移走→health 7/8→下载→落位 332,211B、SHA 与原正本一致（718cb7eef47e）→8/8；**断点续传**：造 100KB 半截 .part→下载→续传补齐→SHA 一致；防重入（已齐=ready 不开线程）；history 零污染、.part 零残留。
+
+# ==== 2026-12-25 合并：以下为手机侧远端 main 独有记录（e0d9e51 之前，原样保留）====
+
+## 2026-12-24 21:50 voice-deliver-fix 取证手记（进行中）
+- 仓已改名 voice-freehands→voicepipe（18941b0），简报里旧路径不存在；修复 commit 2bf02f8/4d7b225 不在本仓 log——deliver.py 的 pick_target 显式优先/端口提示链已在盘上代码里（12-24 开箱化注释），mtime 12-21/13:51。
+- 症状一定性：21:19 ASR 服务重启后全部 DELIVER 500 ConnectionRefused；/proc/3629/environ 无 DSH_WEB_URL（本次重启由面板/独立拉起非引擎 spawn）→ deliver._port_hint()=None → _cfg() 回退 cands[0]=runtime-url.json（port 3090）→ ORIGIN 指 3090（未跑）→ refused。12-24 白天 200 因当时进程 env 有提示链。targetSession 显式传递链路本身已工作（DELIVER-TARGET explicit sid 日志在）。
+- 装位：/root/.dsh-launch/profiles/web/node_modules/dsh-aiyayi/lib/client.js SHA=7a9ed8d1e0a7 与 src 一致，含 vfCurrentSessionId/targetSession 修复。
+- 修复方向（待实施）：客户端 /deliver 自带 engineOrigin（body+header），服务端透传 deliver_text 按请求选 base；deliver.py 模块级 ORIGIN/TOKEN 冻结改为按请求解析。
+- 症状二：服务端今晚无同 wav 双转写（每句一次 ASR 200）；嫌疑在客户端，待 CDP 复现。
+- 症状三：client.js 全文无 audio mode 操作；speaker-profile enabled=True 是声纹门禁开（非 Android comm mode）。待 adb dumpsys audio。
+
+## 2026-12-24 22:20 voice-deliver-fix 收口
+- 修复落地：voicepipe 7acc341（deliver._engine_for 按请求 origin 解析 base+token+白名单；asr_server /deliver 收 engineOrigin 透传、/asr 回显、CORS 扩列、包装签名）；dsh-aiyayi 5964718（client.js X-Engine-Origin 双通道+vfDeliveredChunks 幂等闸）。装位=dev-link 同文件。voicepipe 已推 gitcode+gitee 双远端（7acc341 对齐）；dsh-aiyayi 因他线 4 文件在途（CHANGELOG/cordis.patch.yml/package.json/persona测试）只报不卷，本地 commit 待其顺车推送。
+- 服务已重启两轮（restart_server.py，19/19 模型）。探针：真会话全 id accepted:true（session-c7ec855c…058）；假 sid 引擎裁决回传 200 accepted=null（前端 accepted!==true 判据会走落草稿+提示，符合设计）；无 origin 回退态链路通（意外投进闲置会话 session-835bb57d「手机端检索员优化建议」，探针文本自带"可忽略"标记，未清）。
+- 症状三 adb 实证：audio mode=NORMAL（无 IN_COMMUNICATION 残留；setMode 历史全 yealink）；STREAM_MUSIC speaker 音量 40/150 vs VOICE_CALL 10/11；yayiselftest 有一条 16kHz AAudio 轨 state:started（WebView getUserMedia 输出端残留）。录音收尾代码已齐（stop tracks/ctx.close/recGen 代次闸）。
+- 遗留：①voicepipe README.md 尾行"/* 通道验证 1798092918 */"系他线痕迹（21:15 静态一次性），未动未卷；②症状二真凶未精确定位（幂等闸兜底，若复发需 CDP 复现）；③dsh-aiyayi 本地 commit 5964718 未推（等他线）；④32b 版 client.js 是否被 A2 壳消费未证。
+
+## 2026-12-24 22:47 复发续单收口（症状二真凶定位）
+- 李浩 22:24/22:27 两次复发+刷新对照 → CDP attach 不可行（壳无 DEBUGGABLE、无 devtools socket）。
+- server.log 决定性证据：免提段 dur=46.4s/57.8s；服务端 TenVAD 全部恒 speech=0.29s（失真值）；22:27:11/21 两段首尾相接。判读=客户端免提 VAD 断句链失效：①校准期底噪被人声污染→阈值抬太高→说话判静音→永不断句；②无断句→长段膨胀；③退出免提时 stopRec 把残余段整段转写→SenseVoice 对失语境音频幻觉出前句内容→落草稿=「第一句干净、其后重复」。不同 chunks 引用，幂等闸管不到。
+- 修复（dsh-aiyayi 827acfd，vadTick+stopRec 四处）：校准防污染钉地板、说话中 10s 强制断句、静音 7s 冲陈旧段留 5s 预滚、退出免提无在途语音只冲不转。
+- 官方 dsh-experimental-client-ui-voice-input 包读毕：MediaRecorder+rev 校验+单次 insertText，插入路径干净，排除嫌疑。
+- 待真机验证：李浩刷新页面→连说三句各落各的→退出免提不蹦文本。本地 5964718+827acfd 两 commit 未推（push-dsh-src 在推，不抢）。
+
+## 2026-12-24 23:01 三订正——真凶改判：合成 InputEvent 二次消费
+- bundle 判决：下发 bundle rev=cf59456e0e64 四刀特征全在→22:50 复发非缓存问题。服务端每句一次 /asr、history 完整文本无段内重复→22:47"长段幻觉"判读作废。
+- 音频窗无重叠；22:55:28 段系李浩本就说了长句（非重复）。预滚 5s 订正回 0.3s 原口径（温床消除，保留）。
+- 真凶：insertDraft 的 execCommand 成功后手动 dispatchEvent(合成 InputEvent) 被 Lexical/React 二次消费=同文本插两遍。形状吻合"首句不重复其后每句重复"。修复=删手动派发（dsh-aiyayi c076185）。
+- 待真机：刷新→免提连说三句→各落各的。本地 5964718+827acfd+c076185 三 commit 待 push-dsh-src 顺车。
+
+## 2026-12-25 00:48 历史重复样本排查（新单，只取证未动刀）
+- 数据源坐实：「历史样本审阅」读 GET /history → history/ 双池（review 滚动 50 段/24h + candidate 不滚动）；声纹入库走 /speaker/enroll-sid（归档=提向量+wav 移 speaker_refs/<名>/+meta 删）。两池均无防重闸（enroll 直接 append）。
+- 李浩看到的重复=00:40:27/28 与 00:40:35/36 两对【同文异长】段（喂喂喂 2.0s/7.2s、感觉识别 2.2s/7.9s，前后空白=时长差）：双客户端同时开——管理页 silero VAD 免提 + GUI 浮动🎤能量 VAD 免提，同一句话两链各送一次 /asr 各落一条。00:40:38 他把两短段手动归档进声纹池（好数据，判对：短段=silero 干净切）。
+- 修复后验证：00:45 起四段全部单发、dur 1.6-2.0s、无重叠无重复——c076185 生效，"每句重复"已死。
+- 声纹池事实：李浩 9 向量（00:41:47/49 两条新）、黄顺 deny 3 向量；gate=focus 池 max 余弦；新两条互似 0.6784（同批自然高）、对旧向量 0.29-0.45；最近比对 00:46 起 score 0.86（新样本入库后显著上抬，之前 0.67-0.81 贴线）→ 12-22 悬项（阈值 0.45→0.50 回调）数据支撑成立，阈值动作未动（等李浩拍板）。
+- 结构性缺口：①save_history 无防重闸（同文本+音频窗重叠重复入库）；②双客户端无互斥协议（管理页与 GUI 免提同时开=同句双送）。该补闸一并报，未动。
+
+## 2026-12-25 00:52 交流模式"不认人"排查闭环（只取证，未改）
+- 时间线（server.log 逐行）：00:38:16-39:04 五段 403 below_threshold（score 0.5855-0.6505，贴线 thr=0.66）→李浩 00:39:08 关 enabled 转交流模式→00:39:14/26、00:45:05/41 各段过但 speaker=None（交流模式=/asr 不跑门禁、响应无 speaker 字段，客户端 [语音·未知]，设计如此非 bug）→00:41:47/49+00:45:28 三次手动归档入库（9→12 向量）→00:45:32 开/34 关/59 重开→00:46 起三段 pass score 0.8605/0.8618/0.8626（新样本把分数从贴线抬到 0.86，+0.2）。
+- 结论：识别没坏。①旧库对当晚音质的分数 0.59-0.65 贴线 0.66 边缘拒；②交流模式本就不做声纹（speaker 字段缺失=前端未知，语义待李浩定夺要不要交流模式也带身份）；③新样本入库后门禁 0.86 稳过。12-22 悬项数据支撑坐实：新样本+3 后 score 0.86，阈值 0.66→0.55 回调空间已开（threshold 现值 0.66，config 端点可调，动作未做等拍板）。
+- enroll 语义：追加不平均（speaker_gate.enroll 直接 vectors.append）；无去重闸（近重复样本可并存，新两条互似 0.6784 属同批自然值，对旧向量 0.29-0.45 无偏置迹象——focus 池取 max 余弦，多一条好样本只会抬 max）。
+- 结构性缺口两处（未动）：save_history 无防重闸；管理页与 GUI 免提双开无互斥（00:40 双发根因）。
+
+## 2026-12-25 01:06 🎤 分段对齐 silero 实施（8272e66）
+- 量化基线（history wav 能量包络，50ms 窗 thr=0.01）：🎤能量链长段头静音 3.85/4.35/1.85/4.65s、尾 1.3-1.5s；四刀修复后短段头尾≤0.06s；管理页 silero 段头尾 0-0.1s。
+- 实施：懒加载 8737 /vendor/ 全套（≈12MB 首拉）→ AudioNodeVAD 挂既有 ctx → 分段参数照抄管理页 → onSpeechEnd 伪 rec(srcRate=16000) 复用投递链 → stopRec pause 收口 → vadTick 闸不双投 → 失败/哑火双回退能量链（四刀保留）→ vfTrimSilence 挂主链（silero 段零操作、回退链受益）。commit 8272e66，本地待顺车推送。
+- 待真机：李浩刷新→点🎤（首次等 12MB 拉载）→说话→history 新段头尾静音应≈0-0.1s（对齐管理页）+"喂"字头完整。
+
+## 2026-12-25 01:15 回归单闭环：DELIVER 500 = 服务进程内存陈旧代码（非 8272e66 回归）
+- 01:09:56 李浩"测试正常，原版推送" /deliver → 500 refused。取证：假 3090 监听实锤服务进程用 3090 的 token（yRPP2tVc）连 3090——engineOrigin 链没进内存；盘上代码正确（engine_origin 透传在 1883 行），clean-env 子进程 _engine_for 正常返回 3092。
+- 根因定性：23:55 被拉起的 asr_server 实例（pid 25424）import 了陈旧 deliver 行为（sdcard mtime 不可靠 + __pycache__ 判据陷阱高嫌疑），engine_origin 参数没生效。**非 8272e66 回归**——切段与投递链无关，投递链伪 rec 形状本身正确。
+- 处置：restart_server 重启（01:14）→ 探针 200（假会话 accepted=null 裁决回传正常）+ 清 __pycache__ 防复发。
+- 附带 silero 验收数据（01:08-09 三段）：头静音 0/0.05/0.1s、尾 0.3s（四段口径）——头尾已对齐管理页水平（改前头 1.85-4.65s/尾 1.3-1.5s），字头无裁伤（"喂喂喂"完整转出）。silero 接管成功。
+
+## 2026-12-25 01:17 回归边界划定 + 字头专测（终）
+- 边界：不正常窗=01:09:56-01:13:47（进程 25424 陈旧代码窗口，全部 refused）；01:14:49 重启后探针 200；01:15:44 李浩真机"喂喂喂"DELIVER 200 accepted=True targetSession=当前会话 ✓。前后形状一致（同一条链），无"特定段异常路径"——单纯服务进程陈旧窗口，重启即愈。
+- 观察到 thr=0.52（01:09:56 与 01:15:44 两段）——李浩已自行把阈值从 0.66 回调至 0.52（12-22 悬项他自己落了，比 0.50 略保守），score 0.73 过 0.52 稳。
+- 字头专测：01:15:44 段头静音 0.1s、尾 0.3s，"喂喂喂"三连短促字完整转出无裁伤——silero 对齐版验收数据合格（改前头 1.85-4.65s）。
+
+## 2026-12-25 01:40 引擎重启复发单闭环 + 治本加固
+- 现场链：李浩 01:19 重启引擎→ASR 被带走→voice-ensure 懒拉起（15823）→01:31 投递 refused。假 3090 判别复跑实锤：connect(base=3090, token=yRPP[3090 的])——与 23:55 同形状。restart_server 重启即愈（两轮）。
+- 定性：拉起方差异实锤——restart_server（bash 链）拉起=行为正常；voice-ensure（引擎 detached spawn）拉起=旧行为。嫌疑=spawn 继承链/pyc 判据在 sdcard mtime 不可靠下的组合（根因机制未全破，行为差异已两轮坐实）。
+- 治本两刀：①asr_server.py __main__ 启动前 rmtree 自身 __pycache__（强制按盘上源编译，拆 pyc 陈旧风险）②voice-ensure.js spawn 显式注入 env（DSH_WEB_URL 兜底 3092、VF_TOKEN_CFG 清空走端口配对）——不依赖继承链。asr_server py_compile ✓ voice-ensure node --check ✓。
+- 复验：restart_server 重启+清缓存→探针 200（引擎裁决回传）。
+- 结构缺口状态（12-22 记的）：ASR 服务不跟引擎同生命周期（引擎重启带走→GUI 探活懒拉起，拉起链 env/版本不可控）——voice-ensure env 注入已落地，剩余=装机自启检查（壳层启动链挂 asr_server），待排期。
+- 补记（01:41）：voice-ensure env 注入提交（dsh-aiyayi 7aec2bf）首刀误卷他线 package.json，已 soft reset 重做只卷 lib/voice-ensure.js，package.json 恢复未暂存在途态。
+# ==== PC 端 2026-12-25 三方合并补记：TTS 依赖自愈 + eng_g2p 双 API 兼容 ====
+- PC 工作区今日实弹能力并入：asr_server.py（sherpa_onnx/nltk/numpy + NLTK 三件数据自愈、GET/POST /tts/deps、/health.ttsDeps、/tts/ready.deps、模型根工作区解析、download/check/apply/browse 自动建目录与盘符根浏览、TTS_PIECES group:"tts" 子集下载与缺省 group=tts、sha 闸订正、英文四层瀑布 IPA 原音、PC 管理页三项修复）；eng_g2p.py 以 PC 端 ensure_lexicon/NLTK_DATA/deps_status 为主，并存远端 word_to_ipa/warmup/g2p_ready/ARP2IPA 兼容层。
+- 远端手机侧独有能力全量保留：启动自清 __pycache__（e0d9e51）、deliver engineOrigin 按请求 origin 现解析（7acc341）、polyphone.txt + text_norm.py、README 致谢段与改名记录、LOG 手机侧全部排障叙事；vendor 六件与 4 个 PC 侧资源同源无差。

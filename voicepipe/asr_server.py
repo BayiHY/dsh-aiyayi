@@ -463,6 +463,9 @@ def _tts_deps_probe():
                 except LookupError:
                     details[res] = None
                     missing.append(res)
+                except Exception as e:  # noqa: BLE001  坏数据（截断 zip/BadZipFile）=缺失语义，进 missing 触发自愈重下
+                    details[res] = "error:%r" % (e,)
+                    missing.append(res)
         except Exception as e:  # noqa: BLE001
             details["nltk"] = "error:%r" % (e,)
     else:
@@ -527,13 +530,27 @@ def _tts_deps_install_locked():
                 for attempt in range(3):
                     try:
                         with urllib.request.urlopen(req, timeout=60) as resp, open(dest_zip, "wb") as f:
+                            expect_len = resp.headers.get("Content-Length")
                             shutil.copyfileobj(resp, f)
+                        # 完整性闸（2026-12-26 NLTK-FIX）：截断件头部 PK 合法但无 EOCD，
+                        # nltk.data.find 时 BadZipFile 穿透炸合成请求。先验 Content-Length
+                        # 再 testzip，不完整当失败删件重下（上限 3 次，全败走下方 raise）。
+                        if expect_len and os.path.getsize(dest_zip) != int(expect_len):
+                            raise IOError("truncated: got %d bytes, expect %s"
+                                          % (os.path.getsize(dest_zip), expect_len))
                         with zipfile.ZipFile(dest_zip) as zf:
+                            bad = zf.testzip()
+                            if bad is not None:
+                                raise IOError("zip CRC mismatch: %s" % bad)
                             zf.extractall(os.path.dirname(dest_dir))
                         last_e = None
                         break
                     except Exception as e:  # noqa: BLE001
                         last_e = e
+                        try:
+                            os.remove(dest_zip)  # 不完整/坏件立即清走，防残件被 probe 误读
+                        except OSError:
+                            pass
                         log("TTS-DEPS nltk data retry %d/3 %s: %r" % (attempt + 1, res, e))
                         time.sleep(1)
                 if last_e is not None:

@@ -5,7 +5,7 @@
 ## 一句话起服务
 
 ```bash
-cd /sdcard/1/dsh/src/voice-freehands
+cd /sdcard/1/dsh/src/voicepipe
 python3 asr_server.py --port 8737        # 预加载模型约 2s；--no-preload 可冷启动
 # 后台跑：nohup python3 asr_server.py --port 8737 >> server.stdout 2>&1 &
 # 重启（精确杀旧进程，别用 pkill -f 会误杀自己）：python3 restart_server.py
@@ -187,3 +187,19 @@ curl -s -b /tmp/vf.jar -H 'content-type: application/json' \
 4. **deliver token 轮换**：token 源=runtime-url-selftest.json（DSH_HOME 级持久，重启不变）；若失效，重新配对（浏览器开 3092 配对页）后更新该文件 token 字段
 5. **punct 模型**（/sdcard/1/dsh/models/punct/）：SenseVoice 中文自带标点，实测可省；除非要更细标点再接
 6. 能量 VAD 参数真机调优（当前阈值 0.012/噪声底×3，挂起 2.5s）
+
+## 致谢 · 上游项目（Standing on Shoulders）
+
+voicepipe 是把下面这些项目"拧在一起"的胶水与服务层——每一条都附直达链接与它在本工程里贡献了什么，读者可按链接直达原仓复用：
+
+- **[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)**（Apache-2.0）——TTS/ASR 引擎核心：matcha zh-en 声学模型+vocos 声码器的推理运行时、SenseVoice ASR 解码、lexicon 双表（IPA/token-string）加载与 number.fst 规则归一全部靠它。
+- **[matcha-icefall-zh-en](https://modelscope.cn/models/dengcunqin/matcha_tts_zh_en_20251010/summary)**（打包者 dengcunqin，基于 [icefall](https://github.com/k2-fsa/icefall) 训练管线）——本地 TTS 的中英双语声学模型（RTF≈0.07 级），配套 [vocos-16khz vocoder](https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos-16khz-univ.onnx)。
+- **[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)**（阿里 FunAudioLLM）——ASR 转写模型本体（int8 量化版经 [pengzhendong/sherpa-onnx-sense-voice](https://www.modelscope.cn/models/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue) 转封装分发）。
+- **[CAM++ 3dspeaker](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)** + **[TenVAD](https://github.com/Ten-Circle/ten-vad)** / **[Silero VAD](https://github.com/snakers4/silero-vad)** + **[GTCRN denoiser](https://github.com/XiaXiu6211/GTCRN)**（经 [SV-Keyboard](https://github.com/OE-LAW-LA/SV-Keyboard) 仓 assets 分发，Apache-2.0）——声纹门禁的说话人嵌入、双层 VAD 断句与降噪三件套。
+- **[g2p_en](https://github.com/Kyubyong/g2p)**（Apache-2.0）——英文 G2P：CMU 词典+规则把英文词转 ARPAbet，本工程映射成 IPA 后动态注入 lexicon（英文原音路的发动机）。
+- **[NLTK](https://www.nltk.org/)**（Apache-2.0）+ **[CMUdict](http://www.speech.cs.cmu.edu/cgi-bin/cmudict)**——g2p_en 的词典与词性标注底座（NLTK 数据包经镜像分发）。
+- **[NumPy](https://numpy.org/)**（BSD-3）——音频缓冲/重采样/波形处理全链的数值底座。
+- **[espeak-ng-data](https://github.com/espeak-ng/espeak-ng)**（GPL，词典数据随模型 tar 分发）——matcha zh-en 自带的 G2P 数据目录（本工程当前未消费，纯随包）。
+
+License 说明：本仓代码与上述 Apache-2.0/BSD 上游兼容；模型权重各自遵循其训练方发布条款（matcha/SenseVoice/CAM++ 见对应模型卡）。espeak-ng-data 仅随模型包存在、未被运行时消费，不构成本仓分发物。
+- 2026-12-25 三方合并补记：PC 端本地 TTS 依赖自愈（/tts/deps、/health.ttsDeps、/tts/ready.deps）与工作区模型根/目录浏览/盘符根自适应、TTS_PIECES 子集下载（缺省 group=tts，全量须显式 group=all）已并入；eng_g2p.py 同时保留 PC 端 cmudict API 与远端 g2p_en API。

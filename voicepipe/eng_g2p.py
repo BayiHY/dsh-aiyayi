@@ -18,7 +18,8 @@ import re
 import threading
 
 __all__ = ["check_deps", "ensure_lexicon", "prepare", "deps_status", "CMU_PHONEMES",
-           "NLTK_DATA", "lexicon_entries", "ipa_word_set"]
+           "NLTK_DATA", "lexicon_entries", "ipa_word_set",
+           "word_to_ipa", "ARP2IPA", "warmup", "g2p_ready"]
 
 # 手机端正本实际使用的 NLTK 数据（由 asr_server 自愈清单消费）
 NLTK_DATA = (
@@ -51,6 +52,12 @@ TECH_IPA = {
     "http": "e ɪ tʃ t i t i p i", "https": "e ɪ tʃ t i t i p i ɛ s",
     "wifi": "w a ɪ f a ɪ", "ui": "j u a ɪ", "gps": "d ʒ i p i ɛ s",
     "upload": "ʌ p l o ʊ d", "login": "l ɑ ɡ ɪ n",
+    # 2026-12-26 22:54 坐实：rebase 是 cmudict OOV，走谐音兜底被读成"热贝斯"
+    #（r-诶+b-欸+s，server.log TTS-PHON 实录）。第一版给英文 IPA 原音 ɹ i b e ɪ s，
+    # 李浩耳听终审：原音路径机器腔，不如中文谐音"瑞贝斯"韵律自然——23:50 改判走
+    # 中文音素：瑞 rui4 + 贝 bei4 + 斯 si1（照 lexicon 中文字条目既有拼音+调号口径，
+    # 与 polyphone 词组层同格式），与 target 同路径同听感。lexicon 增量触发热重建，即时生效。
+    "rebase": "rui4 bei4 si1",
 }
 
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'\-]*")
@@ -69,6 +76,8 @@ def deps_status():
         try:
             nltk.data.find(res)
         except LookupError:
+            missing.append(res)
+        except Exception:  # noqa: BLE001  坏数据（截断 zip/BadZipFile 等）=缺失语义，进 missing 触发自愈
             missing.append(res)
     return {"ready": not missing, "missing": missing, "nltk": True}
 
@@ -130,7 +139,12 @@ def lexicon_entries(text, valid_tokens=None):
         ipa = _ipa_from_cmu(key, cmu, valid_tokens)
         if not ipa and key in TECH_IPA:
             ipa = TECH_IPA[key]
-            if valid_tokens and any(ch not in valid_tokens for ch in ipa.replace(" ", "")):
+            fields = ipa.split()
+            if fields and all(re.fullmatch(r"[a-z]{1,6}[1-5]", f) for f in fields):
+                pass  # 中文拼音+调号形态（rebase→rui4 bei4 si1，2026-12-26 耳听终审）：
+                      # lexicon 原生格式（同「瑞 rui4」「重申 chong2 shen1」），
+                      # 不经 tokens.txt IPA 单字符校验——数字调号必被误杀。
+            elif valid_tokens and any(ch not in valid_tokens for ch in ipa.replace(" ", "")):
                 ipa = None
         if ipa:
             entries[w] = ipa
@@ -185,3 +199,95 @@ def prepare(text, lexicon_path, tokens_path=None):
     added, missing = ensure_lexicon(text, lexicon_path, tokens_path)
     return {"added": added, "missing": missing,
             "ready": not missing, "injectedTotal": _injected}
+
+
+# ============================================================================
+# 手机端正典兼容层（g2p_en / ARPAbet，2026-12-24 远端 main 能力并存保留）
+# ----------------------------------------------------------------------------
+# 远端 main 的 asr_server.py 走 eng_g2p.word_to_ipa()/warmup()/g2p_ready()/ARP2IPA
+# （g2p_en 惰性加载）；PC 端现役走上面的 ensure_lexicon()/deps_status()/NLTK_DATA
+# （nltk cmudict）。两套 API 同模块并存：g2p_en 不可用时 word_to_ipa 安全返回 None，
+# warmup 异常全吞，PC 路径零影响；任一侧调用都不会 AttributeError。
+# ---------------------------------------------------------------- g2p_en 兼容映射表
+# ARPAbet → tokens.txt 已收录 IPA。双元音拆单元音序列；ˈ 独立 token；
+# ER→ɚ（ɝ 缺失顶替）；重音 1=ˈ（主重音），2/0 不标（模型无次重音训练面证据）。
+ARP2IPA = {
+    "AA": "ɑ", "AE": "æ", "AH": "ə", "AO": "ɔ", "AW": "a ʊ", "AY": "a ɪ",
+    "EH": "ɛ", "ER": "ɚ", "EY": "e ɪ", "IH": "ɪ", "IY": "i",
+    "OW": "o ʊ", "OY": "ɔ ɪ", "UH": "ʊ", "UW": "u",
+    "B": "b", "CH": "tʃ", "D": "d", "DH": "ð", "F": "f", "G": "ɡ", "HH": "h",
+    "JH": "dʒ", "K": "k", "L": "l", "M": "m", "N": "n", "NG": "ŋ", "P": "p",
+    "R": "ɹ", "S": "s", "SH": "ʃ", "T": "t", "TH": "θ", "V": "v",
+    "W": "w", "Y": "j", "Z": "z", "ZH": "ʒ",
+}
+_VALID = re.compile(r"^[A-Z]{1,2}[0-2]?$")
+
+_g2p = None
+_g2p_lock = threading.Lock()
+
+
+def _load_g2p():
+    """惰性加载 g2p_en（3-4s，只发生一次）。失败返回 None（调用方降级谐音）。"""
+    global _g2p
+    with _g2p_lock:
+        if _g2p is not None:
+            return _g2p
+        try:
+            data_root = os.environ.get("NLTK_DATA") or "/root/nltk_data"
+            if os.path.isdir(data_root):
+                os.environ.setdefault("NLTK_DATA", data_root)
+                try:
+                    import nltk
+                    if data_root not in nltk.data.path:
+                        nltk.data.path.insert(0, data_root)
+                except Exception:
+                    pass
+            import g2p_en
+            _g2p = g2p_en.G2p()
+        except Exception:
+            _g2p = None
+    return _g2p
+
+
+def warmup():
+    """后台预热入口（asr_server 启动线程调用；异常全吞不挡启动）。"""
+    try:
+        _load_g2p()
+    except Exception:
+        pass
+
+
+def g2p_ready() -> bool:
+    return _g2p is not None
+
+
+def word_to_ipa(word: str):
+    """英文词 → IPA token 序列串（空格分隔，直接可写 lexicon 行尾）。
+    返回 None=g2p 未就绪/词拼不出（纯标点/数字），调用方走谐音兜底。
+    只收纯 ASCII 字母词（含 ' 与 -，如 don't / mother-in-law 由 g2p 自行处理）。"""
+    if not word or not re.fullmatch(r"[A-Za-z][A-Za-z'-]*", word):
+        return None
+    g = _load_g2p()
+    if g is None:
+        return None
+    try:
+        seq = [t for t in g(word.strip().lower()) if t.strip() and t != "'"]
+    except Exception:
+        return None
+    out = []
+    for tok in seq:
+        m = _VALID.match(tok)
+        if not m:
+            return None  # 词典外怪串（数字/符号）——整词放弃，宁谐音不乱读
+        base = tok.rstrip("012")
+        ipa = ARP2IPA.get(base)
+        if ipa is None:
+            return None
+        if tok.endswith("1"):
+            ipa = "ˈ " + ipa  # 主重音独立 token
+        out.append(ipa)
+    ipa = " ".join(out).strip()
+    # 重音不落词首（首音节重音时挪掉，模型对词首 ˈ 的处理未验证，保守起见）
+    if ipa.startswith("ˈ "):
+        ipa = ipa[2:]
+    return ipa or None
