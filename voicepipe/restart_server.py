@@ -3,7 +3,10 @@
 import os, signal, time, subprocess, sys, json, urllib.request
 
 MATCH = "asr_server.py --port 8737"
-DIR = "/sdcard/1/dsh/src/voice-freehands"
+# 2026-12-27 根因修复：原硬编码 "/sdcard/1/dsh/src/voice-freehands"（服务已迁 voicepipe
+# 后仍指旧树）——重启=杀新拉旧，正是"哨兵把 8737 从旧树拉回"的直接根因。
+# 改为脚本所在目录（=正本树 voicepipe），与 asr_server 同生同位。
+DIR = os.path.dirname(os.path.abspath(__file__))
 killed = []
 for p in os.listdir("/proc"):
     if not p.isdigit() or int(p) == os.getpid():

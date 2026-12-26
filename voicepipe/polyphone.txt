@@ -113,3 +113,8 @@
 重连 chong2 lian2
 重放 chong2 fang4
 重开 chong2 kai1
+
+# —— 「行」消歧词条双保险（2026-12-27 李浩五句验收集）——
+# 正则层消灭 xíng 歧义源后，词条锁切分防"一航行航"被最长匹配切成"航行"（xíng）错读
+一行两行 yi1 hang2 liang3 hang2
+一航行航 yi1 hang2 liang3 hang2

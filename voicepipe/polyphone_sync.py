@@ -214,10 +214,12 @@ def prepare_text(text, ROOT, log_fn):
     t = text
     for _target, rep, rgx in rules:
         # 竖线前格式：`目标字 替换字 | 正则`，恰好两个捕获组（组1=前文语境、组2=目标字）
-        # 命中时把组2替换为同音替换字，仅改合成输入不改原文。
-        # 例：([0-9一二两三四五六七八九十百千万亿]+\s*)(行)(?![人们]) → 「一行」→「一航行」
+        # 命中时把组2【替换】为同音替换字（2026-12-27 手机侧修正：原实现是"插入+保留"
+        # →「干一行」→「干一航行」多出一个 xíng 音节，实测坐实 0.93s/4音节；替换后
+        # 「干一航」走 lexicon 词组/单字链 gan1-yi1-hang2 恰为 3 音节）。
+        # 例：([0-9一二两三四五六七八九十百千万亿]+\s*)(行)(?![人们]) → 「一行」→「一航」
         # 但「一行人」被 (?![人们]) 排除，保持 xing2。
-        t, k = rgx.subn(lambda m: m.group(1) + rep + m.group(2)[len(m.group(2)) - 1:], t)
+        t, k = rgx.subn(lambda m: m.group(1) + rep, t)
         n_rule += k
     if n_rule:
         log("TTS-POLY rules hit=%d text40=%r -> %r" % (n_rule, text[:40], t[:60]))
