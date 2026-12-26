@@ -110,10 +110,11 @@ const timesRaw = (result) => result.entries.map((e) => e.time)
   check('兼容：timeline 调用同样无 timeWindow', !('timeWindow' in tl), JSON.stringify(Object.keys(tl).sort()))
   check('兼容：timeline 撞新字段前仍正常出线', Array.isArray(tl.timeline) && tl.timeline.length === 5, `入线=${tl.timeline?.length}`)
 
-  // regex 通路既有口径（12-24 起）：scanCorpus entries 模式不扫核心（写路径专用
-  // 口径，核心用专用工具改）——基线只捞分类树 3 条，与时间窗无关，别写成含核心。
+  // regex 通路口径（12-26 MEMFIX-1226 订正）：读路径与 query 同语义扫核心
+  // （12-24 版漏扫核心是 bug，scanCorpus docstring 本来就写"核心+分类树"）——
+  // 基线=核心 3 + 分类树 3 = 6 条；写路径（regex-replace）仍不扫核心不变。
   const rx = await recall({ regex: '时间窗.{1,4}条目', limit: 20 })
-  check('兼容：regex 调用无 timeWindow、形状不变（分类树 3 条，核心不进 regex 通路）', !('timeWindow' in rx) && rx.total === 3 && rx.entries.every((e) => e.where !== '核心'), JSON.stringify({ keys: Object.keys(rx).sort(), total: rx.total, wheres: [...new Set(rx.entries.map((e) => e.where))] }))
+  check('兼容：regex 调用无 timeWindow、形状不变（核心 3 + 分类树 3 = 6 条）', !('timeWindow' in rx) && rx.total === 6 && rx.entries.some((e) => e.where === '核心'), JSON.stringify({ keys: Object.keys(rx).sort(), total: rx.total, wheres: [...new Set(rx.entries.map((e) => e.where))] }))
 }
 
 // ═══ (2)(3) 绝对时间窗 ═══
@@ -191,12 +192,12 @@ const timesRaw = (result) => result.entries.map((e) => e.time)
   const winLimited = await recall({ query: '时间窗', since: '2026-12-24', limit: 2 })
   check('组合：limit 截断发生在窗内候选上', winLimited.total === 2 && timesOf(winLimited).every((t) => t >= '2026-12-24'), JSON.stringify(timesOf(winLimited)))
 
-  // 时间窗 × regex（中文正文用 .{1,4} 宽匹配，\w 不匹配中文；regex 通路不扫核心
-  // ——窗内分类树只有 2026-12-25 00:01 一条）
+  // 时间窗 × regex（中文正文用 .{1,4} 宽匹配，\w 不匹配中文；regex 通路扫核心
+  // ——窗内=核心 2 条（10:00 / 22:30）+ 分类树 1 条（00:01）= 3 条）
   const rxWin = await recall({ regex: '时间窗.{1,4}条目', since: '2026-12-24', limit: 20 })
   check(
-    '组合：regex × 时间窗（1 条：分类树窗内 2026-12-25 00:01）',
-    JSON.stringify(timesOf(rxWin)) === JSON.stringify(['2026-12-25 00:01']),
+    '组合：regex × 时间窗（3 条：核心 10:00/22:30 + 分类树 00:01）',
+    JSON.stringify(timesOf(rxWin)) === JSON.stringify(['2026-12-24 10:00', '2026-12-24 22:30', '2026-12-25 00:01']),
     JSON.stringify(timesOf(rxWin)),
   )
   check('组合：regex × 时间窗回执两个注都在', /时间窗 2026-12-24/.test(rxWin.timeWindow ?? '') && /正则检索/.test(rxWin.timelineNote ?? ''), JSON.stringify({ tw: rxWin.timeWindow, note: rxWin.timelineNote }))
