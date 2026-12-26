@@ -233,6 +233,46 @@ const REAL_HOST_CMDLINE = '"F:\\Users\\LH\\AppData\\Local\\Programs\\DeepSeek Ha
   }
   const viaOneApi = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 99999 }, portProbeRunner: fakeRunner4 })
   check('⑦ engine：401 全集唯一（无 GUI）→ 保留给值', viaOneApi.port === 63794 && viaOneApi.from === 'windows_probe', JSON.stringify(viaOneApi))
+
+  // f. EncodedCommand 双形态（shell:true 宿主工具环境 vs shell:false 独立进程）——
+  // 1.36.2 根因：宿主给 execFileSync 注入 shell:true，argv 数组形式的 PowerShell
+  // 带引号/管道命令被 cmd.exe 拆坏（ForEach-Object 不是内部命令）→ 本体报未发现。
+  const ps = `$ProgressPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter "Name like 'DeepSeek Harness%'" | ForEach-Object { "$($_.ProcessId)\t$($_.CommandLine)" }`
+  const enc = Buffer.from(ps, 'utf16le').toString('base64')
+  const dualRunner = (cmd, argsOrOpts, maybeOpts) => {
+    if (typeof cmd === 'string' && argsOrOpts?.shell === true) {
+      // shell:true：execWinDual 传 (cmd, opts) 两参
+      if (!cmd.includes('EncodedCommand ' + enc)) throw new Error('shell:true 未走 EncodedCommand')
+      return `${11064}\t${REAL_HOST_CMDLINE}\r\n`
+    }
+    // shell:false：runner(cmd, args, opts) 三参
+    const args = argsOrOpts
+    if (args[0] !== '-NoProfile' || args[2] !== '-EncodedCommand' || args[3] !== enc) {
+      throw new Error('shell:false 未走 EncodedCommand')
+    }
+    return `${11064}\t${REAL_HOST_CMDLINE}\r\n`
+  }
+  const hostTrue = wm.readWindowsHostCmdlineRaw({ runner: dualRunner, shell: true })
+  const hostFalse = wm.readWindowsHostCmdlineRaw({ runner: dualRunner, shell: false })
+  check('⑧ shell:true / shell:false 双形态 EncodedCommand 均取到 host（不锁死具体端口）',
+    hostTrue.pid === 11064 && hostFalse.pid === 11064 && hostTrue.text.includes('dsh-desktop-host') && hostFalse.text.includes('dsh-desktop-host'),
+    JSON.stringify({ hostTrue: hostTrue.pid, hostFalse: hostFalse.pid }))
+
+  // g. GUI 端口每次重启都变：用动态端口（非 63793/53238 硬编码）过全链路甄别
+  for (const dynamicPort of [49152, 58321, 60147]) {
+    const dynNet = `  TCP    127.0.0.1:${dynamicPort}    0.0.0.0:0    LISTENING    11064\r\n  TCP    127.0.0.1:${dynamicPort + 1}    0.0.0.0:0    LISTENING    11064\r\n`
+    const dynRunner = (cmd, args, opts) => {
+      if (String(cmd).startsWith('netstat') || (Array.isArray(cmd) && cmd === 'netstat')) return dynNet
+      const url = String(Array.isArray(args) ? args[args.length - 1] : cmd).match(/http:\/\/127\.0\.0\.1:(\d+)\//)?.[1]
+      const port = Number(url)
+      if (port === dynamicPort) return `${GUI_BODY}\n401` // 动态 GUI 端口
+      if (port === dynamicPort + 1) return `${API_BODY}\n401` // API 端口
+      throw new Error('connect refused')
+    }
+    const dyn = wm.readEnginePortAuto({ webUrl: '', cmdlineRaw: '', runtimeUrlPath: join('Z:', 'no-such', 'runtime-url.json'), windowsHost: { text: REAL_HOST_CMDLINE, pid: 11064 }, portProbeRunner: dynRunner })
+    check(`⑧ 动态 GUI 端口 ${dynamicPort}（重启变端口）→ windows_probe 命中，不锁死端口值`,
+      dyn.port === dynamicPort && dyn.from === 'windows_probe', JSON.stringify(dyn))
+  }
 }
 
 /* ⑥ buildWhoami 端到端（本机真跑；本会话工具子进程有 DSH_WEB_URL → 链①命中） */
