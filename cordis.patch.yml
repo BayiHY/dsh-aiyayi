@@ -926,6 +926,19 @@
             name: 'dsh-aiyayi/net'
           - id: aiyayi-doc
             name: 'dsh-aiyayi/doc'
+          # 检索员专用工具清单（2026-12-26 检索四工具迁移，PRESET-MIGRATE-1226）：
+          # wiki_baike_fetch / url_probe_batch / serp_extract / bili_search 四个检索
+          # 脚本原本注册在 <记忆根>/toolbox.json（主预设清单），现拆到专用清单
+          # <记忆根>/toolbox-retriever.json——挂本行后只进检索员工具面，主会话
+          # （lazy 工具箱）与百宝袋都搜不到。manifestFilename 只写记忆根下的文件名，
+          # 随记忆根搬家自动跟随、配置里零机器绝对路径；manifestOnly:true 让本
+          # 实例只挂清单条目，不引入 toolkit_cmd/read/write 三件套与管理工具，
+          # 保持检索员只读预设口径。脚本仍在 <记忆根>/toolbox/*.js 原位，零移动。
+          - id: aiyayi-toolkit
+            name: 'dsh-aiyayi/toolkit'
+            config:
+              manifestFilename: toolbox-retriever.json
+              manifestOnly: true
           - id: compaction
             name: cordis:group
             group: true
