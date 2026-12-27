@@ -146,9 +146,51 @@ def lexicon_entries(text, valid_tokens=None):
                       # 不经 tokens.txt IPA 单字符校验——数字调号必被误杀。
             elif valid_tokens and any(ch not in valid_tokens for ch in ipa.replace(" ", "")):
                 ipa = None
+        if not ipa:
+            # 2026-12-27 第三源：lexicon.txt 已有词条（G2P 现学/手工 IPA）命中即 known——
+            # 防谐音层把学过的词再覆盖成中文谐音（cmudict 案实锤）。
+            try:
+                import asr_server as _as
+                _lex = os.path.join(_as.MODELS_ROOT, *(_as.TTS_ENGINE_DIR[_as.TTS_ENGINE] if isinstance(_as.TTS_ENGINE_DIR, dict) else _as.TTS_ENGINE_DIR).split("/"), "lexicon.txt")
+                _heads = _lexicon_ipa_heads(_lex)
+                if key in _heads:
+                    entries[w] = _heads[key]
+                    continue
+            except Exception:
+                pass
         if ipa:
             entries[w] = ipa
     return entries, []
+
+
+_LEX_HEAD_CACHE = {"sig": None, "heads": {}}
+
+def _lexicon_ipa_heads(lexicon_path):
+    """lexicon.txt 现有英文词条 {word_lower: ipa}（mtime 签名缓存）。
+    2026-12-27 机制断点修复：G2P 现学/手工 IPA 写进 lexicon 后，known 判定
+    （ipa_word_set→lexicon_entries）此前只查 nltk cmudict+TECH_IPA 两源，
+    学进词表的词下次仍被谐音层拦截——手工 IPA 永远不生效。补第三源：lexicon
+    词头命中=known，谐音层跳过，frontend 直接用 lexicon 词条（命中优先）。"""
+    import os as _os
+    try:
+        st = _os.stat(lexicon_path)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    if _LEX_HEAD_CACHE["sig"] == sig:
+        return _LEX_HEAD_CACHE["heads"]
+    heads = {}
+    try:
+        with open(lexicon_path, encoding="utf-8") as f:
+            for ln in f:
+                p = ln.rstrip("\n").split(" ", 1)
+                if len(p) == 2 and p[0].isascii() and p[0].isalpha() and p[0] not in heads:
+                    heads[p[0].lower()] = p[1].strip()
+    except OSError:
+        return {}
+    _LEX_HEAD_CACHE["sig"] = sig
+    _LEX_HEAD_CACHE["heads"] = heads
+    return heads
 
 
 def ipa_word_set(text, valid_tokens=None):
