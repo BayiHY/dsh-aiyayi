@@ -5,6 +5,13 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.36.5（2026-12-27）
+- **修复：语音投递 500（POST /deliver 崩）**——`list_sessions()` 无参签名与内部 `api(..., base=base)` 调用不匹配，带 base 调用时 TypeError 直接 500；改为 `list_sessions(base=None)` 透传，投递链恢复。
+- **修复：多音字「了」误读（如「统一了」读成"统一料"）**——英文 G2P 词头收集此前过滤掉中文词条，谐音层把 lexicon 词条架空；现在中文多音字词条正常进词头表，并新增「了 le5」单字默认读音词条（liao 场景仍走词组/白名单）。
+- **修复：模型根漂移**——包内 voicepipe 服务启动时把权威模型根注入 speaker_gate / tenvad_check 两个子模块（cwd 漂移不再各自猜到空目录，CAM++ 声纹/TenVAD 静音检测不再双缺）。
+- **改进：包内 voicepipe 快照刷新**——deliver.py（engine_origin 请求级解析、PC token 候选链、动态 Host 头）、index.html（PC 零 token 交接轮询、子面板互斥开关）与手机侧正本对齐。
+- 无破坏性变更；升级后重启引擎生效（voicepipe 服务重启带载）。
+
 ## 1.36.4（2026-12-26）
 - **修复：engine_whoami Windows 端口探测去静默吞错、兼容 DSH_SHELL=1**——curl 子探测的每个失败不再被空 catch 吞掉，首条真实错误（status/code/stdout/stderr/message，有界截断）写进 `probe.reason` 并透传到最终 reason，让"401 伺服端口不可得"能直接看见 curl 的真实失败原因；PowerShell CIM 与 netstat 的 catch 同样留有界诊断；`execWinDual` / `buildWhoami` 兼容宿主 `DSH_SHELL=1` 的整串形态。**不含探测顺序/判据变更**。升级后重启引擎生效（lib 静态注册）。
 
