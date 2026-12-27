@@ -1199,6 +1199,9 @@ ASR_CORE = ASR()
 # {speaking: bool, ts: 汇报时刻}——30s 内无心跳视为已结束（防页面关掉后卡在 speaking）。
 TTS_STATE = {"speaking": False, "ts": 0.0, "src": ""}
 
+# 合成健康锚点（2026-12-27）：/health 的 lastSynthOkTs 字段源——客户端区分「服务健康但连接被掐」。
+_SYNTH_HEALTH = {"last_ok_ts": 0.0}
+
 # ---------------------------------------------------------------- WAV parse
 def parse_wav(body: bytes):
     """严格但宽容地解析 WAV：返回 (pcm16 bytes, sample_rate, channels, bits)。
@@ -1577,6 +1580,7 @@ class Handler(BaseHTTPRequestHandler):
                              "profilePath": speaker_gate.PROFILE_PATH,
                              "ready": models_ready(),
                              "ttsDeps": _deps,
+                             "lastSynthOkTs": round(_SYNTH_HEALTH["last_ok_ts"], 3),
                              "modelCount": "%d/%d" % (
                                  sum(1 for _p in MODEL_PIECES
                                      if os.path.exists(os.path.join(MODELS_ROOT, _p))),
@@ -1987,7 +1991,11 @@ class Handler(BaseHTTPRequestHandler):
                 _dur = n / sr
                 log("TTS-SYNTH ok engine=%s speed=%.2f text30=%r dur=%.2fs rtf=%.2f" % (
                     _tts_engine_loaded, speed, text[:30], _dur, rtf))
-                self._send(200, wav_bytes, "audio/wav")
+                _SYNTH_HEALTH["last_ok_ts"] = time.time()  # 合成本身已成功，连接状况单独判
+                try:
+                    self._send(200, wav_bytes, "audio/wav")
+                except (BrokenPipeError, ConnectionResetError):
+                    log("DEBUG TTS-SYNTH client disconnected mid-send, wav discarded")
             except Exception as e:  # noqa: BLE001
                 self._json(500, {"ok": False, "error": str(e)[:120]})
             return
