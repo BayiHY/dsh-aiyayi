@@ -2536,6 +2536,16 @@ def api_env_version():
                           "检测=本地 rootfs 版本 vs APP 内资产版本，有差经 APP 重解包部署。")}
 
 
+def _node_version_ok(v):
+    """vc137（2026-12-27 体检假警报修）：node 版本语义判据，两处共用——
+    major.minor 解析，major>24 或 (major==24 且 minor>=9) 即过（引擎要求 node>=24.9）。
+    修掉旧硬编码前缀白名单（startswith v24/v25）对 v26.x 的误报：实机 node v26.15.1
+    实际达标（引擎 package.json engines = ^24.22.3 || >=26.13.1）却被报"检查 node
+    版本异常"。非 v<major>.<minor> 形态（含空串/异常输出）一律 False 不放行。"""
+    m = re.match(r"v(\d+)\.(\d+)", v or "")
+    return bool(m) and (int(m.group(1)) > 24 or (int(m.group(1)) == 24 and int(m.group(2)) >= 9))
+
+
 def _env_health_impl():
     """vc41 ②：env_health 实际体（原体，抽出来给 8s 总时限线程跑）。
     单线程 HTTPServer 的 handler 严禁无时限外呼（vc40 双进程挂起案教训）。"""
@@ -2546,8 +2556,9 @@ def _env_health_impl():
         try:
             r = subprocess.run(["/opt/node/bin/node", "--version"], capture_output=True, text=True, timeout=10)
             v = (r.stdout or "").strip()
-            items.append({"item": "node 版本", "ok": v.startswith("v24") or v.startswith("v25"),
-                          "value": v or "无输出"})
+            # vc137：语义判据（≥24.9）替代旧前缀白名单，v26.x 不再误报（v23.x 仍正确判不达标）
+            items.append({"item": "node 版本", "ok": _node_version_ok(v),
+                          "value": (v or "无输出") + ("（要求 ≥24.9）" if v else "")})
         except Exception as exc:
             items.append({"item": "node 版本", "ok": False, "value": str(exc)[:60]})
         try:

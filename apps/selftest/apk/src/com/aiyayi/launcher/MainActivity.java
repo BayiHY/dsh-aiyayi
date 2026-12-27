@@ -2338,6 +2338,11 @@ public class MainActivity extends Activity {
      *  才算"控制页真就绪"，双活前持续停拉起页轮询等，绝不提前窜；超本窗仍不活=停错误页。
      *  只探活等待：绝不 stop/kill/restart 引擎。 */
     private static final long CONTROL_READY_GRACE_MS = 120_000L;
+    /** vc136（2026-12-27 判死病修）：宽限复查判死前的兜底连测次数与间隔——复查未活时
+     *  至少再连测 3 次（间隔 1.5s，满足"≥3 次、间隔 ≥1s"），逐次写 boot-log 取证；
+     *  3 连死才走 stayOnBootPage 判死路径。只探活等待，绝不 stop/kill/restart 引擎。 */
+    private static final int RECHECK_FAILFLOW_ATTEMPTS = 3;
+    private static final long RECHECK_FAILFLOW_INTERVAL_MS = 1_500L;
     /** vc98：就绪闸轮询单飞标记（防 onCreate 尾 + 引擎检查链 + 启动链多头同时 enterPanel）。 */
     private static volatile boolean controlPollInFlight = false;
     /** vc98：拉起页"环境/控制页就绪状态"行（启动中…/已就绪），按 tag 命中防重建后失联。 */
@@ -3432,17 +3437,22 @@ public class MainActivity extends Activity {
      *  引擎启动本来要 9-30s，硬闸立即判死会甩红字停在拉起页（每次开 APP 都误报）。
      *  本方法在 {@code graceMs} 内每 2.5s 重试 engineHttpAlive()，任一次活了立即返回 true
      *  放行进 DSH；全程只写 INFO 进度行、不写 FAIL 红字、不甩「请点修复」。
-     *  ★只探活等待：绝不调用任何 stop/kill/restart 引擎动作（本轮红线）。 */
+     *  ★只探活等待：绝不调用任何 stop/kill/restart 引擎动作（本轮红线）。
+     *  ★vc136（2026-12-27 判死病修）：宽限计时改为从「本方法被调时刻」起算，不再继承
+     *  拉起锚点已流逝的时长——冷启动 16.2s > 15s 宽限时，进门即宽限耗尽、循环体 0 次
+     *  执行，退化成单发探针，赶上引擎预热窗就把活引擎判死（vc98 批实锤：boot-log
+     *  FAIL 停拉起页且无自动重试）。「全程只等一轮」的防重置语义由 jumpToControlIfReady
+     *  总闸的局部 t0 计时继续承担，本复查窗只管本次复查自身的等待。 */
     static boolean waitEngineHttpGrace(final long graceMs) {
         if (EngineManager.engineHttpAlive()) return true;   // 秒活直接过（不刷进度）
-        final long t0 = System.currentTimeMillis();
+        final long t0 = System.currentTimeMillis();   // vc136：复查窗以「本次调用时刻」为锚
         int attempt = 0;
         while (graceElapsedMs(t0) < graceMs) {
             if (EngineManager.engineHttpAlive()) return true;
             attempt++;
             if (attempt == 1 || attempt % 4 == 0) {   // ≤每 10s 一条 INFO 进度，不刷屏
                 final long sec = graceElapsedMs(t0) / 1000;
-                BootLogFeed.log("INFO", "[vc97] 引擎启动中，等待 HTTP 就绪…（已等待 " + sec + "s / 宽限 "
+                BootLogFeed.log("INFO", "[vc136] 引擎启动中，等待 HTTP 就绪…（已等待 " + sec + "s / 宽限 "
                         + (graceMs / 1000) + "s）");
             }
             try { Thread.sleep(2500); } catch (InterruptedException e) { return EngineManager.engineHttpAlive(); }
@@ -3450,9 +3460,11 @@ public class MainActivity extends Activity {
         return EngineManager.engineHttpAlive();   // 宽限期最后一探
     }
 
-    /** vc97：本次拉起尝试的锚点时刻（EngineManager.start 前打点）。宽限期以它为基准计时，
-     *  Activity 重建/onResume 重入/BootLogFeed.init 重入都只续写日志、不重置计时
-     *  （vc96 现场症状：已等待 40s → 重置 0s → 永远走不完、也永不报 FAIL）。 */
+    /** vc97：本次拉起尝试的锚点时刻（EngineManager.start 前打点）。vc136 订正：不再作
+     *  宽限计时基准（冷启动 16.2s > 15s 复查窗会把等待窗清零→单发探针→误判死），仅留
+     *  打点取证；「全程只等一轮」的防重置语义由 jumpToControlIfReady 总闸的局部 t0
+     *  计时承担（vc96 症状「已等待 40s → 重置 0s → 永不报 FAIL」属总闸层，由其自身
+     *  计时天然免疫）。 */
     private static volatile long engineLaunchAnchorMs = 0;
 
     /** vc97：拉起尝试打点（start 之前调用）。 */
@@ -3460,14 +3472,27 @@ public class MainActivity extends Activity {
         engineLaunchAnchorMs = System.currentTimeMillis();
     }
 
-    /** vc97：宽限期计时锚——有拉起锚点就用锚点（本次拉起已过去的时长），否则用本次调用起点。 */
+    /** vc97：宽限期计时锚——vc136 订正：一律从调用时刻起算（旧「有拉起锚点就用锚点」
+     *  口径在冷启动超窗时把复查等待清零，见 waitEngineHttpGrace vc136 注）。 */
     private static long graceElapsedMs(long callStartMs) {
-        long anchor = engineLaunchAnchorMs;
-        if (anchor > 0 && anchor <= callStartMs) {
-            long d = System.currentTimeMillis() - anchor;
-            if (d >= 0) return d;   // 以拉起尝试为锚，重入不重置
-        }
         return System.currentTimeMillis() - callStartMs;
+    }
+
+    /** vc136（2026-12-27 判死病修）：判死前兜底连测——连测 RECHECK_FAILFLOW_ATTEMPTS 次
+     *  （间隔 RECHECK_FAILFLOW_INTERVAL_MS），逐次写 boot-log 取证；任一次活=撤判死。
+     *  只探活，绝不 stop/kill/restart 引擎。 */
+    private static boolean engineRecheckBailout() {
+        for (int i = 1; i <= RECHECK_FAILFLOW_ATTEMPTS; i++) {
+            final boolean alive = EngineManager.engineHttpAlive();
+            BootLogFeed.log(alive ? "OK" : "INFO", "[vc136] 判死前兜底连测 " + i + "/"
+                    + RECHECK_FAILFLOW_ATTEMPTS + "：" + (alive ? "引擎 HTTP 活——撤判死" : "引擎 HTTP 无应答"));
+            if (alive) return true;
+            if (i < RECHECK_FAILFLOW_ATTEMPTS) {
+                try { Thread.sleep(RECHECK_FAILFLOW_INTERVAL_MS); }
+                catch (InterruptedException e) { return EngineManager.engineHttpAlive(); }
+            }
+        }
+        return false;
     }
 
     /** vc98（李浩 12-17）：原 vc97 的拉起链"等待+判活后进控制页"统一收口到就绪闸。
@@ -3561,10 +3586,11 @@ public class MainActivity extends Activity {
                                 tok = EngineManager.token();
                             }
                             if (isFinishing()) return;
-                            final boolean ok = waitEngineHttpGrace(ENGINE_MID_GRACE_MS);
+                            // vc136：宽限复查未活时，判死前兜底连测（≥3 次、逐次写 boot-log），全死才判死
+                            final boolean ok = waitEngineHttpGrace(ENGINE_MID_GRACE_MS) || engineRecheckBailout();
                             if (!ok) {
                                 runOnUiThread(new Runnable() { @Override public void run() {
-                                    stayOnBootPage(null, "引擎 HTTP 在控制页就绪后复查未活——停在拉起页，不跳控制页");
+                                    stayOnBootPage(null, "引擎 HTTP 复查宽限耗尽且兜底连测 3 次均无应答——停在拉起页，不跳控制页");
                                 } });
                                 return;
                             }
