@@ -422,7 +422,8 @@ async function transcribe(audioF32, srcRate) {
   updateOrb();
   try {
     const hdrs = {};
-    if ($("bargeinChk") && $("bargeinChk").dataset.on === "1") hdrs["X-Voice-Wake"] = "1";
+    // 2026-12-28：X-Voice-Wake 头退役（唤醒词闸下线，服务端从未读过此头）；
+    // steer/queue 由服务端 /deliver 按 bargein 开关裁决，客户端不带任何 wake 语义。
     if (lastTrim && srcRate === 16000) {
       hdrs["X-VAD-Start"] = String(lastTrim.startSec);
       hdrs["X-VAD-End"] = String(lastTrim.endSec);
@@ -1178,8 +1179,22 @@ $("autoDeliver").addEventListener("click", () => {
   const s = loadSettings(); const on = !s.autoDeliver;
   s.autoDeliver = on; saveSettings(s); renderToggleButton("autoDeliver", on);
 });
-$("bargeinChk").addEventListener("click", () => {
-  renderToggleButton("bargeinChk", $("bargeinChk").dataset.on !== "1");
+$("bargeinChk").addEventListener("click", async () => {
+  // 2026-12-28 接真源：此前只改本地 dataset 是摆设（服务端 /voice/config 从未收到），
+  // 现在点击=POST /voice/config 切服务端开关（落盘持久化），UI 跟随响应态。
+  const on = $("bargeinChk").dataset.on !== "1";
+  try {
+    const r = await fetch("/voice/config", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bargein: on })
+    });
+    const j = await r.json();
+    renderToggleButton("bargeinChk", !!j.bargein);
+    showToast(j.bargein ? "插话模式开（重启不丢）" : "插话模式关", 2400);
+  } catch (_) {
+    renderToggleButton("bargeinChk", !on);  // 失败回弹旧态
+    showToast("插话开关切换失败：8737 服务未响应", 3200);
+  }
 });
 orb.addEventListener("click", () => { running ? stop() : start(); });
 $("btnTest").addEventListener("click", async () => {
@@ -1701,6 +1716,12 @@ $("btnGate").addEventListener("click", async () => {
     // 服务端是权威：门禁/阈值以 /speaker/state 为准，本地只做 UI 默认
     const st2 = await (await fetch("/speaker/state")).json();
     mThr.textContent = mThr.textContent.replace(/ · 门禁[^ ]*/, "");
+  } catch (_) {}
+  // 2026-12-28 插话开关初渲染：真源=服务端 /voice/config（落盘持久化态），
+  // 页面打开即同步，别再用本地 dataset 猜。
+  try {
+    const cfg = await (await fetch("/voice/config")).json();
+    renderToggleButton("bargeinChk", cfg && cfg.bargein === true);
   } catch (_) {}
   // 免提意图恢复
   if (loadIntent() && !running) {

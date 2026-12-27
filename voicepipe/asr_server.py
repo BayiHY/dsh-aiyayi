@@ -910,10 +910,35 @@ _dl_state = {"running": False, "total": 0, "done": 0, "current": "",
              "currentPct": 0, "failed": [], "log": []}
 _dl_lock = threading.Lock()
 
-_bargein = {"on": False}  # 插话模式开关（2026-12-23 定案）：前端 /voice/config 热切换，
-                          # /asr 每请求读，免重启免环境变量；与 VF_WAKE_MODE env 兼容（env 设
-                          # gate_steer 时仍生效，前端开关+env 任一满足即开）
+# 插话模式开关（2026-12-23 定案；2026-12-28 持久化改造）：前端 /voice/config 热切换，
+# /asr 每请求读，免重启免环境变量；落盘 ROOT/config.json（启动读、POST 写）——
+# 8737 重启后配置不再回默认（此前内存态，重启即 false，是"插话没用"旧案一环）。
+# env VF_WAKE_MODE=gate_steer 仍兼容（任一满足即开）。
 _bargein_lock = threading.Lock()
+_CONFIG_PATH = os.path.join(ROOT, "config.json")
+
+
+def _bargein_load():
+    try:
+        with open(_CONFIG_PATH, encoding="utf-8") as f:
+            return bool(json.load(f).get("bargein", False))
+    except Exception:
+        return False  # 文件不存在/损坏=false，由 UI 显式开
+
+
+def _bargein_save(v):
+    try:
+        tmp = _CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"bargein": bool(v)}, f)
+        os.replace(tmp, _CONFIG_PATH)  # 原子写
+        return True
+    except Exception as e:
+        log("BARGEIN-SAVE fail: %r" % e)
+        return False
+
+
+_bargein = {"on": _bargein_load()}
 
 
 def _dl_progress_update(**kw):
@@ -1559,10 +1584,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        # 2026-12-23：放行自定义 header（GUI 跨源 3092→8737 要带 X-Target-Session，
-        # 独立语音页已带 X-Voice-Wake/X-VAD-Start/End；缺了它预检就 403 拦掉真请求）
+        # 2026-12-23：放行自定义 header（GUI 跨源 3090→8737 要带 X-Target-Session）。
+        # 2026-12-28：X-Voice-Wake 退役（唤醒词闸下线，该头从未被服务端读过，纯死头）。
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-Target-Session, X-Voice-Wake, X-VAD-Start, X-VAD-End, X-Engine-Origin")
+                         "Content-Type, X-Target-Session, X-VAD-Start, X-VAD-End, X-Engine-Origin")
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
@@ -1751,14 +1776,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": str(e)})
         if path == "/voice/config":
             # 插话模式开关（2026-12-23 定案）：前端语音页"插话模式"开关切换，
-            # 内存态热生效免重启。请求体 {bargein: true|false}；无体=读当前态。
+            # 热生效免重启；2026-12-28 起落盘 config.json（重启不再回默认）。
+            # 请求体 {bargein: true|false}；无体=读当前态。
             if body:
                 try:
                     bj = json.loads(body.decode("utf-8") or "{}")
                     v = bool(bj.get("bargein", False))
                     with _bargein_lock:
                         _bargein["on"] = v
-                    log("BARGEIN-SET %s" % v)
+                    _bargein_save(v)
+                    log("BARGEIN-SET %s (persisted=%s)" % (v, os.path.isfile(_CONFIG_PATH)))
                     self._json(200, {"ok": True, "bargein": v})
                     return
                 except (ValueError, TypeError):
@@ -2270,34 +2297,21 @@ class Handler(BaseHTTPRequestHandler):
                 text = (obj.get("text") or "").strip()
                 if not text:
                     raise ValueError("text required")
-                # ==== 二期段3·唤醒词闸 + 插话即停（voice-ph2 2026-12-21）====
-                # wake=true 时必须含唤醒词才投（未命中 403 零痕迹）；命中且 gate_steer
-                # 走插话（打断当前回复），唤醒词本身从文本剥掉。方案=关键词 ASR 复用
-                # 现成链（SenseVoice 转写文本找词，无额外模型）。可配：VF_WAKE_WORD
-                # （默认「娅伊」）/ VF_WAKE_MODE（off|gate|gate_steer，默认 off）。
-                WAKE_WORD = os.environ.get("VF_WAKE_WORD", "娅伊").strip()
-                # 插话模式热生效：前端开关（/voice/config 切）或 env VF_WAKE_MODE=gate_steer 任一
+                # ==== 插话即停·终态（2026-12-28 李浩拍板：唤醒词退役）====
+                # 旧闸（2026-12-21 voice-ph2）：wake=true 且文本含唤醒词才 steer，
+                # 未命中 403。实诊 2026-12-27：正式链路从未工作过——客户端从不递
+                # body.wake（X-Voice-Wake 头服务端也从未读过），且「娅伊」常被
+                # ASR 转成「耶咿呀咿」，词门打不开。终态：bargein 开=一律 steer
+                #（打断当前回复；引擎 idle 时自然落 next-turn 不丢话），唤醒词/
+                # WAKE_WORD/VF_WAKE_WORD 判定整段退役。VF_WAKE_MODE=gate_steer
+                # env 兼容保留（任一满足即开）。
                 _bargein_on = False
                 if str(os.environ.get("VF_WAKE_MODE", "")).lower() == "gate_steer":
                     _bargein_on = True
                 else:
                     with _bargein_lock:
                         _bargein_on = _bargein["on"]
-                WAKE_MODE = "gate_steer" if _bargein_on else "off"
-                mode = "queue"
-                if obj.get("wake") and WAKE_MODE != "off":
-                    ww = WAKE_WORD.lower()
-                    hit = ww in text.lower()
-                    if WAKE_MODE == "gate_steer" and hit:
-                        idx = text.lower().find(ww)
-                        if idx >= 0:
-                            text = (text[:idx] + text[idx + len(ww):]).strip(" ，。,。")
-                        mode = "steer"
-                    elif not hit:
-                        log("WAKE-DROP text30=%r" % text[:30])
-                        self._json(403, {"rejected": "wake", "hint": "no_wake_word",
-                                         "wakeWord": WAKE_WORD})
-                        return
+                mode = "steer" if _bargein_on else "queue"
                 # ==== 二期段4·目标说话人过滤（voice-ph2 2026-12-21）====
                 # obj.speaker 由壳层透传 /asr 返回值；VF_TARGET_SPEAKER 设置时非目标
                 # 不投（零痕迹）。专注模式一期已在 /asr 层拦；这里补交流模式筛选。

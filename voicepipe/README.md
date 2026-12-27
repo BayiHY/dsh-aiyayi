@@ -179,6 +179,25 @@ curl -s -b /tmp/vf.jar -H 'content-type: application/json' \
 - SenseVoice 偶发日语 token 幻觉（如「知道で。」），短句低信度时出现；后续可加 lang 约束或置信度过滤
 - 前端 VAD 阈值现场校准值 0.35/0.2（躺床远距场景），换场景可能要再调
 
+## 插话模式终态与熄屏 FGS 护栏设计要点（2026-12-28 落刀留档）
+
+**插话终态**（李浩 23:43 拍板"不要唤醒词"）：bargein 开=所有 /deliver 一律 mode=steer，
+唤醒词（WAKE_WORD/VF_WAKE_WORD/body.wake/X-Voice-Wake 头）整条退役——实诊证明该闸
+从未在正式链路工作过（客户端从不递 wake，「娅伊」常被 ASR 转成「耶咿呀咿」词门打不开）。
+bargein 落盘 `config.json`（启动读/POST 写，原子写），8737 重启不再回默认。
+GUI 直投（PC/Android 同源路径）mode 由客户端探 /voice/config 现裁，探不到回 queue。
+
+**熄屏 FGS 常驻收音防自激（未施工，壳层 AudioRecord 尚未落地；动工时必配两条）**：
+1. 播放静默窗（硬静默）：TTS 播放期间收音轨道直接断流——亮屏链先例见独立语音页
+   `applyTtsHalfDuplex()`（ttsSpeaking 时 `track.enabled=false`+VAD pause）；壳层对应=
+   AudioRecord 读循环在 TTS 播放窗内不喂 ASR（或 AudioRecord.stopTracking），比增益归零彻底。
+2. AEC 音源：AudioSource 用 `VOICE_COMMUNICATION`（系统回声消除生效的前提），
+   不要用 `MIC`/`VOICE_RECOGNITION`（裸源无 AEC，喇叭外放会被拾回形成"我朗读→被转写→
+   插话回来→再朗读"死循环）。参考实现：SV-Keyboard `AudioCaptureManager.kt`
+   （L275 MIC→L290 VOICE_RECOGNITION 降级链，改造时把首选源换成 VOICE_COMMUNICATION）。
+3. 服务端联动兜底：client.js 已有 reportTtsState 朗读态上报通道，壳层可复用同一
+   /tts-state 语义让 8737 在朗读窗内拒收（宁漏勿错，与扬声器静默窗双保险）。
+
 ## TODO（明天接手看这里）
 
 1. **真麦克风验收**：手机 Chrome 开页说话走一遍（服务端已全绿，前端 getUserMedia 只能真机验）
