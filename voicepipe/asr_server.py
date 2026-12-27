@@ -2363,7 +2363,8 @@ def _tts_prepare_text(text):
     try:
         t, n1 = text_norm.normalize(text)
         t, n2 = text_norm.split_hyphen_alnum(t)
-        hit = n1 + n2
+        t, n3 = text_norm.split_underscores(t)
+        hit = n1 + n2 + n3
         if hit:
             log("TTS-TN hit=%d text40=%r -> %r" % (hit, text[:40], t[:60]))
     except Exception as e:  # noqa: BLE001

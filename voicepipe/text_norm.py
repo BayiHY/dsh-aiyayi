@@ -29,7 +29,7 @@ TTS 文本规范化最前层（2026-12-25 李浩令：数字中文发音习惯 +
 """
 import re
 
-__all__ = ["normalize", "normalize_timestamps", "split_hyphen_alnum", "int_to_cn"]
+__all__ = ["normalize", "normalize_timestamps", "split_hyphen_alnum", "split_underscores", "int_to_cn"]
 
 _D = "零一二三四五六七八九"
 _DIGITS = {str(i): _D[i] for i in range(10)}
@@ -161,6 +161,16 @@ def normalize_timestamps(text: str):
     out, h1 = _TS_LONG.subn(_ts_long, text)
     out, h2 = _TS_SHORT.subn(_ts_short, out)
     return out, h1 + h2
+
+
+_UNDERSCORE_ALPHA = re.compile(r"(?<=[A-Za-z])_(?=[A-Za-z])")
+
+
+def split_underscores(text: str):
+    """下划线词→空格分词（mem_sync→mem sync）。"_" 非 token：纯下划线词起头的
+    合成会生成退化 token 序列炸 bad frame rate（12-27 mem_sync 案坐实）。
+    返回 (new_text, hit_count)。"""
+    return _UNDERSCORE_ALPHA.subn(" ", text)
 
 
 def split_hyphen_alnum(text: str):

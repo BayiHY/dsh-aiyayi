@@ -21,6 +21,7 @@
 行 航 | ([0-9一二两三四五六七八九十百千万亿]+\s*)(行)(?![人们])
 长 掌 | ((?:会|能|要|想|快|就|开始|逐步|逐渐|已|已经|成)(?:长大)?)(长)(?=(?:大|成|出|得|为))
 长 常 | ((?:很|太|真|好|这么|那么|个子|头发|辫子|裙子|身高|身量|长度|路)(?:很)?)(长)(?!大|期|江|城|安|处|官)
+得着 de4 zhao2
 重申 chong2 shen1
 重庆 chong2 qing4
 银行 yin2 hang2
@@ -118,3 +119,28 @@
 # 正则层消灭 xíng 歧义源后，词条锁切分防"一航行航"被最长匹配切成"航行"（xíng）错读
 一行两行 yi1 hang2 liang3 hang2
 一航行航 yi1 hang2 liang3 hang2
+
+# —— 「了」消歧白名单（12-27 李浩定案：默认 le 轻声，liǎo 只走词条白名单）——
+了解 liao3 jie3
+了不起 liao3 bu4 qi3
+了结 liao3 jie2
+了然 liao3 ran2
+了如指掌 liao3 ru2 zhi3 zhang3
+了若指掌 liao3 ruo4 zhi3 zhang3
+了却 liao3 que4
+了悟 liao3 wu4
+了账 liao3 zhang4
+受不了 shou4 bu4 liao3
+不得了 bu4 de2 liao3
+免不了 mian3 bu4 liao3
+少不了 shao3 bu4 liao3
+忘不了 wang4 bu4 liao3
+断不了 duan4 bu4 liao3
+一目了然 yi1 mu4 liao3 ran2
+一了百了 yi1 liao3 bai1 liao3
+不了了之 bu4 liao3 liao3 zhi1
+直截了当 zhi2 jie2 liao3 dang4
+不甚了了 bu4 shen4 liao3 liao3
+小时了了 xiao3 shi2 liao3 liao3
+未了 wei4 liao3
+了无牵挂 liao3 wu2 qian1 gua4
