@@ -213,7 +213,7 @@ def _find_sessions(obj, out):
             _find_sessions(it, out)
 
 
-def list_sessions():
+def list_sessions(base=None):
     code, raw = api("session/list", {"_request": {}}, base=base)
     if code != 200:
         raise RuntimeError("session/list HTTP %d: %s" % (code, raw[:200]))

@@ -184,8 +184,11 @@ def _lexicon_ipa_heads(lexicon_path):
         with open(lexicon_path, encoding="utf-8") as f:
             for ln in f:
                 p = ln.rstrip("\n").split(" ", 1)
-                if len(p) == 2 and p[0].isascii() and p[0].isalpha() and p[0] not in heads:
-                    heads[p[0].lower()] = p[1].strip()
+                # 2026-12-27 根因修正：去掉 isascii/isalpha 过滤——中文多音字词条
+                # （了/行/长 等）也要进 known，否则谐音层把它们覆盖成中文谐音字
+                # （实弹坐实：「统一了」→谐音层→「统一料」liao3，lexicon 词条被架空）。
+                if len(p) == 2 and p[0] and p[0] not in heads:
+                    heads[p[0]] = p[1].strip()
     except OSError:
         return {}
     _LEX_HEAD_CACHE["sig"] = sig
