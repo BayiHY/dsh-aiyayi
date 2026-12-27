@@ -20,44 +20,42 @@ import time
 
 import numpy as np
 
-# 模型根统一走 asr_server._default_models_root()（2026-12-26 根因修复）：
-# 此前本模块按 cwd 猜根，服务进程 cwd=desktop 时落到空的 ~/.dsh-launch/models，
-# 而 asr_server 靠齐装打分正确选到 G:\阿依娅伊\models，两边分裂导致 CAM++
-# 报 "no speaker model loadable: None"。惰性导入避免与 asr_server 顶层循环 import；
-# asr_server 启动期还会显式调用 bind_models_root() 注入同一个根并同步重算候选。
-def _default_models_root():
-    try:
-        import asr_server
-        return asr_server._default_models_root()
-    except Exception:
-        _candidates = [
-            "/sdcard/1/dsh/models",
-            os.path.join(os.path.expanduser("~"), ".dsh-launch", "models"),
-            os.path.join(os.path.expanduser("~"), "dsh", "models"),
-        ]
-        return next((c for c in _candidates if os.path.isdir(c)),
-                    _candidates[0] if os.path.isdir("/sdcard") else _candidates[1])
-
-
-MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or _default_models_root()
+# 模型根跟 asr_server 同一口径：AIYAYI_MODELS_DIR 覆盖，默认=本文件上两级/models
+# （src/voice-freehands → 工作区根），2026-12-23 目录收敛定案。
+# MODELS_ROOT：与 asr_server._default_models_root() 同链（2026-12-24 开箱化）：
+# env AIYAYI_MODELS_DIR > 服务目录父目录名是 src → src 父目录/models（源码仓布局）
+# > 持久区候选（Android /sdcard/1/dsh/models 优先；包布局绝不落 node_modules）。
+_MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR")
+if not _MODELS_ROOT:
+    _parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.path.basename(_parent) == "src":
+        _MODELS_ROOT = os.path.join(os.path.dirname(_parent), "models")
+    else:
+        # 包布局：从 cwd 向上找当前会话工作区根（与 asr_server._default_models_root 同链）
+        _cur = os.path.abspath(os.getcwd())
+        for _ in range(8):
+            if (os.path.isfile(os.path.join(_cur, "src", "voicepipe", "asr_server.py"))
+                    or os.path.isfile(os.path.join(_cur, "源码", "dsh-aiyayi", "voicepipe", "asr_server.py"))):
+                _MODELS_ROOT = os.path.join(_cur, "models")
+                break
+            _up = os.path.dirname(_cur)
+            if _up == _cur:
+                break
+            _cur = _up
+        if not _MODELS_ROOT:
+            _candidates = [
+                "/sdcard/1/dsh/models",
+                os.path.join(os.path.expanduser("~"), ".dsh-launch", "models"),
+                os.path.join(os.path.expanduser("~"), "dsh", "models"),
+            ]
+            _MODELS_ROOT = next((c for c in _candidates if os.path.isdir(c)),
+                                _candidates[0] if os.path.isdir("/sdcard") else _candidates[1])
+MODELS_ROOT = _MODELS_ROOT
 MODEL_DIR = os.path.join(MODELS_ROOT, "speaker")
 MODEL_CANDIDATES = [
     os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     os.path.join(MODEL_DIR, "campplus_sv_zh-cn_16k-common.onnx"),
 ]
-
-
-def bind_models_root(root):
-    """由 asr_server 启动时注入权威模型根，同步重算 import 期派生的候选路径。"""
-    global MODELS_ROOT, MODEL_DIR, MODEL_CANDIDATES
-    if not root:
-        return
-    MODELS_ROOT = root
-    MODEL_DIR = os.path.join(root, "speaker")
-    MODEL_CANDIDATES = [
-        os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
-        os.path.join(MODEL_DIR, "campplus_sv_zh-cn_16k-common.onnx"),
-    ]
 # PROFILE_PATH：脚本目录自适应（2026-12-24 开箱化：与 dsh-aiyayi 包内副本对齐，
 # 部署到任何位置 profile 都落自身目录；AIYAYI_PROFILE_PATH 环境变量可覆盖）。
 PROFILE_PATH = os.environ.get("AIYAYI_PROFILE_PATH") or os.path.join(
