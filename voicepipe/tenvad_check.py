@@ -59,6 +59,16 @@ def _default_models_root():
 # 模型根跟 asr_server 同一口径：AIYAYI_MODELS_DIR 覆盖，默认=本文件上两级/models
 MODELS_ROOT = os.environ.get("AIYAYI_MODELS_DIR") or _default_models_root()
 MODEL_PATH = os.path.join(MODELS_ROOT, "vad", "ten-vad.onnx")
+
+
+def bind_models_root(root):
+    """权威模型根注入（asr_server 2026-12-26 根因修复契约）：cwd 漂移时同步重算
+    import 期派生的 MODELS_ROOT / MODEL_PATH。"""
+    global MODELS_ROOT, MODEL_PATH
+    if not root:
+        return
+    MODELS_ROOT = root
+    MODEL_PATH = os.path.join(MODELS_ROOT, "vad", "ten-vad.onnx")
 DEFAULT_THRESHOLD = float(os.environ.get("VF_TENVAD_THRESHOLD", "0.5"))  # 11:56 双回归定：0.5=真嗓31/31零误杀+短杂拦8/11（0.4只拦3/11，min_speech对0.28s固定粒度无效）
 DEFAULT_MIN_SILENCE = 0.5
 DEFAULT_MIN_SPEECH = 0.25

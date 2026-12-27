@@ -56,6 +56,20 @@ MODEL_CANDIDATES = [
     os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     os.path.join(MODEL_DIR, "campplus_sv_zh-cn_16k-common.onnx"),
 ]
+
+
+def bind_models_root(root):
+    """权威模型根注入（asr_server 2026-12-26 根因修复契约）：cwd 漂移时同步重算
+    import 期派生的 MODELS_ROOT / MODEL_DIR / MODEL_CANDIDATES。"""
+    global MODELS_ROOT, MODEL_DIR, MODEL_CANDIDATES
+    if not root:
+        return
+    MODELS_ROOT = root
+    MODEL_DIR = os.path.join(MODELS_ROOT, "speaker")
+    MODEL_CANDIDATES = [
+        os.path.join(MODEL_DIR, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
+        os.path.join(MODEL_DIR, "campplus_sv_zh-cn_16k-common.onnx"),
+    ]
 # PROFILE_PATH：脚本目录自适应（2026-12-24 开箱化：与 dsh-aiyayi 包内副本对齐，
 # 部署到任何位置 profile 都落自身目录；AIYAYI_PROFILE_PATH 环境变量可覆盖）。
 PROFILE_PATH = os.environ.get("AIYAYI_PROFILE_PATH") or os.path.join(
