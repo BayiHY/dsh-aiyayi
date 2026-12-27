@@ -8,6 +8,10 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.io.InputStreamReader;
 import java.net.URL;
 import java.util.ArrayList;
@@ -375,6 +379,111 @@ public final class EngineManager {
         } catch (Exception e) { return ""; }
     }
 
+
+    // ================= auth-token cap patch 20261227（vc137：封顶热修重放） =================
+    // 背景（2026-12-27 实锤）：16:45 生产引擎 npm 升级 alpha.3 把 12-22 打在
+    // dsh-host-authentication-token 的本地热修（MAX_PERSISTED_BINDINGS=256 凭证账本封顶）
+    // 冲掉——每个无 cookie 的 token 交换=账本+1 条无封顶，签发链 O(n) → 首跳 4.4-5.1s
+    //（自测壳带补丁 130-178ms 同机对照）。补丁资产=两壳 APK assets/rootfs/patches/
+    // authentication-token-index-alpha3.js（完整已修文件，alpha.3 stock+封顶补丁）。
+    // ★引擎升级若改此包（包体漂移）需重新移植——本钩子以 stock md5 闸防误盖新包。
+
+    /** 补丁资产在 APK assets 内的路径（rootfs/ 前缀=aapt 打包保持 assets/rootfs 树）。 */
+    static final String AT_PATCH_ASSET = "rootfs/patches/authentication-token-index-alpha3.js";
+    /** alpha.3 stock 版 md5（npm 0.4.0-alpha.3 原版，2026-12-27 实测）：命中才覆盖。 */
+    static final String AT_STOCK_MD5 = "ca41795f4a15e96f20a051a8de9b4e00";
+    /** 补丁后 md5（stock+封顶补丁，覆盖成功复核锚）。 */
+    static final String AT_FIXED_MD5 = "b6c56a50dc7fa8105d99f096a0abecbb";
+    /** 封顶标识串（幂等快路径判据：文件含它=已带补丁，无论版本）。 */
+    static final String AT_CAP_MARKER = "MAX_PERSISTED_BINDINGS";
+
+    /** 入口：rootfs 下 authentication-token 封顶补丁幂等重放。任何异常只 log 不抛
+     *  （绝不阻断拉起/升级主链，cred-patch 先例）。调用点：start() 前置段（T1 守卫旁）
+     *  + upgradeEngineNpm() 成功段（npm 重装 node_modules 后即补）。 */
+    static void replayAuthTokenCapPatchIfNeeded(Context ctx, File rootfs) {
+        try {
+            if (rootfs == null || !rootfs.isDirectory()) return;
+            File target = new File(rootfs,
+                    "opt/dsh/node_modules/@deepseek-ai/dsh-host-authentication-token/lib/index.js");
+            if (!target.isFile()) return; // 骨架态：npm 未装，下次拉起/升级后再试
+            byte[] cur = java.nio.file.Files.readAllBytes(target.toPath());
+            String curStr = new String(cur, java.nio.charset.StandardCharsets.UTF_8);
+            if (curStr.contains(AT_CAP_MARKER)) { // 幂等快路径：已带补丁
+                BootLogFeed.log("INFO", "[vc137] authentication-token cap patch already-ok");
+                return;
+            }
+            String m = cpMd5(target);
+            if (!AT_STOCK_MD5.equals(m)) {
+                // 非 alpha.3 stock（包体已漂移）：绝不盲盖——拷入的是钉版文件，盖新包=降级
+                BootLogFeed.log("INFO", "[vc137] authentication-token cap patch skipped（md5 "
+                        + cpShort(m) + " ≠ alpha.3 stock " + AT_STOCK_MD5.substring(0, 8)
+                        + "，包体已漂移——需重新移植补丁，本轮不动）");
+                return;
+            }
+            byte[] fix = readAssetBytes(ctx, AT_PATCH_ASSET);
+            if (fix == null || fix.length == 0) {
+                BootLogFeed.fail("[vc137] authentication-token cap patch 资产缺失（" + AT_PATCH_ASSET
+                        + "）——本轮跳过，下次拉起重试（不阻断拉起）");
+                return;
+            }
+            try {
+                java.nio.file.Files.copy(target.toPath(),
+                        new File(target.getParentFile(), target.getName() + ".bak-20261227").toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING); // 覆盖前留底
+            } catch (Throwable ignore) {}
+            OutputStream o = null;
+            try { o = openOutputRetryingLocal(target); o.write(fix); o.flush(); }
+            finally { if (o != null) try { o.close(); } catch (Throwable ignore) {} }
+            String got = cpMd5(target);
+            if (AT_FIXED_MD5.equals(got)) {
+                BootLogFeed.ok("[vc137] authentication-token cap patch replayed（md5 复核过）"
+                        + "——凭证账本 256 封顶已就位（引擎重启后生效）");
+            } else {
+                BootLogFeed.fail("[vc137] authentication-token cap patch 覆盖后 md5 复核未过（"
+                        + cpShort(got) + "）——保守起见下次拉起重试");
+            }
+        } catch (Throwable t) {
+            BootLogFeed.fail("[vc137] authentication-token cap patch 异常（不阻断主链）："
+                    + t.getClass().getSimpleName()
+                    + (t.getMessage() == null ? "" : ": " + t.getMessage()));
+        }
+    }
+
+    /** 读 APK assets 内补丁资产（EngineManager 侧 ctx 直读；读不到返回 null）。 */
+    private static byte[] readAssetBytes(Context ctx, String path) {
+        try {
+            java.io.InputStream is = ctx.getAssets().open(path);
+            try { return readStreamAll(is); } finally { try { is.close(); } catch (Throwable ignore) {} }
+        } catch (Throwable t) { return null; }
+    }
+
+    private static byte[] readStreamAll(java.io.InputStream is) throws Exception {
+        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+        return bo.toByteArray();
+    }
+
+    /** 本类内嵌退避开文件（Text file busy 重试 3 次，照 RuntimeExtractor.openOutputRetrying
+     *  口径；该方法是 RuntimeExtractor 私有，不跨类引）。 */
+    private static OutputStream openOutputRetryingLocal(File out) throws Exception {
+        java.io.IOException last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return new FileOutputStream(out);
+            } catch (java.io.IOException e) {
+                String m = e.getMessage() == null ? "" : e.getMessage();
+                boolean busy = m.contains("Text file busy") || m.contains("ETXTBSY");
+                if (!busy) throw e;
+                last = e;
+                if (attempt < 2) {
+                    try { Thread.sleep(500L * (attempt + 1)); } catch (InterruptedException ie) {}
+                }
+            }
+        }
+        throw (last != null) ? last : new java.io.IOException("open failed: " + out);
+    }
 
     // ================= cred-patch 20261222（凭据库修复传导，方案②改良版） =================
     // 修正案背景（2026-12-22 钉死）：rootfs-base 镜像是骨架形态（无 /opt/dsh/node_modules），
@@ -776,6 +885,7 @@ public final class EngineManager {
                 BootLogFeed.ok("孤儿接管：引擎已在 3092 活着，token 从盘上恢复（未重新拉起）");
                 publishTokenSnapshot(); // vc128(ANR锁病修复)：快照发布（持锁单写者）
                 applyCredPatchIfNeeded(ctx, rootfs); // cred-patch：接管路径也补一刀（幂等，已有标记零成本）
+                replayAuthTokenCapPatchIfNeeded(ctx, rootfs); // vc137：接管路径也重放封顶补丁（幂等，already-ok 零成本）
                 return token;
             }
             // 端口活着但没存过 token（理论罕见）：如实在日志留痕，继续走正常拉起
@@ -799,6 +909,7 @@ public final class EngineManager {
         guardStatusLine(rootfs); // r7 裁决②：守卫状态一行可见（已装/未装/缺失）
         checkEngineBin(ctx, rootfs, filesDir);
         applyCredPatchIfNeeded(ctx, rootfs); // cred-patch 20261222：凭据库修复幂等落位（三态 md5 锚定，骨架态自动跳过）
+        replayAuthTokenCapPatchIfNeeded(ctx, rootfs); // vc137：封顶补丁幂等重放（T1 守卫旁，md5 闸防包体漂移误盖）
         reapOrphanProots(ctx); // v0.5.6 案3：拉起前清自家 uid 孤儿 proot（3090 撞端口的因）
         BootLogFeed.ok("① 前置清扫完成（" + ((System.currentTimeMillis() - startedAt) / 1000) + "s 内）");
 
@@ -2341,6 +2452,7 @@ public final class EngineManager {
             EngineLog.append(ctx, "[vc56] 引擎 npm 升级完成 " + target);
             BootLogFeed.ok("[vc56] 引擎 npm 升级完成 " + target + "（版本校验过）");
             applyCredPatchIfNeeded(ctx, rootfs); // cred-patch 20261222：npm 定版装完即补（幂等，rc.4→修复版）
+            replayAuthTokenCapPatchIfNeeded(ctx, rootfs); // vc137：npm 重装必冲本地热修——装完立即重放封顶补丁（stock md5 闸）
         } catch (Exception e) {
             // 回滚：备份 rename 回来（原子、秒级）
             BootLogFeed.fail("[vc56] 升级失败，自动回滚: " + e.getMessage());

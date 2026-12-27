@@ -4380,19 +4380,37 @@ def api_env_version():
             except Exception:
                 continue
     known = bool(local["rootfs"]) and bool(upstream)
-    up_to_date = known and upstream["runtime_version"] == local["rootfs"]
+    # vc138（2026-12-27 方向病修）：up_to_date 改方向感知——旧判据 `upstream == local`
+    # 只认相等不认方向：本地 rootfs-base-20261226-r1 比账本 upstream 20261215-r1 新
+    # （12-26 换代后账本未跟上）却被判"更新待部署"，点「更新待部署」→ APP 重解包
+    # 12-19 旧资产=版本倒退。现在 (日期,rN) 序：local ≥ upstream 即无待部署；local
+    # 更新=中性行如实说，绝不再引导重解包旧资产。verkey 不匹配（旧命名/异构串）=
+    # 无法比方向，保守维持旧相等判据（有差仍报待部署——与旧行为一致，不新造假绿灯）。
+    lk = _gitee_base_verkey(str(local["rootfs"] or ""))
+    uk = _gitee_base_verkey(str((upstream or {}).get("runtime_version") or ""))
+    if lk is not None and uk is not None:
+        up_to_date = known and lk >= uk
+        local_newer = known and lk > uk
+    else:
+        up_to_date = known and upstream["runtime_version"] == local["rootfs"]
+        local_newer = False
     deploy_pending = bool(known and not up_to_date)
     return {"ok": True, "self_mode": True,
             "local": local, "upstream": upstream,
             "up_to_date": up_to_date if known else None,
             "deploy_pending": deploy_pending,
             "deep_link": "aiyayi://env-upgrade",
+            # vc138：本地比账本新=中性行（前端灰字显示，不用红/黄警示、不渲染升级钮）
+            "local_newer": local_newer,
             "guidance": ("检测到新资产 " + str(upstream["runtime_version"]) + "（APK " +
                           str(upstream.get("apk_version") or "?") + "）待部署：点「更新待部署」"
                           "经 APP 重解包（配置自动迁移），完成自动拉起。"
                           if deploy_pending else
+                          ("本地环境（%s）比账本资产（%s）新——无需部署，账本将在下次换代时跟上。"
+                           % (local["rootfs"], upstream["runtime_version"])
+                           if local_newer else
                           "环境随 APP 资产版本走（rootfs 整包换代非 npm in-place）。"
-                          "检测=本地 rootfs 版本 vs APP 内资产版本，有差经 APP 重解包部署。")}
+                          "检测=本地 rootfs 版本 vs APP 内资产版本，有差经 APP 重解包部署。"))}
 
 
 def _node_version_ok(v):
@@ -5876,7 +5894,9 @@ function ekRender(s){
   const p = s.engine || s;
   const selfMode = !!(p.self_mode);
   const ev = p.env_version || null;   // vc54 ②：环境版本对比结果（check 后经 status 透传）
-  ekDeployPending = !!(selfMode && ev && ev.deploy_pending);
+  // vc138（方向病修）：local_newer（本地比账本新）绝不算待部署——按钮不渲染升级流，
+  // 状态行走中性行；后端 deploy_pending 已方向感知，这里双保险（旧数据源兜底）。
+  ekDeployPending = !!(selfMode && ev && ev.deploy_pending && !ev.local_newer);
   // 案7（李浩 08:50"提示版本信息不全"）：三字段齐——当前版本（package.json 实读）、
   // npm latest（registry 查询）、是否需更新（compare 判定）；数据源=同一套
   // _engine_local_version/_npm_latest_compare（与案3/案5 对齐链同源，不造第三套）。
@@ -5906,7 +5926,8 @@ function ekRender(s){
   const stripDshVer = v => String(v || '').replace(/dsh[^\s-]*(?:-(?!node|ubuntu)[^\s-]*)*-/g, '');
   if(ev && ev.local) rows.push(['本地 rootfs', stripDshVer(ev.local.rootfs) || '未知']);
   if(ev && ev.upstream) rows.push(['APK 内资产', stripDshVer(ev.upstream.runtime_version) + (ev.upstream.apk_version ? '（APK ' + ev.upstream.apk_version + '）' : '')]);
-  if(ev && ev.deploy_pending) rows.push(['⬆ 换代', '检测到新资产待部署（APP 重解包约 3-6 分钟，配置自动迁移）']);
+  if(ev && ev.deploy_pending && !ev.local_newer) rows.push(['⬆ 换代', '检测到新资产待部署（APP 重解包约 3-6 分钟，配置自动迁移）']);
+  else if(ev && ev.local_newer) rows.push(['环境版本', '本地（' + (ev.local && ev.local.rootfs || '?') + '）比账本资产（' + (ev.upstream && ev.upstream.runtime_version || '?') + '）新——无需部署']);
   if(p.npm) rows.push(['npm 引擎', p.npm.ok
       ? (p.npm.blocked ? ('最新 ' + p.npm.latest + '（被 node 门槛拦：' + p.npm.blocked + '）')
          : (p.npm.upgrade_pending ? ('可升级 ' + p.npm.local + ' → ' + p.npm.latest) : '已是最新 ' + (p.npm.latest || p.npm.local || '未知')))
