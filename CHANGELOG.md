@@ -5,6 +5,13 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.37.3（2026-12-29）
+- **改进：write-docs 说明按场景写清 + 新增 `fragment` 片段编辑模式**——新建文档直接给 content、覆盖已有须先 read-docs 读全文；`fragment:true` 只替换文档内定位到的连续片段，默认预览、多次命中/0 命中/替换后空文档拒绝，自动 `.bak` 备份与 SHA256 前后对账。
+- **改进：recall 词根 `★` 同分优先**——searchAll 与 recallRegex 比较器加 `★` tie-break，不改分数语义、不加字段、不改存储；带分量词根可在分类档案里存成「／」分隔的纯文本条目。
+- **改进：session-tail 改为只读明面元数据**——只读会话目录 stat 与 projcache 的标题/最后活动时间，输出 `{id, workspace, title, lastActive}`、按最后活动倒序、支持 query 按名称过滤；不再解压或读会话正文，零 await 秒回。
+- **改进：preset-aiyayi 记忆段补 2 行词根种子形状约定**（纯文本约定，不建新字段）。
+- 无破坏性变更；升级后重启引擎生效。
+
 ## 1.37.2（2026-12-29）
 - **修复：regex-replace path 参数不支持 rules.md/index.md**——此前 path 只扫 memories/ 分类树，指定 `rules`/`index`（或 rules.md/index.md）报"不在范围"，现与 rules-edit/index-edit 同口径可达规则与索引文件。
 - **修复：rules-edit mode=meta 落盘双关闭符**——content 自带 `-->` 结尾时，写盘后出现两个关闭符，文件头注释块被破坏，现自动去重只保留一个。
