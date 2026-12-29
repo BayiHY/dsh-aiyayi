@@ -1,0 +1,803 @@
+# voicepipe 自学发音习惯正本分发拷贝（单一数据源=记忆根镜像）
+# 源: /sdcard/1/dsh/aiyayi-memory/docs/shared/voice/lexicon-现学英文词镜像
+# 运行正本: /sdcard/1/dsh/models/tts/matcha-icefall-zh-en/lexicon.txt 尾部 IPA 区（L68038起）
+# 生成时间: 2026-12-30 07:23 ｜ 本文件为分发拷贝，更新走源文件再复制
+# 用法: 新设备重建时把正文条目追加回引擎 lexicon.txt 尾部
+# 格式: 词 IPA音素序列（与 lexicon.txt 同格式）
+#
+hello h ʌ l o ʊ
+world w ɚ l d
+this ð ɪ s
+is ɪ z
+a ʌ
+fix f ɪ k s
+verification v ɛ ɹ ʌ f ʌ k e ɪ ʃ ʌ n
+test t ɛ s t
+s ɛ s
+health h ɛ l θ
+synthesize s ɪ n θ ʌ s a ɪ z
+eng ɛ ŋ
+g d ʒ i
+p p i
+ensure ɛ n ʃ ʊ ɹ
+lexicon l ɛ k s ɪ k ɑ n
+entries ɛ n t ɹ i z
+shell ʃ ɛ l
+injected ɪ n d ʒ ɛ k t ʌ d
+do d u
+POST p o ʊ s t
+value v æ l j u
+label l e ɪ b ʌ l
+Matcha m ɑ tʃ ɑ
+da d ɑ
+c s i
+melo m ɛ l o ʊ
+repo ɹ i p o ʊ
+sync s ɪ ŋ k
+keys k i z
+tip t ɪ p
+B b i
+D d i
+verdict v ɚ d ɪ k t
+model m ɑ d ʌ l
+abe e ɪ b
+fe f e ɪ
+be b i
+phonetic f ʌ n ɛ t ɪ k
+fallback f ɔ l b æ k
+only o ʊ n l i
+r ɑ ɹ
+lib l ɪ b
+rebase rui4 bei4 si1
+ok o ʊ k e ɪ
+fine f a ɪ n
+today t ʌ d e ɪ
+we w i
+go ɡ o ʊ
+out a ʊ t
+and ʌ n d
+walk w ɔ k
+on ɑ n
+the ð ʌ
+road ɹ o ʊ d
+see s i
+cat k æ t
+magic m æ d ʒ ɪ k
+e i
+i a ɪ
+target t ɑ ɹ ɡ ʌ t
+toast t o ʊ s t
+commit k ʌ m ɪ t
+bug b ʌ ɡ
+old o ʊ l d
+fixed f ɪ k s t
+restart ɹ i s t ɑ ɹ t
+server s ɚ v ɚ
+python p a ɪ θ ɑ n
+node n o ʊ d
+modules m ɑ d ʒ u l z
+spawn s p ɑ n
+models m ɑ d ʌ l z
+baker b e ɪ k ɚ
+import ɪ m p ɔ ɹ t
+instance ɪ n s t ʌ n s
+SHA ʃ ɑ
+port p ɔ ɹ t
+diff d ɪ f
+push p ʊ ʃ
+fetch f ɛ t ʃ
+text t ɛ k s t
+norm n ɔ ɹ m
+m ɛ m
+k k e ɪ
+shared ʃ ɛ ɹ d
+voice v ɔ ɪ s
+t t i
+log l ɔ ɡ
+N ɛ n
+vs v ɚ s ʌ z
+quasar k w e ɪ z ɑ ɹ
+nebula n ɛ b j ʌ l ʌ
+bundle b ʌ n d ʌ l
+en ɛ n
+h e ɪ t ʃ
+ng ɛ ŋ
+words w ɚ d z
+rules ɹ u l z
+PC p i s i
+x ɛ k s
+pipeline p a ɪ p l a ɪ n
+works w ɚ k s
+yi j i
+xing ʃ ɪ ŋ
+hang h æ ŋ
+client k l a ɪ ʌ n t
+clone k l o ʊ n
+ab æ b
+accepted æ k s ˈ ɛ p t ɪ d
+access æ k s ɛ s
+acknowledgments æ k n ˈ ɑ l m ə d ɪ n t s
+activity æ k t ˈ ɪ v ə t i
+adb æ d b
+add æ d
+agent e ɪ dʒ ə n t
+agentoptions e ɪ dʒ ə n t ˈ ɛ p ʃ ə n z
+agentpreset e ɪ dʒ ə n p ɹ ɛ t s
+agents e ɪ dʒ ə n t s
+ah ɑ
+ai a ɪ
+aime e ɪ m
+aiyayi e ɪ j ˈ ɑ i
+alpha æ l f ə
+am æ m
+android æ n d ɹ ɔ ɪ d
+annotate æ n ə t e ɪ t
+anthropic æ n θ ɹ ə p ˈ ɪ k
+apache ə p ˈ æ tʃ i
+api ɑ p i
+apk æ p k
+app æ p
+apply ə p l ˈ a ɪ
+apps æ p s
+arpabet ɑ ɹ p ə t ɛ b
+askpass æ s p æ s
+asr ɑ s ɚ
+assert ə s ˈ ɚ t
+assets æ s ɛ t s
+audio ɑ d i o ʊ
+audiocontext ɔ d i o ʊ k ə n t ɛ s t
+audiodata ɔ d i o ʊ d ˈ e ɪ t ə
+audionodevad ɑ d i ˈ ɑ n d o ʊ v æ t
+authorization ɔ θ ɚ ə z ˈ e ɪ ʃ ə n
+auto ɔ t o ʊ
+ba b ˈ ɑ
+bag b ˈ æ ɡ
+bak b ˈ æ k
+bare b ˈ ɛ ɹ
+base b ˈ e ɪ s
+baseline b ˈ e ɪ s l a ɪ n
+bash b ˈ æ ʃ
+bayihy b ˈ e ɪ ɪ h i
+bd b ˈ i d ˈ i
+bearer b ˈ ɛ ɹ ɚ
+bf b ˈ i f
+blocked b l ˈ ɑ k t
+body b ˈ ɑ d i
+bootstrap b ˈ u t s t ɹ æ p
+bootstrapheal b u t s t ɹ ˈ e ɪ p h e ɪ l
+bsd b ˈ i d ˈ i
+build b ˈ ɪ l d
+building b ˈ ɪ l d ɪ ŋ
+buildtoolchain b ɪ l t ɪ d ˈ u tʃ ɪ n
+bz b ˈ i z
+cam k ˈ æ m
+campp k ˈ æ m p
+cands k ˈ æ n d z
+cca k ˈ ɑ
+cdn s ˈ i d ˈ i ˈ ɛ n
+cdp s ˈ i p ˈ i d ˈ i
+cef s ˈ ɛ f
+cfg k ˈ ɛ f s
+ch tʃ ˈ i
+changelog tʃ ˈ e ɪ n dʒ ə l ə ɡ
+chatgpt tʃ ˈ æ t p t
+chrome k ɹ ˈ o ʊ m
+chromium k ɹ ˈ o ʊ m i ə m
+clean k l ˈ i n
+cli k l ˈ a ɪ
+cmudict s i ɛ m j u d ɪ k t
+codex k ˈ o ʊ d ə k s
+com k ˈ ɑ m
+commits k ə m ˈ ɪ t s
+compile k ə m p ˈ a ɪ l
+config k ˈ ɑ n f ɪ ɡ
+confirm k ə n f ˈ ɚ m
+connection k ə n ˈ ɛ k ʃ ə n
+console k ˈ ɑ n s o ʊ l
+context k ˈ ɑ n t ɛ k s t
+continue k ə n t ˈ ɪ n j u
+cordis k ˈ ɔ ɹ d ɪ s
+cors k ˈ ɔ ɹ z
+cosine k o ʊ s ˈ i n i
+cua k j ˈ u ə
+curl k ˈ ɚ l
+data d ˈ e ɪ t ə
+dc d ˈ i ˈ ɛ f
+dea d ˈ i
+deepseek d i s p ˈ i k
+definition d ɛ f ə n ˈ ɪ ʃ ə n
+deliver d ɪ l ˈ ɪ v ɚ
+delta d ˈ ɛ l t ə
+denoiser d ˈ ɛ n ɔ ɪ z ɚ
+devlogcat d ɪ v l ˈ ɑ k ə t
+devprobe d ˈ ɛ p ɹ ə p b
+devscreen d ɪ v s k ɹ ˈ i n
+devuia d ɪ v ˈ u j ə
+docs d ˈ ɑ k s
+dsh d ˈ ɪ ʃ
+dualvadasrengine d w æ ɡ l ə dʒ ə s v ˈ ɪ n d
+dumpsys d ˈ ə m p s ɪ s
+ea i
+eb ɛ b
+ed ɛ d
+edit ɛ d ə t
+ef ɛ f
+elf ɛ l f
+eneedauth ɛ n ɪ d ˈ o ʊ θ
+engine ɛ n dʒ ə n
+engineorigin ɛ ŋ ɡ ɪ n j ˈ ɔ ɹ ɪ n
+engines ɛ n dʒ ə n z
+entrylistproblem ɪ n t ɹ ə p l ˈ ɪ s t ɹ ə t ə l
+env ɛ n v
+er ɚ
+esm ɛ s ə m
+espeak ɛ s p i k
+exclude ɪ k s k l ˈ u d
+f ɛ f
+false f ˈ ɔ l s
+fc f ˈ e ɪ s
+fdfbb f ˈ ɛ b d
+fgs f ɡ ˈ ɛ s
+files f ˈ a ɪ l z
+final f ˈ a ɪ n ə l
+finalize f ˈ a ɪ n ə l a ɪ z
+flash f l ˈ æ ʃ
+footer f ˈ ʊ t ɚ
+force f ˈ ɔ ɹ s
+forget f ɚ ɡ ˈ ɛ t
+forward f ˈ ɔ ɹ w ɚ d
+found f ˈ a ʊ n d
+fragment f ɹ æ ɡ m ˈ ɛ n t
+fresh f ɹ ˈ ɛ ʃ
+fs f s
+fsck s f ˈ æ k
+fst s f ˈ ɛ t s
+fuse f j ˈ u z
+gate ɡ ˈ e ɪ t
+gb ɡ ˈ e ɪ b ˈ i
+gc ɡ ˈ ɛ s t ˈ i
+getusermedia ɡ ɪ t u s ə m ɹ ˈ i dʒ ə
+git dʒ ˈ ɪ t
+gitcode ɡ ˈ ɪ t k o ʊ d
+gitee dʒ ɪ t ˈ i
+github ɡ ˈ ɪ θ ə b
+gitlab ɡ ˈ ɪ t l ə b
+glm ɡ l ˈ ɛ m
+gpl p ˈ ɛ l
+grep ɡ ɹ ˈ ɛ p
+gtcrn t ˈ ɑ k t n ɹ ˈ ə n
+gui ɡ ˈ i
+hand h ˈ æ n d
+harness h ˈ ɑ ɹ n ə s
+head h ˈ ɛ d
+header h ˈ ɛ d ɚ
+headless h ˈ ɛ d l ə s
+hh h ˈ i
+hint h ˈ ɪ n t
+history h ˈ ɪ s t ɚ i
+hit h ˈ ɪ t
+home h ˈ o ʊ m
+hook h ˈ ʊ k
+html t ˈ ə m ə l
+http t ˈ æ p t ˈ i
+https t ˈ æ p t s
+huggingface h ˈ ə ɡ ɪ ŋ f e ɪ s
+hy h ˈ a ɪ
+id ɪ d
+identity a ɪ d ˈ ɛ n t ə t i
+if ɪ f
+inactive ɪ n ˈ æ k t ɪ v
+index ɪ n d ɛ k s
+intent ɪ n t ˈ ɛ n t
+invalid ɪ n v ə l ə d
+ipa i p ə
+ipc ɪ p tʃ
+isblacklisted ɪ s b l ə k s t ɪ d
+iswhitelisted ɪ s w ɪ tʃ ə w ə l t s ɪ d
+j d ʒ e ɪ
+java dʒ ˈ ɑ v ə
+javac dʒ ˈ ɑ v ə k
+ji dʒ ˈ i
+js dʒ ˈ i z
+json s ˈ ɑ n
+jsonl s ˈ ɑ n ə l
+kb k ˈ i
+key k ˈ i
+khz k ˈ i dʒ ˈ i s ˈ i
+known n ˈ o ʊ n
+kubernetes k ə b ˈ ɚ n ə t s
+l ɛ l
+latest l ˈ e ɪ t ə s t
+launcher l ˈ ɔ n tʃ ɚ
+le l ə
+lead l ˈ ɛ d
+lfs ɛ l f s
+li l ˈ i
+license l ˈ a ɪ s ə n s
+lindsey l ˈ ɪ n d z i
+list l ˈ ɪ s t
+llm l ˈ ɛ m
+locatevoiceserver l o ʊ k ə v ˈ ɛ t s k ɚ ɪ s
+logs l ˈ ɔ ɡ z
+lts ɛ l t ˈ i ˈ ɛ s
+main m ˈ e ɪ n
+mainactivity m e ɪ n ə p ˈ æ t ɪ k ɪ t i
+mainview m ˈ e ɪ n v i w ɛ
+manuals m ˈ æ n j u ə l z
+maximal m ˈ æ k s ə m ə l
+mb ɛ m b ˈ i
+md m ˈ ɛ d
+mechanism m ˈ ɛ k ə n ɪ z ə m
+mediaprojection m ɛ d i o ʊ p ɹ ɛ k j ə ʃ ˈ e ɪ n i
+melotts m ˈ ɛ l ə t s
+mem m ˈ ɛ m
+memories m ˈ ɛ m ɚ i z
+memory m ˈ ɛ m ɚ i
+merge m ˈ ɚ dʒ
+message m ˈ ɛ s ə dʒ
+ming m ˈ ɪ ŋ
+mit ɛ m ˈ a ɪ t ˈ i
+mjs dʒ ˈ ə m z
+mm m ˈ ɛ m
+monkey m ˈ ə ŋ k i
+mtime t ˈ a ɪ m
+mute m j ˈ u t
+muted m j ˈ u t ɪ d
+mv v ˈ ə m
+name n ˈ e ɪ m
+names n ˈ e ɪ m z
+nav n ˈ æ v
+netlify n ˈ ɛ t l ə f a ɪ
+next n ˈ ɛ k s t
+nltk n ˈ ɛ l t k ˈ e ɪ
+no n ˈ o ʊ
+noexec n ˈ o ʊ ɡ ɛ s k
+none n ˈ ə n
+not n ˈ ɑ t
+npm p ˈ ɛ n m ˈ a ɪ n
+npmmirror n m ˈ a ɪ p ɚ ɚ
+number n ˈ ə m b ɚ
+numpy n ˈ ə m p i
+nvidia v ə n d ˈ i ə
+o o ʊ
+official ə f ˈ ɪ ʃ ə l
+offlinetts ɔ f l a ɪ n t s
+onnx ɑ n k s
+onspeechend ə n s p ˈ i tʃ ə n d
+oom u m
+oov u v
+openai o ʊ p e ɪ n ˈ ɑ
+opt ɑ p t
+organize ɔ ɹ ɡ ə n a ɪ z
+origin ɔ ɹ ə dʒ ə n
+osworld ɔ s w ɚ l d
+pack p ˈ æ k
+package p ˈ æ k ə dʒ
+panel p ˈ æ n ə l
+paraformerstreamasrengine p ɛ ɹ ə s f ə ɹ ə m ə s t ˈ ɛ ɹ ɪ n t i z
+parameter p ɚ ˈ æ m ə t ɚ
+partial p ˈ ɑ ɹ ʃ ə l
+pass p ˈ æ s
+patch p ˈ æ tʃ
+path p ˈ æ θ
+pattern p ˈ æ t ɚ n
+pause p ˈ ɔ z
+persona p ɚ s ˈ o ʊ n ə
+phone f ˈ o ʊ n
+pid p ˈ ɪ d
+pip p ˈ ɪ p
+plugin p l ˈ u ɡ ɪ n
+plugins p l ˈ u ɡ ə n z
+pnpm p ˈ ə n m
+poly p ˈ ɑ l i
+polyphone p ɑ l ɪ f ˈ ɑ n o ʊ
+prepublish p ɹ i p ˈ ə l b ɪ ʃ
+presence p ɹ ˈ ɛ z ə n s
+present p ɹ ˈ ɛ z ə n t
+preset p ɹ i s ˈ ɛ t
+private p ɹ ˈ a ɪ v ə t
+pro p ɹ ˈ o ʊ
+probe p ɹ ˈ o ʊ b
+prod p ɹ ˈ ɑ d
+profile p ɹ ˈ o ʊ f a ɪ l
+project p ɹ ˈ ɑ dʒ ɛ k t
+proot p ɹ ˈ u t
+publish p ˈ ə b l ɪ ʃ
+pull p ˈ ʊ l
+punct p ˈ ə ŋ k t
+py p ˈ a ɪ
+pyc p ˈ ɪ k
+pycache p ˈ a ɪ k æ ʃ
+pypi p ˈ a ɪ p i
+q k j ʊ
+query k w ˈ i ɹ i
+quokka k w ˈ o ʊ k ə
+rc ɹ ˈ ɛ k s
+read ɹ ˈ ɛ d
+readme ɹ ˈ ɛ d m
+real ɹ ˈ i l
+reason ɹ ˈ i z ə n
+rec ɹ ˈ ɛ k
+recall ɹ ˈ i k ɔ l
+recognizespeakerasync ɹ i k ə ɡ n ə s ə p ˈ ɪ ɹ ʃ ə n z
+recursive ɹ ɪ k ˈ ɚ s ɪ v
+redmi ɹ ˈ ɛ d m i
+redos ɹ ˈ i d o ʊ z
+ref ɹ ˈ ɛ f
+reflog ɹ ˈ i f l ɔ ɡ
+refused ɹ ə f j ˈ u z d
+regex ɹ ˈ ɛ dʒ ɪ k s
+register ɹ ˈ ɛ dʒ ɪ s t ɚ
+registeridentity ɹ ɛ dʒ ə s t ˈ ɪ ɹ ɪ t ɪ d n i
+registry ɹ ˈ ɛ dʒ ɪ s t ɹ i
+release ɹ i l ˈ i s
+remote ɹ ɪ m ˈ o ʊ t
+remotehash ɹ i m ˈ ɑ t ə h æ
+rename ɹ i n ˈ e ɪ m
+repos ɹ ˈ i p o ʊ z
+required ɹ i k w ˈ a ɪ ɚ d
+resample ɹ i s ˈ æ m p ə l
+reset ɹ i s ˈ ɛ t
+restore ɹ ɪ s t ˈ ɔ ɹ
+retainedby ɹ i t ˈ e ɪ n ɛ b i d
+retriever ɹ i t ɹ ˈ i v ɚ
+rk k ɹ ˈ ɑ k i
+rnnoise n ɹ ˈ i s i
+root ɹ ˈ u t
+rootfs ɹ ˈ u t f s
+row ɹ ˈ o ʊ
+rtf t ɹ ˈ ɛ f
+run ɹ ˈ ə n
+running ɹ ˈ ə n ɪ ŋ
+runtime ɹ ˈ ə n t a ɪ m
+scancorpus s k ˈ æ n k ɚ s ə s
+schema s k ˈ i m ə
+script s k ɹ ˈ ɪ p t
+sdcard s k ˈ ɑ d ɚ d
+search s ˈ ɚ tʃ
+selftest s ˈ ɛ l f t ɪ s t
+semver s ˈ ɛ m v ɚ
+send s ˈ ɛ n d
+sensevoice s ˈ ɛ n s ə v ɔ ɪ s
+session s ˈ ɛ ʃ ə n
+sessionid s ˈ ɛ s ə n ə d
+sh ɛ s ˈ e ɪ tʃ
+shape ʃ ˈ e ɪ p
+sharedpreferences ʃ ɛ ɹ d p ɚ f ˈ ɛ n ɪ s ɪ z
+shasum ʃ ˈ æ z ə m
+sherpa ʃ ˈ ɚ p ə
+silero s ɪ l ˈ ɛ ɹ o ʊ
+simple s ˈ ɪ m p ə l
+simplest s ˈ ɪ m p l ə s t
+since s ˈ ɪ n s
+size s ˈ a ɪ z
+skip s k ˈ ɪ p
+slim s l ˈ ɪ m
+speaker s p ˈ i k ɚ
+speakerrecognitionmanager s p i k ə ɹ k ɪ ŋ j ɚ ˈ u ʃ ə n ɪ ŋ
+spill s p ˈ ɪ l
+src s ˈ ɚ k s
+srcrate s k ɹ ˈ æ k t ɹ e ɪ
+start s t ˈ ɑ ɹ t
+state s t ˈ e ɪ t
+status s t ˈ æ t ə s
+stdout s t ˈ a ɪ d t a ʊ t
+steer s t ˈ ɪ ɹ
+stoprec s t ˈ ɑ p ɹ ɪ k
+streaming s t ɹ ˈ i m ɪ ŋ
+string s t ɹ ˈ ɪ ŋ
+subagent s ə b ˈ e ɪ dʒ ə n t
+sv s v ˈ ɛ f
+symlink s ˈ ɪ m l ɪ ŋ k
+systemui s ɪ s t u m ˈ i u
+tag t ˈ æ ɡ
+tags t ˈ æ ɡ z
+tar t ˈ ɑ ɹ
+tarball t ˈ ɑ ɹ b ə l
+targetsession t ɑ ɹ ɡ ˈ ɛ s t ə n
+thinking θ ˈ ɪ ŋ k ɪ ŋ
+throw θ ɹ ˈ o ʊ
+timestamps t ˈ a ɪ m s t æ m p s
+timewindow t i m i w ˈ i n o ʊ d
+tmp t ˈ ɛ p m ˈ i
+tn t ˈ ɪ n
+toggle t ˈ ɑ ɡ ə l
+togglemute t ˈ ɑ ɡ ə l m e ɪ t
+token t ˈ o ʊ k ə n
+tokens t ˈ o ʊ k ə n z
+tool t ˈ u l
+tools t ˈ u l z
+towards t ə w ˈ ɔ ɹ d z
+transformer t ɹ æ n s f ˈ ɔ ɹ m ɚ
+true t ɹ ˈ u
+tts t ˈ i ˈ ɛ n ˈ i s
+ttsledger t ˈ ɛ s t h ɛ l dʒ ɚ
+tvc t v ˈ ɛ k t
+two t ˈ u
+txt t ˈ i s t ˈ i ˈ ɛ s
+types t ˈ a ɪ p s
+u j ʊ
+ui j ˈ u
+unavailable ə n ə v ˈ e ɪ l ə b ə l
+until ə n t ˈ ɪ l
+updatedat ə p d ˈ æ t ə d e ɪ t
+url ɚ l
+user j ˈ u z ɚ
+uuid u ˈ ɔ ɪ d
+v v ɪ
+vad v ˈ æ d
+vadtick v ˈ æ t ɪ k
+vc v ˈ e ɪ tʃ
+vendor v ˈ ɛ n d ɚ
+versioncode v ˈ ɚ s i o ʊ n d ɔ v
+vf v ˈ ɛ f
+vfcurrentsessionid f ɛ k s ɚ k ə n ˈ ɛ s t i n
+vffix f ˈ ɪ k ɪ ŋ z
+vftrimsilence f ɛ t s f ɹ ˈ ɪ l m ə n s
+viewholder v j ˈ u h o ʊ l d ɚ
+voicefgsservice v ˈ ɔ ɪ s ə ɡ s f ɪ s
+voicepipe v ˈ ɔ ɪ s p ɪ p
+voiceprint v ˈ ɔ ɪ s p ɹ ɛ n t
+w d ʌ b ə l j ʊ
+wake w ˈ e ɪ k
+wasm w ˈ ɑ s m
+wav w ˈ ɑ v
+web w ˈ ɛ b
+webview w ˈ ɛ b v i w
+wheel w ˈ i l
+word w ˈ ɚ d
+worker w ˈ ɚ k ɚ
+worktree w ˈ ɚ k t ɹ i
+write ɹ ˈ a ɪ t
+xhr h ˈ ɚ k
+xi ʃ ˈ i
+xkcdjw z k ˈ æ k s t w ˈ ɑ
+xx k ˈ ɛ k s
+xz z ˈ i ˈ ɛ s
+y w a ɪ
+yaml j ˈ æ m ə l
+yayiselftest j ˈ a ɪ z ɪ f l ɛ s t ə s
+yml ɪ m ə l
+yrpp ɹ ˈ ə p
+z z ɪ
+zh z ˈ i
+zhe z ˈ e ɪ
+zipformer z ˈ ɪ p f ɚ m ɚ
+are ɑ ɹ
+ready ɹ ɛ d i
+de d i
+zhao ʒ a ʊ
+quick k w ɪ k
+brown b ɹ a ʊ n
+fox f ɑ k s
+jumps d ʒ ʌ m p s
+over o ʊ v ɚ
+lazy l e ɪ z i
+dog d ɔ ɡ
+Sunday s ʌ n d e ɪ
+generated d ʒ ɛ n ɚ e ɪ t ʌ d
+by b a ɪ
+right ɹ a ɪ t
+here h i ɹ
+my m a ɪ
+OW o ʊ
+ARP ɑ ɹ p
+CMU s i ɛ m j u
+sprinkler s p ɹ ɪ ŋ k l ɚ
+file f a ɪ l
+maps m æ p s
+to t u
+phonemes f o ʊ n i m z
+heads h ɛ d z
+task t æ s k
+liao l i a ʊ
+得着 de4 zhao2
+招呼 zhao1 hu5
+教育 jiao4 yu4
+朋友 peng2 you5
+所以 suo3 yi3
+自己 zi4 ji3
+时候 shi2 hou5
+一航行行行行 yi1 hang2 hang2 hang2 hang2 hang2
+一行行行行行 yi1 hang2 hang2 hang2 hang2 hang2
+干一航 gan1 yi1 hang2
+干一行 gan1 yi1 hang2
+爱一航 ai4 yi1 hang2
+爱一行 ai4 yi1 hang2
+你行我也行 ni3 xing2 wo3 ye3 xing2
+行行 hang2 hang2
+行行行 hang2 hang2 hang2
+行行行行 hang2 hang2 hang2 hang2
+不会有这行 bu4 hui4 zhe4 hang2
+这句不会有这行 zhe4 ju4 bu4 hui4 zhe4 hang2
+也行，就把这行改好就行 ye3 xing2, jiu4 zhe4 hang2 gai3 hao3 jiu4 xing2
+也行就把这行改好就行 ye3 xing2 jiu4 zhe4 hang2 gai3 hao3 jiu4 xing2
+就把这行改好 jiu4 zhe4 hang2 gai3 hao3
+也行 ye3 xing2
+就行 jiu4 xing2
+这行 zhe4 hang2
+能行 neng2 xing2
+长高 zhang3 gao1
+多长 duo1 chang2
+先长后短 xian1 zhang3 hou4 duan3
+重试 chong2 shi4
+重跑 chong2 pao3
+重发 chong2 fa1
+重传 chong2 chuan2
+重连 chong2 lian2
+重放 chong2 fang4
+重开 chong2 kai1
+一行两行 yi1 hang2 liang3 hang2
+一航行航 yi1 hang2 liang3 hang2
+忘不了 wang4 bu4 liao3
+断不了 duan4 bu4 liao3
+了无牵挂 liao3 wu2 qian1 gua4
+cache k æ ʃ
+usage j u s ʌ d ʒ
+check t ʃ ɛ k
+bind b a ɪ n d
+wait w e ɪ t
+alarm ʌ l ɑ ɹ m
+fixture f ɪ k s t ʃ ɚ
+fail f e ɪ l
+skill s k ɪ l
+last l æ s t
+notice n o ʊ t ʌ s
+shim ʃ ɪ m
+PUT p ʊ t
+stash s t æ ʃ
+factory f æ k t ɚ i
+pop p ɑ p
+COUNT k a ʊ n t
+replay ɹ i p l e ɪ
+exit ɛ ɡ z ɪ t
+credential k ɹ ɪ d ɛ n t ʃ ʌ l
+helper h ɛ l p ɚ
+dab d æ b
+view v j u
+cc s i s i
+feat f i t
+DEBUG d i b ʌ ɡ
+abort ʌ b ɔ ɹ t
+secrets s i k ɹ ʌ t s
+terminal t ɚ m ʌ n ʌ l
+prompts p ɹ ɑ m p t s
+disabled d ɪ s e ɪ b ʌ l d
+sum s ʌ m
+blob b l ɑ b
+boot b u t
+ra ɹ ɑ
+inject ɪ n d ʒ ɛ k t
+lessons l ɛ s ʌ n z
+input ɪ n p ʊ t
+export ɛ k s p ɔ ɹ t
+host h o ʊ s t
+version v ɚ ʒ ʌ n
+insert ɪ n s ɚ t
+discovery d ɪ s k ʌ v ɚ i
+cleanliness k l ɛ n l i n ɪ s
+ms m ɪ z
+cookie k ʊ k i
+guard ɡ ɑ ɹ d
+half h æ f
+get ɡ ɛ t
+mode m o ʊ d
+checkout t ʃ ɛ k a ʊ t
+commands k ʌ m æ n d z
+ts t i ɛ s
+idle a ɪ d ʌ l
+COMMUNICATION k ʌ m j u n ʌ k e ɪ ʃ ʌ n
+persisted p ɚ s ɪ s t ʌ d
+os ɑ s
+queue k j u
+mini m ɪ n i
+remember ɹ ɪ m ɛ m b ɚ
+update ʌ p d e ɪ t
+screen s k ɹ i n
+branch b ɹ æ n t ʃ
+glob ɡ l ɑ b
+apt æ p t
+profiles p ɹ o ʊ f a ɪ l z
+sources s ɔ ɹ s ʌ z
+universe j u n ʌ v ɚ s
+install ɪ n s t ɔ l
+which w ɪ t ʃ
+bin b ɪ n
+upstream ʌ p s t ɹ i m
+archive ɑ ɹ k a ɪ v
+dashboard d æ ʃ b ɔ ɹ d
+require ɹ i k w a ɪ ɚ
+LOAD l o ʊ d
+description d ɪ s k ɹ ɪ p ʃ ʌ n
+prompt p ɹ ɑ m p t
+confirmed k ʌ n f ɚ m d
+current k ɚ ʌ n t
+line l a ɪ n
+does d ʌ z
+match m æ t ʃ
+expected ɪ k s p ɛ k t ʌ d
+exact ɪ ɡ z æ k t
+that ð æ t
+change t ʃ e ɪ n d ʒ
+targets t ɑ ɹ ɡ ʌ t s
+already ɔ l ɹ ɛ d i
+di d i
+from f ɹ ʌ m
+premise p ɹ ɛ m ɪ s
+field f i l d
+longer l ɔ ŋ ɡ ɚ
+holds h o ʊ l d z
+was w ɑ z
+replaced ɹ i p l e ɪ s t
+Per p ɚ
+constraint k ʌ n s t ɹ e ɪ n t
+it ɪ t
+differs d ɪ f ɚ z
+report ɹ i p ɔ ɹ t
+stop s t ɑ p
+will w ɪ l
+Note n o ʊ t
+still s t ɪ l
+appear ʌ p ɪ ɹ
+in ɪ n
+but b ʌ t
+lines l a ɪ n z
+So s o ʊ
+may m e ɪ
+have h æ v
+been b ɪ n
+changed t ʃ e ɪ n d ʒ d
+something s ʌ m θ ɪ ŋ
+else ɛ l s
+or ɔ ɹ
+before b ɪ f ɔ ɹ
+stale s t e ɪ l
+for f ɔ ɹ
+Mismatch m ɪ s m æ t ʃ
+stopping s t ɑ p ɪ ŋ
+made m e ɪ d
+performed p ɚ f ɔ ɹ m d
+stopped s t ɑ p t
+at æ t
+first f ɚ s t
+under ʌ n d ɚ
+inconsistent ɪ n k ʌ n s ɪ s t ʌ n t
+with w ɪ ð
+results ɹ ɪ z ʌ l t s
+alarms ʌ l ɑ ɹ m z
+theirs ð ɛ ɹ z
+ours a ʊ ɚ z
+pegasus p ɛ ɡ ʌ s ʌ s
+toolbox t u l b ɔ k s
+loads l o ʊ d z
+resolve ɹ i z ɑ l v
+ad æ d
+master m æ s t ɚ
+ahead ʌ h ɛ d
+platform p l æ t f ɔ ɹ m
+roots ɹ u t s
+item a ɪ t ʌ m
+tried t ɹ a ɪ d
+strip s t ɹ ɪ p
+merged m ɚ d ʒ d
+verified v ɛ ɹ ʌ f a ɪ d
+unauthorized ʌ n ɔ θ ɚ a ɪ z d
+connect k ʌ n ɛ k t
+device d ɪ v a ɪ s
+USB j u ɛ s b i
+Download d a ʊ n l o ʊ d
+ls ɛ l ɛ s
+aligned ʌ l a ɪ n d
+unsigned ʌ n s a ɪ n d
+Serving s ɚ v ɪ ŋ
+All ɔ l
+should ʃ ʊ d
+loaded l o ʊ d ʌ d
+Notifying n o ʊ t ʌ f a ɪ ɪ ŋ
+Performing p ɚ f ɔ ɹ m ɪ ŋ
+Incremental ɪ n k ɹ ʌ m ɛ n t ʌ l
+Success s ʌ k s ɛ s
+command k ʌ m æ n d
+complete k ʌ m p l i t
+pm p i ɛ m
+IA i ʌ
