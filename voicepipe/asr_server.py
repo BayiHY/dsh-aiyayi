@@ -69,8 +69,12 @@ def _default_models_root():
     PC 不再把 ~/.dsh-launch/models 当默认或优先项（该目录已迁出，避免回落到 C 盘）。"""
     home = os.path.expanduser("~")
     parent = os.path.dirname(ROOT)                  # …/src 或 …/dsh-aiyayi
-    if os.path.basename(parent) == "src":           # 源码仓布局：…/src/voicepipe
-        return os.path.join(os.path.dirname(parent), "models")
+    # 源码仓布局：…/src/voicepipe 或 …/src/dsh-aiyayi/voicepipe（实机装位形状，2026-12-29 修）
+    if (os.path.basename(parent) == "src"
+            or os.path.isfile(os.path.join(parent, "voicepipe", "asr_server.py"))):
+        # …/src/voicepipe → src 的父目录；…/src/dsh-aiyayi/voicepipe → 取工作区根 /models
+        _anchor = parent if os.path.basename(parent) == "src" else os.path.dirname(parent)
+        return os.path.join(os.path.dirname(_anchor), "models")
     # _SESSION_CWD 与 _session_workspace_models_root 定义在 MODELS_ROOT 之后：
     # 启动期用 global 声明就地读取，避免前向引用 NameError（模块导入即崩）。
     global _SESSION_CWD, _SESSION_CWD_LOCK
@@ -91,6 +95,7 @@ def _default_models_root():
     cur = cwd_abs
     for _ in range(8):
         if (os.path.isfile(os.path.join(cur, "src", "voicepipe", "asr_server.py"))
+                or os.path.isfile(os.path.join(cur, "src", "dsh-aiyayi", "voicepipe", "asr_server.py"))
                 or os.path.isfile(os.path.join(cur, "源码", "dsh-aiyayi", "voicepipe", "asr_server.py"))):
             ws_root = cur
             break
@@ -1286,7 +1291,12 @@ def api_models_browse(path):
     安全边界：Android 只允许 /sdcard 下，PC 允许所有本地盘符根（防穿越=归一化+前缀匹配）；
     返回子目录名列表（不含文件）+ 当前路径 + 允许根列表 + 上级路径。"""
     roots = _browse_roots()
-    p = (path or "").strip() or (MODELS_ROOT if _browse_roots_for_path(MODELS_ROOT, roots) else roots[0])
+    # 默认路径兜底（2026-12-29 修）：MODELS_ROOT 不存在时回落第一个允许根，杜绝
+    # 「目录不存在」堵死浏览面板（曾因默认根解析到不存在的 …/voicepipe/models 复发）。
+    p = (path or "").strip() or (
+        MODELS_ROOT
+        if os.path.isdir(MODELS_ROOT) and _browse_roots_for_path(MODELS_ROOT, roots)
+        else roots[0])
     p = os.path.abspath(os.path.normpath(p))
     root = _browse_roots_for_path(p, roots)
     if not root:
