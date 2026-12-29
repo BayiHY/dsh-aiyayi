@@ -434,6 +434,13 @@ _TTS_NLTK_BASES = (
     "/usr/local/share/nltk_data", "/usr/share/nltk_data",
 )
 _TTS_GHPROXY = "https://gh-proxy.com/https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/"
+# 2026-12-30 无声案修复：nltk 数据下载整体预算（秒）。原实现只有 socket timeout=60s，
+# gh-proxy 慢速滴流可无限续命 → 下载线程抱死 _TTS_DEPS_LOCK，全服务 /tts/synthesize
+# 永久排队（00:40-01:20 实锤：假绿 ready + synth 100% 超时）。整体限时到点抛错走重试。
+_TTS_NLTK_DL_BUDGET_S = 90.0
+# 锁获取超时（秒）：_TTS_DEPS_LOCK / _tts_lock 拿不到=有线程抱死，宁可回 503 真话
+# 也不永久挂死 synth 线程（2026-12-30 无声案第二刀）。
+_TTS_LOCK_TIMEOUT_S = 30.0
 _TTS_DEPS_LOCK = threading.Lock()
 _TTS_DEPS_STATE = {"status": "idle", "running": False, "missing": [], "installed": [],
                    "error": "", "at": 0, "errorDetail": ""}
@@ -536,13 +543,29 @@ def _tts_deps_install_locked():
                     try:
                         with urllib.request.urlopen(req, timeout=60) as resp, open(dest_zip, "wb") as f:
                             expect_len = resp.headers.get("Content-Length")
-                            shutil.copyfileobj(resp, f)
-                        # 完整性闸（2026-12-26 NLTK-FIX）：截断件头部 PK 合法但无 EOCD，
-                        # nltk.data.find 时 BadZipFile 穿透炸合成请求。先验 Content-Length
-                        # 再 testzip，不完整当失败删件重下（上限 3 次，全败走下方 raise）。
-                        if expect_len and os.path.getsize(dest_zip) != int(expect_len):
+                            # 整体预算（2026-12-30）：socket 60s 只管单次 read 空闲，慢速滴流
+                            # 可无限拖——copyfileobj 循环限时 _TTS_NLTK_DL_BUDGET_S，到点抛错
+                            # 走下方重试，绝不抱锁干等。
+                            _dl_deadline = time.time() + _TTS_NLTK_DL_BUDGET_S
+                            while True:
+                                chunk = resp.read(1 << 17)
+                                if not chunk:
+                                    break
+                                if time.time() > _dl_deadline:
+                                    raise IOError("download budget exceeded (>%.0fs) %s"
+                                                  % (_TTS_NLTK_DL_BUDGET_S, res))
+                                f.write(chunk)
+                        # 完整性闸（2026-12-26 NLTK-FIX；2026-12-30 加固双验）：截断件头部
+                        # PK 合法但无 EOCD，nltk.data.find 时 BadZipFile 穿透炸合成请求。
+                        # 双验=①落盘字节 vs 远端 Content-Length 逐字节一致（缺头视为可疑
+                        # 直接拒，防 00:40 截断 4.98MB/10.15MB 溜过闸）②zip testzip 全件
+                        # CRC。任一不过=失败删件重下（上限 3 次，全败走下方 raise）。
+                        got = os.path.getsize(dest_zip)
+                        if not expect_len:
+                            raise IOError("no Content-Length from remote, reject %s" % res)
+                        if got != int(expect_len):
                             raise IOError("truncated: got %d bytes, expect %s"
-                                          % (os.path.getsize(dest_zip), expect_len))
+                                          % (got, expect_len))
                         with zipfile.ZipFile(dest_zip) as zf:
                             bad = zf.testzip()
                             if bad is not None:
@@ -579,8 +602,13 @@ def _tts_deps_install_locked():
 
 
 def api_tts_deps(install=False):
-    """GET/POST /tts/deps：只读状态或触发自愈（幂等+防重入）。"""
-    with _TTS_DEPS_LOCK:
+    """GET/POST /tts/deps：只读状态或触发自愈（幂等+防重入）。
+    锁带超时（2026-12-30）：_TTS_DEPS_LOCK 被抱死时回 503 真话，不永久挂。"""
+    if not _TTS_DEPS_LOCK.acquire(timeout=_TTS_LOCK_TIMEOUT_S):
+        return {"status": "lock-timeout", "running": True, "missing": [],
+                "installed": [], "error": "TTS 依赖锁被占用超过 %.0fs（疑似自愈卡死），请稍后重试或重启服务" % _TTS_LOCK_TIMEOUT_S,
+                "at": time.time()}
+    try:
         if _TTS_DEPS_STATE["running"]:
             snap = {k: _TTS_DEPS_STATE[k] for k in ("status", "running", "missing", "installed", "error", "at")}
             snap["probe"] = _tts_deps_probe()
@@ -591,11 +619,17 @@ def api_tts_deps(install=False):
         snap = {k: _TTS_DEPS_STATE[k] for k in ("status", "running", "missing", "installed", "error", "at")}
         snap["probe"] = _tts_deps_probe()
         return snap
+    finally:
+        _TTS_DEPS_LOCK.release()
 
 
 def _tts_deps_ensure():
-    """合成前调：依赖齐就直接返回；缺则自动安装（只装一次，失败给明确原因）。"""
-    with _TTS_DEPS_LOCK:
+    """合成前调：依赖齐就直接返回；缺则自动安装（只装一次，失败给明确原因）。
+    锁带超时（2026-12-30）：拿不到锁=有线程抱死自愈链，返回错误让 synth 回 503 真话，
+    绝不永久挂死请求线程。"""
+    if not _TTS_DEPS_LOCK.acquire(timeout=_TTS_LOCK_TIMEOUT_S):
+        return False, "本地TTS依赖锁被占用超过 %.0fs（疑似自愈卡死），请稍后重试或重启服务" % _TTS_LOCK_TIMEOUT_S
+    try:
         if _TTS_DEPS_STATE["running"]:
             return False, "本地TTS依赖正在自动安装（%s），请稍候重试" % (
                 ", ".join(_TTS_DEPS_STATE["missing"]) or "installing")
@@ -613,6 +647,8 @@ def _tts_deps_ensure():
         _TTS_DEPS_STATE.update({"status": "installing", "running": True, "at": time.time()})
         ok, err = _tts_deps_install_locked()
         return ok, err
+    finally:
+        _TTS_DEPS_LOCK.release()
 
 
 def _tts_ensure():
@@ -621,7 +657,12 @@ def _tts_ensure():
     global _tts_obj, _tts_engine_loaded
     if _tts_obj is not None:
         return _tts_obj
-    with _tts_lock:
+    # 锁带超时（2026-12-30）：_tts_lock 被抱死时返回 None（加载失败不挡主链），
+    # 由 synth 路由回 503 真话，不永久挂死请求线程。
+    if not _tts_lock.acquire(timeout=_TTS_LOCK_TIMEOUT_S):
+        log("TTS load fail: _tts_lock busy >%.0fs（疑似加载卡死）" % _TTS_LOCK_TIMEOUT_S)
+        return None
+    try:
         if _tts_obj is not None:
             return _tts_obj
         ok, err = _tts_deps_ensure()
@@ -686,6 +727,8 @@ def _tts_ensure():
         except Exception as e:  # noqa: BLE001
             log("TTS load fail (engine=%s): %r" % (TTS_ENGINE, e))
             return None
+    finally:
+        _tts_lock.release()
 
 
 def _tts_lexicon_paths():
