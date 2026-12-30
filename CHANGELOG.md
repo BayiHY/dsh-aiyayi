@@ -5,6 +5,14 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.38.0（2026-12-30）
+- **修复：voicepipe ASR 服务 TTS 依赖链防复发三刀**——① nltk 语料下载加 90 秒整体预算，网络卡死不再无限挂起；② 文件锁 `lock.acquire` 全部带 30 秒超时，超时回 503 而不是死等；③ 语料完整性闸：落盘字节与远端 Content-Length 强一致 + zip `testzip` 双验，坏包不再被当成功缓存。
+- **修复：voicepipe 装位布局判定**——识别 `…/src/dsh-aiyayi/voicepipe` 源码直跑形状，不再误判装位路径。
+- **修复：api_models_browse 空 path 兜底**——path 缺省时回退 `roots[0]`，不再报错。
+- **新增：voicepipe 分发拷贝 `voice/lexicon-learned.txt`（796 条自学英文发音习惯 IPA）**——新设备从本仓 clone 即可直接取得已学发音习惯。
+- 其他已并线的远端演进（session-tail 提速等）。
+- 无破坏性变更；升级后重启引擎生效。
+
 ## 1.37.3（2026-12-29）
 - **改进：write-docs 说明按场景写清 + 新增 `fragment` 片段编辑模式**——新建文档直接给 content、覆盖已有须先 read-docs 读全文；`fragment:true` 只替换文档内定位到的连续片段，默认预览、多次命中/0 命中/替换后空文档拒绝，自动 `.bak` 备份与 SHA256 前后对账。
 - **改进：recall 词根 `★` 同分优先**——searchAll 与 recallRegex 比较器加 `★` tie-break，不改分数语义、不加字段、不改存储；带分量词根可在分类档案里存成「／」分隔的纯文本条目。
