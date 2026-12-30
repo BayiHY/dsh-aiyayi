@@ -10,6 +10,7 @@
 - **修复：voicepipe 装位布局判定**——识别 `…/src/dsh-aiyayi/voicepipe` 源码直跑形状，不再误判装位路径。
 - **修复：api_models_browse 空 path 兜底**——path 缺省时回退 `roots[0]`，不再报错。
 - **新增：voicepipe 分发拷贝 `voice/lexicon-learned.txt`（796 条自学英文发音习惯 IPA）**——新设备从本仓 clone 即可直接取得已学发音习惯。
+- **修复：memory_organize `session-tail` 调用即报 `value.note is not a declared property`**——提速版输出了 `note` 补充说明字段但输出 schema 未声明（宿主 additionalProperties:false 拒收），现补声明；真机实调恢复。
 - 其他已并线的远端演进（session-tail 提速等）。
 - 无破坏性变更；升级后重启引擎生效。
 
