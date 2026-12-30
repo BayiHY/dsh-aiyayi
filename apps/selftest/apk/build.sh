@@ -23,6 +23,7 @@ export ANDROID_AAPT_IGNORE="_*:launcher.py.bak-*:BootstrapHeal.java.bak-*"
 PROJ="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 BUILD="$PROJ/build"
 MAT="$(dirname "$PROJ")/build-mat"
+[ -f "$MAT/android-all-14.jar" ] || MAT="/sdcard/1/dsh/tools/build-mat"
 AJ="$MAT/android-all-14.jar"
 FR="$MAT/framework-res.apk"   # 备用：android-all 判坏时的资源表（现用 android-all 当 -I）
 VARIANT="${APK_VARIANT:-selftest}"
