@@ -35,6 +35,11 @@ connected/connectedAt/lastDisconnectAt/reconnectCount/lastError。
 按 feishu-setup 技能执行：本体没有 pwsh 和技能工具，派人给小伙伴，让他照技能
 一步步装——里面已有已验证的安装与排障步骤；技能没覆盖的情况如实说明，别现编步骤。
 
+若本会话工具面里连 `feishu_status` / `feishu_bind` 都没有，先按 feishu-setup 排障表查
+`ERR_MODULE_NOT_FOUND: Cannot find package '@larksuiteoapi/node-sdk' imported from G:\...\lib\feishu.js`
+（装位 Junction→源码仓时宿主 ESM 按真身解析、越过 profile node_modules，插件未激活），
+按该条补源码仓 SDK junction 后重启宿主验收；不要当成"还没接飞书"去让用户发消息。
+
 ## "复用不新建"原则
 
 对接默认落在「发起对接的那个会话」：他在哪个会话里说「接入飞书」，待接入目标
