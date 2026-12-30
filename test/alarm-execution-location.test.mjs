@@ -69,19 +69,21 @@ test('① selfDeviceTag 真实设备标识，且与状态管理设备标签同�
   assert.ok(!tag.includes('本机'), `不得含"本机"：${tag}`)
   assert.ok(!/^\d+$/.test(tag), `不得是裸引擎端口：${tag}`)
   assert.ok(tag === SELF || tag === home.deviceIdentity() || tag === 'unknown-device')
-  // 统一口径：同一次调用下，闹钟 executionDevice（由 selfDeviceTag 写入）与
-  // 状态管理 stateTag().device / 设备信箱标签一致。
-  const w = whoami.buildWhoami()
-  const hints = { deviceHint: home.deviceIdentity({ whoami: w }), envHint: w.engine, dshVersion: w.dsh }
-  const stateDevice = home.stateTag(SESSION, hints).device
+  // 统一口径（1.38.2 ID 化）：无 hints 路径 deviceIdentity=稳定短 ID，与闹钟
+  // executionDevice（selfDeviceTag 写入）严格同源。
+  const stateDevice = home.stateTag(SESSION, { deviceHint: home.deviceIdentity(), envHint: '', dshVersion: '' }).device
   assert.equal(tag, stateDevice, `闹钟设备标签 ${tag} 应等于状态管理设备标签 ${stateDevice}`)
-  assert.equal(home.deviceIdentity({ whoami: w }), stateDevice)
+  assert.equal(home.deviceIdentity(), stateDevice)
   assert.ok(!stateDevice.includes('本机') && !/^\d+$/.test(stateDevice))
-  // alias 优先实证：注入带 alias 的 whoami，deviceIdentity 必须取 alias 而非 hostname
+  // 显式 whoami 注入（沙盘逃生口）仍走旧口径：alias 优先于 hostname。
   assert.equal(home.deviceIdentity({ whoami: { alias: '家里', device: 'DESKTOP-OTHER（Windows_NT 10.0）' } }), '家里')
   assert.equal(home.deviceIdentity({ whoami: { alias: '', device: 'DESKTOP-OTHER（Windows_NT 10.0）' } }), 'DESKTOP-OTHER')
-  // 无 hints 路径也必须走 buildWhoami (alias 优先)，不能 ReferenceError 静默退化
-  assert.equal(home.deviceIdentity(), stateDevice)
+  // AIYAYI_DEVICE_ID 显式覆盖优先于 ID。
+  const saved = process.env.AIYAYI_DEVICE_ID
+  process.env.AIYAYI_DEVICE_ID = '测试机'
+  assert.equal(home.deviceIdentity(), '测试机')
+  if (saved === undefined) delete process.env.AIYAYI_DEVICE_ID
+  else process.env.AIYAYI_DEVICE_ID = saved
 })
 
 test('② validateEntry 保留全部执行位置扩展字段', async () => {

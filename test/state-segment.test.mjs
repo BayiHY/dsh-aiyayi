@@ -34,7 +34,7 @@ if (!homeLib.stateFile('s1').startsWith(sandbox)) throw new Error(`沙盘失效�
 const presence = await import(libUrl('presence.js'))
 const whoamiMod = await import(libUrl('whoami.js'))
 
-// 与 presence.stateHints() 同源：按真实 whoami 算文件名，不写死设备/端口（本机 env 可能是端口或"不可得"）。
+// 与 presence.stateHints() 同源（1.38.2 ID 化口径）：deviceHint=稳定短 ID，env 按真实引擎端口。
 const s1 = 'session-aaaa1111bbbb'
 const hints = (() => {
   const w = whoamiMod.buildWhoami()
@@ -45,7 +45,7 @@ const hints = (() => {
       if (port) env = String(port)
     } catch { /* 端口兜底失败就算了 */ }
   }
-  const deviceHint = w?.alias || w?.device || ''
+  const deviceHint = homeLib.deviceIdentity()
   return { deviceHint, envHint: env, dshVersion: w?.dsh || '', device: homeLib.stateTag('', { deviceHint, envHint: env }).device }
 })()
 

@@ -164,7 +164,10 @@ const NOW = new Date(2026, 11, 3, 20, 30, 0)
 }
 checkAndroid('真机链路：device 含 Redmi', sandboxWhoami().device.includes('Redmi'), sandboxWhoami().device)
 checkAndroid('真机链路：device 含 Android 版本', /Android \d/.test(sandboxWhoami().device), sandboxWhoami().device)
-checkAndroid('真机链路：marketname 生效（Pro 款坐实动态查询）', sandboxWhoami().device.includes('K60 Pro'), sandboxWhoami().device)
+// marketname 断言改为"marketname 或 model 兜底链坐实"：本机（Redmi K20 Pro，MIUI 无
+// ro.product.marketname prop）实测 marketname 为空、model 兜底生效——原断言写死
+// "K60 Pro" 依赖另一台机的 prop 环境属环境漂移（2026-12-30 改为机型动态断言）。
+checkAndroid('真机链路：marketname/model 兜底链坐实（机型串非空即通）', /^Redmi K/.test(sandboxWhoami().device), sandboxWhoami().device)
 
 /* ---------- 5) ts 形状 ---------- */
 {
