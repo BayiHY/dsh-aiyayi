@@ -5,6 +5,11 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.39.1（2027-01-01）
+- **修复：入站「auto-new 抢绑」**——已绑定 chat 的归属会话不在运行时（宿主重启/HMR 回收/手动销毁），旧代码自动新建 feishu-xxx 会话并覆写 mappings，把绑定静默抢走（实测坐实：route→会话X 后约 3 分钟 auto-new→feishu-xxx）。现改为 **mappings 权威**：有归属的 chat 绝不 auto-new；归属已死时降级——列出活跃会话让用户回「绑定会话 <编号>」（多候选落 pending-choice 复用既有选号消费链），无候选则明示可「新建会话 <名字>」另开；路由记录 action=orphan-ask 可在 feishu 状态的 inboundRouting 里查证。无归属 chat 的三档复用/新建行为不变。
+- 回归：新增 test/feishu-orphan-bind.test.mjs（降级文案/接线/顺序/三档不受误伤）；feishu-reuse-session 的 d9 顺序断言同步剔除 orphan 块后比较。
+- 无破坏性变更；升级后重启引擎生效。
+
 ## 1.39.0（2027-01-01）
 - **新增：`feishu` 单工具（action 路由，参考 memory_organize 先例）**——四个动作：
   - `action=status`：查绑定与长连接状态（原 feishu_status 行为原样）；

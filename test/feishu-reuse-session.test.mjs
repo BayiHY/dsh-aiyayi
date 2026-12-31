@@ -341,10 +341,20 @@ const choiceAt = feishuSrc.indexOf('parseChoiceReply(rawText')
 const routeAt = feishuSrc.indexOf('routeMessage(rawText, mappings, chatId)')
 assert.ok(choiceAt > 0 && routeAt > choiceAt, 'd8：选号消费必须排在 routeMessage 之前')
 // 显式「新建会话 X」要跳过复用（用户主动要求才新建）。
-assert.ok(
-  feishuSrc.indexOf('if (decision.name)') < feishuSrc.indexOf('collectActiveSessionCandidates('),
-  'd9：显式「新建会话 X」必须在复用决策之前分流',
-)
+// 1.39.1 起 orphan 降级（route 分支、复用决策之前）也会调 collectActiveSessionCandidates
+// ——那条调用不构成"复用决策分流"，断言改为剔除 orphan 块后比较位置。
+{
+  const orphanStart = feishuSrc.indexOf('1.39.1 修「auto-new 抢绑」')
+  const orphanEnd = feishuSrc.indexOf("if (decision.action === 'bind')")
+  const srcNoOrphan =
+    orphanStart > 0 && orphanEnd > orphanStart
+      ? feishuSrc.slice(0, orphanStart) + feishuSrc.slice(orphanEnd)
+      : feishuSrc
+  assert.ok(
+    srcNoOrphan.indexOf('if (decision.name)') < srcNoOrphan.indexOf('collectActiveSessionCandidates('),
+    'd9：显式「新建会话 X」必须在复用决策之前分流',
+  )
+}
 // 旧的「无条件新建」提示语不应再出现在 new 分支（已被 buildNewSessionNotice 取代）。
 assert.ok(
   !/action === 'new'：新建 aiyayi 会话并自动接入/.test(feishuSrc),

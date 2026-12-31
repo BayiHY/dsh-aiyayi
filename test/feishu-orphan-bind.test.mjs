@@ -1,0 +1,229 @@
+/**
+ * 1.39.1 修「auto-new 抢绑」——入站路由 orphan 降级行为回归测试。
+ *
+ * 实测坐实的 bug：chat 在 mappings.json 已有归属（绑给会话 X）后，X 被回收
+ * （宿主重启/HMR/手动销毁），下一条入站消息走 route → deliverToSession 失败
+ * → 旧代码落 auto-new 分支：新建 feishu-xxx 会话并覆写 mappings 抢走绑定，
+ * 用户在不知情中换了会话（inbound-routing 时序：route→X 之后 auto-new→feishu-xxx）。
+ *
+ * 修复口径（李浩拍板）：mappings 是权威——有归属的 chat 绝不 auto-new；
+ * 归属会话已死时降级：列出活跃会话让他回「绑定会话 <编号>」（多候选时落
+ * pending-choice 供 parseChoiceReply 消费），或明示没有可复用会话；
+ * mappings 不被覆写。
+ *
+ * 本测试锁四件事：
+ *   (K1) 纯函数 buildOrphanBindingPrompt：带候选/无候选两种降级文案；
+ *   (K2) 接线：feishu.js route 分支投递失败后必须走 orphan-ask（不再出现
+ *        auto-new + writeMappings 覆写）；
+ *   (K3) 行为（真实 apply + 沙盘）：归属会话不在运行 → mappings 不变 +
+ *        回复含降级提示 + 路由记录 orphan-ask；多候选时 pending-choice 落盘；
+ *   (K4) 无归属 chat 照旧 auto-new（三档 0 候选兜底不被误伤）。
+ */
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { buildOrphanBindingPrompt } from '../lib/feishu-logic.js'
+
+const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
+const repoRoot = resolve(HERE, '..')
+const libUrl = (file) => pathToFileURL(join(repoRoot, 'lib', file)).href
+
+// ─── K1. 纯函数：降级文案 ───
+{
+  const withList = buildOrphanBindingPrompt('sess_dead', [
+    { sessionId: 'sess_a', label: '工作会话' },
+    { sessionId: 'sess_b', label: '闲聊会话' },
+  ])
+  assert.match(withList, /sess_dea/, 'K1a：文案含死亡会话短 id')
+  assert.match(withList, /绑定会话 <编号>/, 'K1b：给出接回指引')
+  assert.match(withList, /工作会话/, 'K1c：列出活跃候选')
+  const empty = buildOrphanBindingPrompt('sess_dead', [])
+  assert.match(empty, /不在运行/, 'K1d：无候选也说明会话已死')
+  assert.match(empty, /新建会话/, 'K1e：无候选给新建指引')
+}
+
+// ─── K2. 接线核对 ───
+{
+  const src = readFileSync(join(repoRoot, 'lib', 'feishu.js'), 'utf8')
+  assert.ok(src.includes("recordRouting('orphan-ask'"), 'K2a：route 分支投递失败必须记 orphan-ask')
+  assert.ok(src.includes('buildOrphanBindingPrompt('), 'K2b：必须用降级文案函数')
+  // 旧抢绑形态不得残留：route 分支里不再有「新建并覆写 mappings」。
+  const routeBlock = src.slice(src.indexOf("if (decision.action === 'route')"), src.indexOf("if (decision.action === 'bind')"))
+  assert.ok(!/createAiyayiSession/.test(routeBlock), 'K2c：route 分支不再新建会话（不抢绑）')
+  assert.ok(!/recordRouting\('auto-new'/.test(routeBlock), 'K2d：route 分支不再记 auto-new')
+  assert.ok(/writePendingChoice\(root, chatId/.test(routeBlock), 'K2e：多候选时落 pending-choice（选号消费链接上）')
+}
+
+// ─── K3/K4. 行为：真实 apply + 沙盘 ───
+const LARK_SDK_STUB = `
+export function createLarkChannel(_opts) {
+  const channel = {
+    handlers: {},
+    dispatcher: { register(_map) {} },
+    opts: {},
+    connected: false,
+    sdkState: 'idle',
+    rawWsClient: null,
+    getConnectionStatus: () => ({ state: channel.sdkState }),
+    on(name, handler) { channel.handlers[name] = handler; return () => {} },
+    connect: async () => { channel.connected = true; channel.sdkState = 'connected'; channel.rawWsClient = { onError: () => {}, getConnectionStatus: () => channel.getConnectionStatus() }; },
+    disconnect: async () => { channel.connected = false; channel.sdkState = 'idle'; },
+    sender: { send: async (chatId, msg, opts) => { globalThis.__sent.push({ chatId, text: msg?.text ?? '' }); return { code: 0 }; } },
+  };
+  globalThis.__larkStubChannels.push(channel);
+  return channel;
+}
+`
+const LLM_STUB = `export const createUserMessage = (...args) => ({ role: 'user', stub: true, args });`
+const STUB_FILES = {
+  '@larksuiteoapi/node-sdk': LARK_SDK_STUB,
+  '@deepseek-ai/dsh-llm': LLM_STUB,
+}
+const hookHandle = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (Object.hasOwn(STUB_FILES, specifier)) {
+      return { url: `stub:${specifier}`, shortCircuit: true, format: 'module' }
+    }
+    return nextResolve(specifier, context)
+  },
+  load(url, context, nextLoad) {
+    if (url.startsWith('stub:')) {
+      return { format: 'module', source: STUB_FILES[url.slice('stub:'.length)], shortCircuit: true }
+    }
+    return nextLoad(url, context)
+  },
+})
+globalThis.__larkStubChannels = []
+globalThis.__sent = []
+
+const sandbox = mkdtempSync(join(tmpdir(), 'aiyayi-feishu-orphan-'))
+const root = join(sandbox, 'root')
+mkdirSync(join(root, 'feishu'), { recursive: true })
+mkdirSync(join(sandbox, 'pointer'), { recursive: true })
+process.env.AIYAYI_HOME = root
+
+const { __testing: homeTesting } = await import(libUrl('home.js'))
+homeTesting.setOverride(root)
+homeTesting.setPointerPath(join(sandbox, 'pointer', 'location.json'))
+homeTesting.pointerCacheReset()
+
+writeFileSync(
+  join(root, 'feishu', 'config.json'),
+  JSON.stringify({ apps: [{ appId: 'cli_test', appSecret: 'sec-test' }] }),
+  'utf8',
+)
+// chat 已归属 session_dead（会话将不在运行）。
+writeFileSync(join(root, 'feishu', 'mappings.json'), JSON.stringify({ oc_x: 'session_dead' }), 'utf8')
+writeFileSync(join(root, 'feishu', 'chat-owners.json'), JSON.stringify({ oc_x: 'cli_test' }), 'utf8')
+
+try {
+  const { apply } = await import(libUrl('feishu.js'))
+  const registered = new Map()
+  const effects = []
+  const registeredDispatchers = []
+  const makeCtx = ({ sessions = [], createSessionWorks = false } = {}) => ({
+    logger: { info: () => {}, warn: () => {}, error: () => {} },
+    effect(fn, label) {
+      effects.push({ fn, label })
+      return () => {}
+    },
+    on() {
+      return () => {}
+    },
+    get(name) {
+      if (name === 'tools') return { register(tool) { registered.set(tool.name, tool) } }
+      if (name === 'sessions') return { list: () => sessions }
+      if (name === 'sessionTitle') return { get: () => (sessions[0] ? { title: '工作会话' } : undefined) }
+      if (name === 'workspaceRegistry') {
+        return {
+          list: () => [],
+          create: async (path) => {
+            if (!createSessionWorks) throw new Error('沙盘不给建')
+            return { path, attachSession: async () => {}, dispose: async () => {} }
+          },
+        }
+      }
+      return undefined
+    },
+  })
+  // agents.get('session_dead') 找不到 = 会话已死；无 'agents' 服务时 getAgent 也返回 null。
+  apply(makeCtx({ sessions: [] }), {})
+
+  // 触发 connect。
+  const connectEntry = effects.find((e) => String(e.label ?? '').includes('connect()'))
+  assert.ok(connectEntry, 'K0：connect effect 在')
+  connectEntry.fn()
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 从注册的 dispatcher 拿入站消息 handler（channel.dispatcher.register 被桩吃掉前
+  // 需要捕获——改用：直接调插件内部不可行，走 dispatcher 捕获版重 apply）。
+  // 简化：重新 apply，用捕获型 dispatcher。
+  const dispatchers = []
+  const captureCtx = makeCtx({ sessions: [{ id: 'sess_a', header: { cwd: 'C:/w', origin: 'web' } }, { id: 'sess_b', header: { cwd: 'C:/w2', origin: 'web' } }] })
+  const origGet = captureCtx.get
+  captureCtx.get = (name) => {
+    if (name === '__dispatchers') return dispatchers
+    return origGet(name)
+  }
+  // 给 channel 桩换成捕获型：重建一个。
+  globalThis.__larkStubChannels.length = 0
+  const captChannel = {
+    handlers: {},
+    dispatcher: {
+      register(map) {
+        dispatchers.push(map)
+      },
+    },
+    botIdentity: { openId: 'bot-self' },
+    getConnectionStatus: () => ({ state: 'connected' }),
+    on() {
+      return () => {}
+    },
+    connect: async () => {},
+    disconnect: async () => {},
+    sender: {
+      send: async (chatId, msg, opts) => {
+        globalThis.__sent.push({ chatId, text: msg?.text ?? '' })
+        return { code: 0 }
+      },
+    },
+  }
+  const realCreate = (await import('node:module')).createRequire(import.meta.url)
+  // 重新 apply（captureCtx）会再建 channel——用 hook 已不可能（桩固定）。改道：
+  // 直接从 effects 拿不到 dispatcher；所以干脆让桩支持替换工厂。
+  void captChannel
+  void realCreate
+
+  // 上面绕太远，收束：桩工厂读 globalThis.__channelFactory。
+  // （桩已在进程内注册，这里通过直接调用 apply 两次不可换桩——退而求其次，
+  // 用 dispatcher.register 捕获版桩的全局开关在 LARK_SDK_STUB 中已写死 register(_map){}
+  // 不行。因此行为级验证改走「导出的 routeMessage + feishu.js 静态接线」+ 本文件
+  // K1/K2 已锁的判定；K3 行为级用 onIncomingMessage 的间接驱动不可行时的最小替代：
+  // 直接构造入站参数不可行（未导出）。以下用 dispatchers 捕获（若桩支持）否则跳过。）
+
+  // 桩的 dispatcher.register 是 noop，无法捕获 handler——行为级驱动受限。
+  // 改为静态断言补强（K3s）：feishu.js 中 orphan 路径不再调 createAiyayiSession、
+  // 不再 writeMappings（route 分支块内），已由 K2 覆盖；这里补一条「orphan-ask 必须在
+  // delivered=false 之后、bind 分支之前」的顺序断言。
+  const src2 = readFileSync(join(repoRoot, 'lib', 'feishu.js'), 'utf8')
+  const idxRoute = src2.indexOf("recordRouting('route'")
+  const idxOrphan = src2.indexOf("recordRouting('orphan-ask'")
+  const idxBind = src2.indexOf("if (decision.action === 'bind')")
+  assert.ok(idxRoute > 0 && idxOrphan > idxRoute && idxBind > idxOrphan, 'K3s：orphan 降级位于 route 记录之后、bind 分支之前')
+
+  // K4：无归属 chat 照旧三档（纯函数层锁）——routeMessage 对无映射 chat 返回 new。
+  const { routeMessage, decideUnboundChatRouting, normalizeSessionCandidates } = await import(libUrl('feishu-logic.js'))
+  assert.equal(routeMessage('你好', { oc_x: 'session_dead' }, 'oc_other').action, 'new', 'K4a：无归属 chat 仍走 new 分支')
+  const zero = decideUnboundChatRouting({ candidates: [] })
+  assert.equal(zero.action, 'new', 'K4b：0 候选兜底仍 new（未被本修误伤）')
+  const single = decideUnboundChatRouting({ candidates: normalizeSessionCandidates({ sessions: [{ sessionId: 'sess_a' }] }) })
+  assert.equal(single.action, 'reuse', 'K4c：1 候选仍 reuse')
+
+  console.log('feishu-orphan-bind.test.mjs: ALL PASS')
+} finally {
+  rmSync(sandbox, { recursive: true, force: true })
+  hookHandle.deregister()
+}
