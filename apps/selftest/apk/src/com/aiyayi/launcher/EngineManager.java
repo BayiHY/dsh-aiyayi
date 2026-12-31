@@ -300,8 +300,9 @@ public final class EngineManager {
         try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                     new java.net.URL("http://127.0.0.1:" + ENGINE_PORT + "/").openConnection();
-            c.setConnectTimeout(1200);
-            c.setReadTimeout(1200);
+            // vc142：1200→3000ms——忙时 1.2s 读超时误判死（2026-12-31 三连案）；口径不变。
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
             int code = c.getResponseCode();   // 401/200/303/任何应答=HTTP 栈活
             c.disconnect();
             return code > 0;
@@ -816,7 +817,7 @@ public final class EngineManager {
             o.put("running", alive);
             o.put("ts", System.currentTimeMillis());
             byte[] data = o.toString().getBytes("UTF-8");
-            // 主落点：/sdcard/1/dsh/（proot 可读）
+            // 主落点：/sdcard/1/dsh/（引擎 proot 可读）
             try {
                 java.io.FileOutputStream fo = new java.io.FileOutputStream(
                         new File("/sdcard/1/dsh/runtime-url-selftest.json"));
@@ -834,6 +835,15 @@ public final class EngineManager {
                     }
                 } catch (Throwable ignore) {}
             }
+            // 2026-12-31 修（面板可读落点）：Download/DSH-Go/ 与面板 proot 实测互通
+            // （面板 _bootlog_line 写 boot-log 同目录成功实证）——面板 sdcard 兜底
+            // 读这里；1/dsh 对面板 uid 的 FUSE 授权不可靠，双写保平安。
+            try {
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(
+                        new File("/sdcard/Download/DSH-Go/runtime-url-selftest.json"));
+                fo.write(data);
+                fo.close();
+            } catch (Throwable ignore) {}
         } catch (Throwable ignore) {}
     }
 
@@ -1282,8 +1292,9 @@ public final class EngineManager {
                     // 代答）=alive 误判根因；真实 HTTP 请求收 401/任何应答=活，超时/拒连=死。
                     java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                             new java.net.URL("http://127.0.0.1:" + ENGINE_PORT + "/").openConnection();
-                    c.setConnectTimeout(1500);
-                    c.setReadTimeout(1500);
+                    // vc142：1500→3000ms 同款放宽（单次慢应答不再记"引擎消失事件"）。
+                    c.setConnectTimeout(3000);
+                    c.setReadTimeout(3000);
                     int code = c.getResponseCode();   // 401/200/任何 HTTP 应答都算活
                     c.disconnect();
                     alive = (code > 0);
@@ -1546,10 +1557,40 @@ public final class EngineManager {
             // 内容比对是标记丢失时的第二道闸（语义对齐 vc39 原意：热修件防冲回）。
             // vc40 ⑤：过闸门后落位件 sha 与 assets/manifest 三方对尺，不符告警落 boot log。
             String gate = panelHotfixGate(ctx, panelDir);
-            if (!gate.isEmpty()) {
-                BootLogFeed.ok("vc40 面板热修闸门：" + gate);
-            } else {
+            // 2026-12-31 修（闸门 B 挡升级·李浩确认）：APK 升级检测——本次 APK assets
+            // sha 与上次安装时记账的 .last-assets-sha 不同=APK 本体换代，强制覆盖
+            // 面板活件并刷新记账；相同（含首次无记账=保持旧行为）才让热修闸门生效。
+            // 根因：闸门 B"落位件≠assets 即跳过"把 APK 升级的新面板代码也挡在门外
+            // （vc143/144 装机后面板仍跑旧代码实锤）。
+            String assetsShaNow = "";
+            try { assetsShaNow = GuestSetup.assetSha256("rootfs/launcher.py"); }
+            catch (Exception ignore) {}
+            boolean apkUpgraded = false;
+            File shaMarker = new File(panelDir, ".last-assets-sha");
+            try {
+                String lastSha = shaMarker.isFile()
+                        ? new String(java.nio.file.Files.readAllBytes(shaMarker.toPath()), "UTF-8").trim()
+                        : "";
+                if (!assetsShaNow.isEmpty() && !lastSha.equals(assetsShaNow)) {
+                    apkUpgraded = true;
+                    if (!lastSha.isEmpty()) {
+                        BootLogFeed.ok("vc145 APK 升级检测：assets launcher.py sha 变化（"
+                                + lastSha.substring(0, 8) + "…→" + assetsShaNow.substring(0, 8)
+                                + "…）——强制覆盖面板活件");
+                    }
+                }
+            } catch (Throwable ignore) {}
+            if (apkUpgraded || gate.isEmpty()) {
                 GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+                try {
+                    java.nio.file.Files.write(shaMarker.toPath(),
+                            assetsShaNow.getBytes("UTF-8"));
+                } catch (Throwable ignore) {}
+                if (apkUpgraded && !gate.isEmpty()) {
+                    BootLogFeed.ok("vc145 面板热修闸门（" + gate + "）被 APK 升级覆盖令压过——本次以 APK 版为准");
+                }
+            } else {
+                BootLogFeed.ok("vc40 面板热修闸门：" + gate);
             }
             writePanelGateSidecar(ctx, gate); // vc40 ④：闸门判定落 external sidecar，/api/migrate/status 回显
             writePanelConfig(new File(panelDir, "config.json"));
@@ -1595,6 +1636,16 @@ public final class EngineManager {
             File ledger = new File(panelDir, "panel-ledger");
             ledger.mkdirs();
             bind(argv, ledger.getAbsolutePath() + ":" + rootfsPath + "/root/.dsh-launch");
+            // 2026-12-31 修（发布通道断裂·李浩确认）：恢复 launcher.py/config.json 文件
+            // 级 bind（生产壳一直保留，自测壳 vc42 摘除时误伤）——面板消费 rootfs 烘焙
+            // 镜像，filesDir/panel 落位件（装机拷贝/热修链写 here）必须经 bind 才能到达
+            // 运行面板；摘除导致 vc142-146 五个版本的修复全部到不了面板（三案实锤）。
+            // vc42 摘除理由"宿主式前缀 bind 落空"不成立：panelDir 为绝对路径，bind 有效
+            // （生产壳同款代码长期工作实证）。
+            bind(argv, panelDir.getAbsolutePath() + "/launcher.py:"
+                    + rootfsPath + "/root/workspace/aiyayi-launcher/launcher.py");
+            bind(argv, panelDir.getAbsolutePath() + "/config.json:"
+                    + rootfsPath + "/root/workspace/aiyayi-launcher/config.json");
             argv.add("/usr/bin/env");
             argv.add("-i");
             argv.add("HOME=/root");
