@@ -82,6 +82,7 @@ SELF_RUNTIME_PID = SELF_HOME + "/runtime.pid"
 # 3093/3092、生产=3091/3090）此前声明了 env 但本文件零消费（grep 零命中）=
 # SELF_ENGINE_PORT 恒 3090 硬编码 → 自测壳探活/显示全指生产引擎（跨引擎误操作风险）。
 SELF_ENGINE_PORT = int(os.environ.get("AY_SELF_ENGINE_PORT", "").strip() or 3090)
+
 SELF_PANEL_PORT = int(os.environ.get("AY_SELF_PANEL_PORT", "").strip() or 3091)
 
 def _detect_self_mode():
@@ -792,7 +793,10 @@ def _token_probe_ledger(timeout=4.5):
     except Exception:
         return "no-ledger"
 
-def _engine_token_probe(url, timeout=4.5):
+def _engine_token_probe(url, timeout=15.0):
+    # 2026-12-31 终极实锤（vc150 终验）：带 token 请求首字节稳定 ~8.8s（引擎 session
+    # 创建开销，两次实测 8.2/8.8/8.8s），裸 / 仅 14ms——4.5s 超时恒小于 8.8s →
+    # tp 永远 down → "引擎没起"假报全天主因。15s = 8.8s×1.7 余量。
     """账本 token 有效性 HTTP 核验（2026-12-16 agent-5 根因配套）：带 token 的 URL
     真发一次请求看应答——200/3xx=有效；401/403=token 过期（引擎重启后轮换，账本
     留旧值）；无 HTTP 应答=down（引擎没起来，另走引导）。返回 "ok"|"stale"|"down"。
@@ -1850,7 +1854,13 @@ def api_import_state():
 
 # vc40 ①：runtime-url 账本改为 proot 内本地文件（APP 自报家门 POST /api/runtime_announce
 # 写入；/sdcard 与 external 双落点权限根坐实已废，两头堵死不留死代码）。
-RUNTIME_URL_LEDGER = LAUNCHER_DIR + "/runtime-url.json"
+# 2026-12-31 修（账本撞车·李浩确认 a）：账本文件按面板口隔离——生产(3091)/自测(3093)
+# 两壳同 bind 引擎 rootfs workspace，曾共写一份 runtime-url.json 互相顶掉对方的
+# engine token（实锤：自测读到生产 3090 token → "环境未拉起"/3090 假活两病同根）。
+# 隔离名=runtime-url-<panel_port>.json；旧 runtime-url.json 读兜底保留（旧包平滑过渡），
+# 写只落新名（不再污染对方）。
+RUNTIME_URL_LEDGER = LAUNCHER_DIR + "/runtime-url-%d.json" % SELF_PANEL_PORT
+RUNTIME_URL_LEDGER_LEGACY = LAUNCHER_DIR + "/runtime-url.json"
 _RUNTIME_MEM = {"data": None}   # 内存缓存（账本文件读失败的降级源）
 
 
@@ -1878,25 +1888,111 @@ def api_runtime_announce(body):
     return {"ok": True, "message": "runtime-url 已登记", "running": doc["running"]}
 
 
+_IDENTITY_LOGGED = {"done": False}
+def _log_identity_once():
+    """2026-12-31 终验取证：一次面板进程只打一行自身身份（文件路径+sha 前 12 位）
+    进 boot-log——杜绝"到底加载了哪个 launcher.py"悬案（vc142-147 五版通道断裂
+    的定位成本教训）。_bootlog_line 在后方定义，故延迟到首次调用。"""
+    if _IDENTITY_LOGGED["done"]:
+        return
+    _IDENTITY_LOGGED["done"] = True
+    try:
+        import hashlib
+        with open(os.path.abspath(__file__), "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()[:12]
+        _bootlog_line("[20261231][launcher-identity] file=%s sha256=%s panel_port=%d"
+                      % (os.path.abspath(__file__), sha, SELF_PANEL_PORT))
+    except Exception:
+        pass
+
 def _mig_runtime_url():
     """读自家环境实时地址（vc40 ①）：账本文件→内存缓存→None。
     alive=TCP connect 自家引擎口实测（账本可能过期：token 换代/引擎死时 APP 会重报）。"""
+    _log_identity_once()
     d = None
     try:
         with open(RUNTIME_URL_LEDGER, "r", encoding="utf-8") as f:
             d = json.load(f)
     except Exception:
+        # 隔离账本读不到时兜底读旧名（旧包遗留；旧名可能被生产壳污染成 3090——
+        # 只在内容 port==SELF_ENGINE_PORT 时采信，3090 内容一律不认）
+        try:
+            with open(RUNTIME_URL_LEDGER_LEGACY, "r", encoding="utf-8") as f:
+                _legacy = json.load(f)
+            if int(_legacy.get("port") or 0) == SELF_ENGINE_PORT:
+                d = _legacy
+        except Exception:
+            pass
+    if d is None:
         d = _RUNTIME_MEM.get("data")
+    if d is None:
+        # 2026-12-31 修（空窗兜底·李浩确认）：三源皆空时读 APP 权威账本
+        # /sdcard/1/dsh/runtime-url-selftest.json（APP EngineManager token 捕获即写，
+        # 比 announce 更早更稳——announce 依赖面板 HTTP 先起，且本 proot 内存缓存
+        # 不跨进程）。只认 port==SELF_ENGINE_PORT，3090/他壳内容一律不认。
+        # 双路径兜底（2026-12-31 终验实锤）：identity 行证明面板可写 /sdcard/Download/DSH-Go
+        # （boot-log 同目录），但 /sdcard/1/dsh 对面板 uid 不可读（FUSE 授权差异）——
+        # 两处都试，先 1/dsh（引擎侧可读正本）后 Download（面板实测可读）。
+        for _p in ("/sdcard/1/dsh/runtime-url-selftest.json",
+                   "/sdcard/Download/DSH-Go/runtime-url-selftest.json"):
+            try:
+                with open(_p, "r", encoding="utf-8") as f:
+                    _app = json.load(f)
+                if int(_app.get("port") or 0) == SELF_ENGINE_PORT and _app.get("token"):
+                    d = _app
+                    break
+            except Exception:
+                continue
     if d is None:
         return None
     port = int(d.get("port") or SELF_ENGINE_PORT)
     d = dict(d)
-    d["alive"] = _tcp_alive(port, 1.2)  # vc40：统一走 _tcp_alive（可测/可复用）
+    # 2026-12-31 修（李浩确认）：账本 alive 判据 TCP 1.2s→HTTP 同源口径——TCP 在挂起态
+    # 被内核 backlog 代答=假活，与 APP/状态行的 HTTP 口径分叉是"全绿进控制页却报
+    # 引擎没起"的根因之一。HTTP 任何应答（含 401）=活，3s 超时。
+    # 2026-12-31 终验实锤（vc149 仍失败定位）：面板对引擎的**首连**稳定慢/超时
+    # （冷连接 3s 窗不够），retries=0 单探即判 alive=false → 兜底账本被白白作废。
+    # STATUS_ORACLE（retries=1）一直成功=第二探成功——首连慢、重试通的模式实锤。
+    # 与 token 探测 8.9s 慢应答同族（首连开销）。补 retries=1 消抖。
+    d["alive"] = _engine_http_alive(port, timeout=3.0, retries=1)
     return d
 
 
+# 2026-12-31 修 A（李浩批准·"后端忙"根治）：instance_url 结果 TTL 缓存——
+# token 探测实测 10-20s 且引擎串行排队，前端 7 处调用点+3s 轮询会把引擎请求
+# 队列堆爆（status 也被拖过 15s abort → "后端忙"）。缓存策略：ok 结果 60s、
+# down/rotating/stale 30s、其它 10s；缓存期内直接返回上次结果，不重探。
+# token 轮换场景由 rotating 分支+APP announce 重报自然刷新缓存键（url 变则缓存 miss）。
+_IU_CACHE = {"key": None, "ts": 0.0, "resp": None}
+_IU_TTL = {"ok": 60.0, "neg": 30.0, "other": 10.0}
+
+def _iu_cache_get(key):
+    import time as _t
+    c = _IU_CACHE
+    if c["key"] != key or c["resp"] is None:
+        return None
+    age = _t.time() - c["ts"]
+    resp = c["resp"]
+    if resp.get("ok") is True:
+        ttl = _IU_TTL["ok"]
+    elif resp.get("token_state") in ("down", "rotating", "stale"):
+        ttl = _IU_TTL["neg"]
+    else:
+        ttl = _IU_TTL["other"]
+    return resp if age <= ttl else None
+
+def _iu_cache_put(key, resp):
+    import time as _t
+    _IU_CACHE["key"] = key
+    _IU_CACHE["ts"] = _t.time()
+    _IU_CACHE["resp"] = resp
+
 def api_instance_url(target=None, allow_relaunch=False):
     """「进入 DSH」/「绑定 Remote 账号」/「朗读」用的动态地址：从实例日志解析最新 token 拼 URL。
+
+    ★2026-12-31 修 A：入口即查 TTL 缓存（ok 60s / 负结果 30s / 其它 10s）——token
+    探测单次 10-20s 且引擎串行，无缓存时前端 3s 轮询+7 调用点会把引擎堆爆
+    （"后端忙"实锤）。缓存键含 target/allow_relaunch，语义隔离。
 
     ★★vc93 治本（dsh-click-enginekill 根因）：本函数默认是**纯只读查询**
     （allow_relaunch=False）——判 stale/down 只返回 ok:false + 引导文案，
@@ -1921,6 +2017,18 @@ def api_instance_url(target=None, allow_relaunch=False):
     token 每次实例重启都会变（独立 DSH_HOME 各自生成），静态 dsh_url 裸访问只会撞 401；
     这里实时读 logs/instance.log 尾部 64KB，取最后一条 `dsh web: ...?token=...` 的 token。
     解析不到（实例没跑/日志轮转）时兜底 dsh_url，前端按 fallback 提示。"""
+    _ck = "t:%s|rl:%s" % (target, allow_relaunch)
+    _hit = _iu_cache_get(_ck)
+    if _hit is not None:
+        return _hit
+    _resp = _api_instance_url_impl(target=target, allow_relaunch=allow_relaunch)
+    try:
+        _iu_cache_put(_ck, _resp)
+    except Exception:
+        pass
+    return _resp
+
+def _api_instance_url_impl(target=None, allow_relaunch=False):
     if target is None:
         # vc37 默认分支：3090 优先（终局口径=「我们的实例」=迁移后自家环境）。
         # runtime-url.json（APP EngineManager 落盘的权威 token 源）活着→runtime-preferred；
@@ -1945,6 +2053,23 @@ def api_instance_url(target=None, allow_relaunch=False):
             _bootlog_line("[vc94][token-probe] branch=default rt_url=%s tp=%s" %
                           (_mask_url_token(rt.get("url", "")), _tp))
             if _tp == "stale":
+                # 2026-12-31 修①（李浩确认）：stale≠引擎死。判 stale 后先对引擎口现探
+                # HTTP（3s 口径）——引擎活=只是 token 轮换窗，不报"引擎没起/token 失效"，
+                # 改报"token 轮换中"并等服务端 2s 自动重试一次（账本可能已重报）。
+                if _engine_http_alive(SELF_ENGINE_PORT, timeout=3.0):
+                    for _ in range(1):
+                        time.sleep(2.0)
+                        rt2 = _mig_runtime_url()
+                        if rt2 and rt2.get("token") and _engine_token_probe(rt2["url"]) == "ok":
+                            return {"ok": True, "url": rt2["url"], "token": rt2["token"],
+                                    "source": "runtime-preferred", "runtime_alive": True,
+                                    "port": rt2.get("port", SELF_ENGINE_PORT)}
+                    _bootlog_line("[20261231][stale-alive] 引擎 HTTP 活但账本 token 仍 stale——报轮换中，不报没启动")
+                    return {"ok": False, "runtime_alive": True, "token_state": "rotating",
+                            "port": SELF_ENGINE_PORT, "self_mode": True,
+                            "error": ("引擎在运行，但访问令牌正在轮换（引擎重启后 APP 重报中）"
+                                      "——几秒后自动恢复，稍候再点「进入 DSH」")}
+                # 引擎 HTTP 也不通=真没起，维持原 stale 引导文案
                 # vc93 B 条：401/403=token 过期≠引擎死，绝不喂自动重拉、绝不 stop。
                 # 只请 APP 重报 token（桥 open 触发 announce 链，不携带 stop 语义）。
                 _ar = None
@@ -1959,6 +2084,14 @@ def api_instance_url(target=None, allow_relaunch=False):
                                   "——已请 APP 重报门牌，稍候再点进入；或在 APP 点「拉起环境」"
                                   + (_auto_relaunch_note(_ar) if _ar else ""))}
             if _tp == "down":
+                # 2026-12-31 修③：down 判死前二次现探 HTTP——单次网络抖动不再误报
+                # "引擎没起"（与 APP 侧 vc142 二次确认同思路）。
+                if _engine_http_alive(SELF_ENGINE_PORT, timeout=3.0):
+                    _bootlog_line("[20261231][down-alive] token 探 down 但引擎 HTTP 活——按轮换中处理")
+                    return {"ok": False, "runtime_alive": True, "token_state": "rotating",
+                            "port": SELF_ENGINE_PORT, "self_mode": True,
+                            "error": ("引擎在运行，但访问令牌尚未就绪（重启后 APP 重报中）"
+                                      "——稍候再点「进入 DSH」")}
                 # vc93 B 条：down=无 HTTP 应答。纯查询路径（allow_relaunch=False）只出文案，
                 # 绝不喂 feed、绝不 stop。只有专用节拍（当前无）且二次确认真死才尝试重拉。
                 _ar = None
@@ -5762,8 +5895,13 @@ async function dshOpenLocal(quiet){
     // ok:false+token_state=stale——jfetch 抛 Error(中文 error)。识别 stale/down 语义：
     // 改"等待新令牌"文案+自动重试一次（2s 后），不再直接弹错误。
     const msg = String(e && e.message || e);
-    if (msg.includes('token 已失效') || msg.includes('无 HTTP 应答')) {
-      if(!quiet) toast('引擎重启中，正在等待新令牌…（自动重试）');
+    if (msg.includes('token 已失效') || msg.includes('无 HTTP 应答') || msg.includes('令牌正在轮换') || msg.includes('令牌尚未就绪')) {
+      // 2026-12-31 修③：报"没启动"类错误前先查 /api/status engine_alive——活=只是
+      // token 轮换窗，给"轮换中"提示并自动重试，绝不弹"没启动"误导文案。
+      let engineAlive = null;
+      try{ const s0 = await jfetch('/api/status'); engineAlive = (s0.engine_alive === true); }catch(_e){}
+      if(!quiet && engineAlive) toast('引擎在运行，令牌轮换中——稍候自动重试…');
+      if(!quiet && engineAlive === false) toast('引擎重启中，正在等待新令牌…（自动重试）');
       await new Promise(r => setTimeout(r, 2000));
       try {
         const j2 = await jfetch('/api/instance_url');
@@ -5776,7 +5914,7 @@ async function dshOpenLocal(quiet){
           return true;
         }
       } catch(e2) { /* 重试仍败=真没就绪，落原错误提示 */ }
-      if(!quiet) toast('引擎重启中，令牌未就绪——稍候再点「进入 DSH」');
+      if(!quiet) toast(engineAlive === true ? '引擎在运行，令牌未就绪——稍候再点「进入 DSH」' : '引擎重启中，令牌未就绪——稍候再点「进入 DSH」');
       return false;
     }
     if(!quiet) toast('实例地址获取失败：'+msg); return false;
@@ -6354,7 +6492,7 @@ async function dshTokReconcile(){
     }
   }catch(e){ /* 网络/后端抖动：静默等下一拍 */ }
 }
-setInterval(dshTokReconcile, 5000);
+setInterval(dshTokReconcile, 30000);   // 20261231 修 C：5s→30s——token 对账无需高频，且每次 instance_url 背后是引擎 10-20s 探测（缓存后也省队列）
 $('hintClose').onclick = () => { $('pwaHint').remove(); try{localStorage.setItem('pwaHintClosed','1');}catch(_){}};
 try{ if (localStorage.getItem('pwaHintClosed') === '1') $('pwaHint').remove(); }catch(_){}
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(()=>{}); }

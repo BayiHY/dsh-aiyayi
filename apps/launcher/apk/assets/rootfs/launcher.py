@@ -1729,7 +1729,7 @@ def api_import_state():
 
 # vc40 ①：runtime-url 账本改为 proot 内本地文件（APP 自报家门 POST /api/runtime_announce
 # 写入；/sdcard 与 external 双落点权限根坐实已废，两头堵死不留死代码）。
-RUNTIME_URL_LEDGER = LAUNCHER_DIR + "/runtime-url.json"
+RUNTIME_URL_LEDGER = LAUNCHER_DIR + "/runtime-url-%d.json" % SELF_PANEL_PORT
 _RUNTIME_MEM = {"data": None}   # 内存缓存（账本文件读失败的降级源）
 
 
