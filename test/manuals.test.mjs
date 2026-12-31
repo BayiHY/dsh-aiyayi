@@ -105,7 +105,7 @@ function sandboxRoot(feishuText = null, weixinText = null) {
   const out = await run(makeAgent('s-kw-1'), [userMsg('帮我看下飞书长连接正常不')])
   check('关键词命中 → 注入', out.injected === true)
   check('注入首行 [手册·飞书]', out.text.startsWith('[手册·飞书]'), out.text.slice(0, 60))
-  check('首行带实际读到的路径', /重读）：.*manuals[/.]+feishu\.md$/.test(out.text.split('\n')[0]), out.text.split('\n')[0])
+  check('首行带实际读到的路径', /重读）：.*manuals[/\\.]+feishu\.md$/.test(out.text.split('\n')[0]), out.text.split('\n')[0])
   check('正文含手册内容（connected 语义）', out.text.includes('connected'))
   check('注入消息形状 source.kind=aiyayi-manuals', out.last?.source?.kind === 'aiyayi-manuals' && out.last?.source?.form === 'snapshot', JSON.stringify(out.last?.source))
   check('role=user', out.last?.role === 'user')

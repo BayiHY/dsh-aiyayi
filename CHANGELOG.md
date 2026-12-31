@@ -5,6 +5,16 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.39.0（2027-01-01）
+- **新增：`feishu` 单工具（action 路由，参考 memory_organize 先例）**——四个动作：
+  - `action=status`：查绑定与长连接状态（原 feishu_status 行为原样）；
+  - `action=bind`：绑当前会话到 chat（chatId 可省略=自动挑最近活跃；降级路径不变）；
+  - `action=new`：**程序化新建主会话并把飞书绑定迁过去**（复用建会话既有链路，立即生效无需重启；可选 name 定会话名、chatId 指定迁移哪个 chat；成功后 bot 在该 chat 通知已迁）；
+  - `action=migrate`：把当前 chat 的绑定迁到另一个**已有**会话（target 必填：会话全 id/短 id/标题，需唯一定位在运行的会话）。
+- **兼容：旧工具名 `feishu_status` / `feishu_bind` 保留为薄别名**——委托同一套实现，行为与旧版完全等价；建议逐步改用 `feishu`。
+- 修复：manuals 测试的 Windows 路径正则缺反斜杠（存量失败，`manuals[/.]` → `manuals[/\\.]`）。
+- 无破坏性变更；升级后重启引擎生效。
+
 ## 1.38.2（2026-12-30）
 - **新增：设备身份 ID 化（单点收口）**——所有设备构名（状态文件/设备信箱/闹钟执行位置）统一走稳定短 ID `dev-xxxxxxxx`（8 位 hex），哈希输入=机型+Android 系统版本+引擎端口（不含引擎版本/目录/pid，升级不漂移）；ID 落盘缓存（`state/device-id.json` 带要素回显），要素不变不重算。彻底杜绝"全机名漏进文件名"（12-30 手机 3092 信箱错位案根因）。
 - **改进：engine_whoami 新增 `aliasWarn` 字段**——记忆库设备档案锚断供（alias 查空）时显式告警并指路 recall 补档，不再静默退化。
