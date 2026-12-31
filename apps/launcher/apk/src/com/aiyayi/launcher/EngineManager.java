@@ -1565,10 +1565,38 @@ public final class EngineManager {
             // 它）。恢复官方版=MigImporter.clearPanelHotfix（清标记+回灌）或本闸门自行失效
             // （用户清 APP 数据）。T2 时序：闸门判定落 boot log + external sidecar。
             String gate = panelHotfixGate(ctx, panelDir);
-            if (!gate.isEmpty()) {
-                BootLogFeed.ok("vc41 面板热修闸门：" + gate);
-            } else {
+            // 2026-12-31 修（闸门 B 挡升级·selftest vc145 同款移植）：APK 升级检测——
+            // assets sha 与记账 .last-assets-sha 不同=APK 本体换代，强制覆盖面板活件；
+            // 相同才让热修闸门生效（防热修被冲回的原语义保留）。
+            String assetsShaNow = "";
+            try { assetsShaNow = GuestSetup.assetSha256("rootfs/launcher.py"); }
+            catch (Exception ignore) {}
+            boolean apkUpgraded = false;
+            File shaMarker = new File(panelDir, ".last-assets-sha");
+            try {
+                String lastSha = shaMarker.isFile()
+                        ? new String(java.nio.file.Files.readAllBytes(shaMarker.toPath()), "UTF-8").trim()
+                        : "";
+                if (!assetsShaNow.isEmpty() && !lastSha.equals(assetsShaNow)) {
+                    apkUpgraded = true;
+                    if (!lastSha.isEmpty()) {
+                        BootLogFeed.ok("APK 升级检测：assets launcher.py sha 变化（"
+                                + lastSha.substring(0, 8) + "…→" + assetsShaNow.substring(0, 8)
+                                + "…）——强制覆盖面板活件");
+                    }
+                }
+            } catch (Throwable ignore) {}
+            if (apkUpgraded || gate.isEmpty()) {
                 GuestSetup.copyAssetTo("rootfs/launcher.py", new File(panelDir, "launcher.py"));
+                try {
+                    java.nio.file.Files.write(shaMarker.toPath(),
+                            assetsShaNow.getBytes("UTF-8"));
+                } catch (Throwable ignore) {}
+                if (apkUpgraded && !gate.isEmpty()) {
+                    BootLogFeed.ok("面板热修闸门（" + gate + "）被 APK 升级覆盖令压过——本次以 APK 版为准");
+                }
+            } else {
+                BootLogFeed.ok("vc41 面板热修闸门：" + gate);
             }
             writePanelGateSidecar(ctx, gate); // vc41 ④：闸门判定落 external sidecar，/api/migrate/status 回显
             writePanelConfig(new File(panelDir, "config.json"));

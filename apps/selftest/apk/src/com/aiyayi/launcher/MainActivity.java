@@ -2088,8 +2088,10 @@ public class MainActivity extends Activity {
     private static boolean engineUp() {        try {
             java.net.HttpURLConnection c = (java.net.HttpURLConnection)
                     new java.net.URL("http://127.0.0.1:3092/").openConnection();
-            c.setConnectTimeout(1200);
-            c.setReadTimeout(1200);
+            // vc142：探活超时 1200→3000ms——引擎 GC/忙时 1.2s 读超时曾致误判死触发
+            // 无谓 relaunch（2026-12-31 三连案）；判据不变（401/200=活，超时/拒连=死）。
+            c.setConnectTimeout(3000);
+            c.setReadTimeout(3000);
             int code = c.getResponseCode();
             c.disconnect();
             return code == 200 || code == 401;
@@ -2572,6 +2574,13 @@ public class MainActivity extends Activity {
         // 两个口都通——只查 3092 会漏"引擎活但面板死"的半死形态（vc19/20 两病形态）。
         boolean engUp = engineUp();
         boolean panUp = panelProbe();
+        // vc142：二次确认——首探判死后隔 2s 复探引擎，复探活=单次抖动（GC/忙），
+        // 不进重拉链；两次都死才走全量修复（2026-12-31 三连无谓 relaunch 的收敛闸）。
+        if (!engUp) {
+            try { Thread.sleep(2000); } catch (InterruptedException ie) { }
+            engUp = engineUp();
+            if (engUp) BootLogFeed.log("INFO", "[relaunch] 二次复探引擎转活——首探为单次抖动，不重拉");
+        }
         // vc91：按钮执行时把判活结果+走哪条链写进日志区（用户一眼看出按钮有没有真在修）
         EngineLog.append(this, "[relaunch] 修复探活: engine3092(HTTP)=" + engUp + " panel3093(HTTP)=" + panUp);
         BootLogFeed.log("INFO", "[relaunch] 判活：引擎3092(HTTP)=" + (engUp ? "活" : "死")
