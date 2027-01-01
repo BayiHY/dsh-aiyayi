@@ -76,7 +76,7 @@ const libUrl = (file) => pathToFileURL(join(repoRoot, 'lib', file)).href
 {
   // 接线：候选补冷会话来源；回退链与独立路由记录在位。
   const src = readFileSync(join(repoRoot, 'lib', 'feishu.js'), 'utf8')
-  assert.ok(/1\.39\.3 补冷会话/.test(src), 'K6e：候选收集补冷会话来源（workspaceRegistry.sessionIds）')
+  assert.ok(/单一权威源 = sessionQuery\.listSessions\(\)/.test(src), 'K6e：候选收集改为宿主权威源 sessionQuery.listSessions（live+冷全量）')
   assert.ok(src.includes('readBindingHistory(root, chatId)'), 'K6f：orphan/bind-miss 都查绑定历史栈')
   assert.ok(src.includes("recordRouting('orphan-fallback'"), 'K6g：orphan 回退有独立路由记录')
   assert.ok(src.includes("recordRouting('bind-miss-fallback'"), 'K6h：bind-miss 回退有独立路由记录')
