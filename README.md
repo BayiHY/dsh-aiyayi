@@ -144,6 +144,18 @@ npm 包为平铺结构（仓库若保留 bundle/ 子目录，发布时把其内�
 
 完整说明（搬迁顺序、回滚、红线、回归测试）：[记忆迁移完整说明](./MEMORY-MIGRATION.md)。
 
+## 桥中继腿（aiyayi-bridge，可选）
+
+装有 [aiyayi-bridge](../aiyayi-bridge)（飞书桥）的机器可开「中继邮差」：清单内会话的助手回复在 turn 结束时经 localhost HTTP 直推桥（桥再回飞书），替代桥侧的 session/wait 外部长轮询（桥仓 DESIGN.md §14）。配置（`<记忆根>/feishu/config.json`）：
+
+```json
+{ "bridgeRelay": { "bridgeDir": "G:\\阿依娅伊\\源码\\aiyayi-bridge", "secret": "<与桥 config.json relaySecret 同值>" } }
+```
+
+- 会话清单：`<记忆根>/feishu/bridge-sessions.json`（`{"sessionIds": ["..."]}`，由桥侧维护，插件只读；不在清单的会话零开销）。
+- 端口自动发现：读桥仓 `bridge/logs/relay-port`（桥启动时落盘），读不到=桥不在，文本进内存缓存（上限 256 条丢最旧），下轮合并发送。
+- 密钥不匹配/发送失败不重试轰炸；回复原文不落日志。
+
 ## 已知限制与飞书权限
 
 - **发附件/图片需要 `im:resource` scope**：飞书开发者后台给应用开通 **`im:resource`**（后台真实标识「获取与上传图片或文件资源」，免审），
