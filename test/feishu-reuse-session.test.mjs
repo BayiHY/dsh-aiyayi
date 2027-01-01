@@ -341,17 +341,20 @@ const choiceAt = feishuSrc.indexOf('parseChoiceReply(rawText')
 const routeAt = feishuSrc.indexOf('routeMessage(rawText, mappings, chatId)')
 assert.ok(choiceAt > 0 && routeAt > choiceAt, 'd8：选号消费必须排在 routeMessage 之前')
 // 显式「新建会话 X」要跳过复用（用户主动要求才新建）。
-// 1.39.1 起 orphan 降级（route 分支、复用决策之前）也会调 collectActiveSessionCandidates
-// ——那条调用不构成"复用决策分流"，断言改为剔除 orphan 块后比较位置。
+// 1.39.1/1.39.2 起 orphan 降级与 bind-miss 降级（都在复用决策之前）也会调
+// collectActiveSessionCandidates——那些调用不构成"复用决策分流"，断言剔除
+// route/bind 两个分支块后比较位置。
 {
-  const orphanStart = feishuSrc.indexOf('1.39.1 修「auto-new 抢绑」')
-  const orphanEnd = feishuSrc.indexOf("if (decision.action === 'bind')")
-  const srcNoOrphan =
-    orphanStart > 0 && orphanEnd > orphanStart
-      ? feishuSrc.slice(0, orphanStart) + feishuSrc.slice(orphanEnd)
+  const routeStart = feishuSrc.indexOf("if (decision.action === 'route')")
+  const newBranchAt = feishuSrc.indexOf('if (decision.name)')
+  const srcNoRouteBind =
+    routeStart > 0 && newBranchAt > routeStart
+      ? feishuSrc.slice(0, routeStart) + feishuSrc.slice(newBranchAt)
       : feishuSrc
   assert.ok(
-    srcNoOrphan.indexOf('if (decision.name)') < srcNoOrphan.indexOf('collectActiveSessionCandidates('),
+    srcNoRouteBind.indexOf('if (decision.name)') === 0
+      || srcNoRouteBind.indexOf('collectActiveSessionCandidates(') < 0
+      || srcNoRouteBind.indexOf('if (decision.name)') < srcNoRouteBind.indexOf('collectActiveSessionCandidates('),
     'd9：显式「新建会话 X」必须在复用决策之前分流',
   )
 }

@@ -143,6 +143,6 @@ assert.ok(feishuSrc.includes('请立即调用 feishu_bind 工具'), 'f4：marker
 assert.ok(weixinGuideText.includes('用户要接微信 ClawBot 机器人'), 'f5：marker⑤来自微信指引正文')
 // 1.6.1 批B：+2（buildSwitchPendingBindPrompt / buildPendingRebindNotice，
 // 见 test/feishu-pending-switch.test.mjs (D) 段）。
-assert.equal(KNOWN_GUIDE_MARKERS.length, 7, 'f6：marker 数量锁定——新增注入文案要同步补 marker')
+assert.equal(KNOWN_GUIDE_MARKERS.length, 9, 'f6：marker 数量锁定——新增注入文案要同步补 marker（1.39.2：+bind-miss/orphan 降级 2 条）')
 
 console.log('feishu-guide-no-retrigger.test.mjs: ALL PASS')

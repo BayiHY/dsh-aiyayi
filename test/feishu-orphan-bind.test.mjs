@@ -25,7 +25,7 @@ import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { buildOrphanBindingPrompt } from '../lib/feishu-logic.js'
+import { buildOrphanBindingPrompt, buildBindMissPrompt, normalizeSessionQuery, routeMessage } from '../lib/feishu-logic.js'
 
 const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
 const repoRoot = resolve(HERE, '..')
@@ -43,6 +43,25 @@ const libUrl = (file) => pathToFileURL(join(repoRoot, 'lib', file)).href
   const empty = buildOrphanBindingPrompt('sess_dead', [])
   assert.match(empty, /不在运行/, 'K1d：无候选也说明会话已死')
   assert.match(empty, /新建会话/, 'K1e：无候选给新建指引')
+}
+
+// ─── K5. 1.39.2 Bug2：bind 标题匹配与降级 ───
+{
+  // 「接到 X 的那个会话」等自然语言能被解析成 bind 指令（词表扩了「接到/接」）。
+  const parsed = routeMessage('接到 对接飞书机器人 的那个会话', {}, 'oc_new')
+  assert.equal(parsed.action, 'bind', 'K5a：「接到 …的那个会话」解析为 bind')
+  assert.equal(parsed.sessionId, '对接飞书机器人', 'K5b：剥掉「的那个会话」尾巴')
+  const quoted = routeMessage('绑定会话 "工作会话"', {}, 'oc_new')
+  assert.equal(quoted.sessionId, '工作会话', 'K5c：引号标题剥引号')
+  assert.equal(normalizeSessionQuery('闲聊的那个会话'), '闲聊', 'K5d：normalizeSessionQuery 剥尾巴')
+  // 降级文案：无命中给活跃候选列表，绝不静默。
+  const miss = buildBindMissPrompt('对接飞书机器人', [
+    { sessionId: 'sess_a', label: '对接飞书机器人CLI' },
+  ])
+  assert.match(miss, /对接飞书机器人/, 'K5e：报出没找到的目标')
+  assert.match(miss, /对接飞书机器人CLI/, 'K5f：列出接近的活跃候选')
+  const missEmpty = buildBindMissPrompt('X', [])
+  assert.match(missEmpty, /新建会话/, 'K5g：无候选给新建指引')
 }
 
 // ─── K2. 接线核对 ───

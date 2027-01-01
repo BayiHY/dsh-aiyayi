@@ -5,6 +5,12 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.39.2（2027-01-01）
+- **修复：`new`/入站新建落到错误工作区（真机首验暴露）**——旧 createAiyayiSession 每次在记忆根下新建隔离工作区 `feishu/workspaces/feishu-uuid`，会话 GUI 里看不到。现改为默认锚定**当前引擎现役工作区**（调用方会话所在 workspace → registry 首个 workspace → 才回落隔离目录），与 GUI 手动新建等价。
+- **修复：「绑定会话 <名字>」无响应/不认标题**——①路由词表补「接到/接」（「接到 X 的那个会话」此前根本不解析为 bind 指令，静默走 new 分支）；②bind 目标支持会话标题（id 精确 → 短 id 前缀 → 标题精确 → 标题包含，「对接飞书机器人」能命中「对接飞书机器人CLI」）；③未命中降级列出活跃会话候选（buildBindMissPrompt），绝不静默。
+- 长连接断开期间（ws-reconnecting 窗口）的入站消息确认收不到属**通道限制**（SDK 事件驱动、无持久化入站队列），恢复后无法补处理——这是通道语义不是 bug，如实报。
+- 无破坏性变更；升级后重启引擎生效。
+
 ## 1.39.1（2027-01-01）
 - **修复：入站「auto-new 抢绑」**——已绑定 chat 的归属会话不在运行时（宿主重启/HMR 回收/手动销毁），旧代码自动新建 feishu-xxx 会话并覆写 mappings，把绑定静默抢走（实测坐实：route→会话X 后约 3 分钟 auto-new→feishu-xxx）。现改为 **mappings 权威**：有归属的 chat 绝不 auto-new；归属已死时降级——列出活跃会话让用户回「绑定会话 <编号>」（多候选落 pending-choice 复用既有选号消费链），无候选则明示可「新建会话 <名字>」另开；路由记录 action=orphan-ask 可在 feishu 状态的 inboundRouting 里查证。无归属 chat 的三档复用/新建行为不变。
 - 回归：新增 test/feishu-orphan-bind.test.mjs（降级文案/接线/顺序/三档不受误伤）；feishu-reuse-session 的 d9 顺序断言同步剔除 orphan 块后比较。
