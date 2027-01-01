@@ -309,6 +309,17 @@
             name: 'dsh-aiyayi/manuals'
           - id: aiyayi-updates
             name: 'dsh-aiyayi/updates'
+          # 桥中继邮差通用出口（2027-01-01 触发点搬家）：清单内会话（feishu/
+          # bridge-sessions.json）的助手回复 turn/end 直推 aiyayi-bridge 中继
+          # 端点。原挂钩在 aiyayi-feishu 的 flushReply（6a1b047），飞书通道随双
+          # bot 迁桥停用后永不触发——搬到这里（host 级 session/event 总线，不
+          # 依赖任何通道存活），feishu.js 内的旧调用已删，协议不变。secret 缺省
+          # 回落 feishu/config.json 的 bridgeRelay.secret（向后兼容不搬用户文件）；
+          # bridgeDir 必填指向 aiyayi-bridge 仓根（旧配置缺失即端口发现恒败的另一根因）。
+          - id: aiyayi-bridge-reply
+            name: 'dsh-aiyayi/bridge-reply'
+            config:
+              bridgeDir: 'G:\\阿依娅伊\\源码\\aiyayi-bridge'
           # 会话收口巡查（2026-12-04 立项，2026-12-05 19:32 李浩原话定口径）：
           # 新会话首轮扫描引擎会话存档，把"疑似没收口落记忆"的本体会话整理成
           # 事实行注入（[收口巡查]，风格照 [闹钟]/[重逢]；事实与决策分离：插件

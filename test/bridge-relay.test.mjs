@@ -1,6 +1,8 @@
 /**
  * bridge-relay 单测：清单命中/未命中、flush 编排、失败缓存合并、端口文件缺失、
  * 密钥不匹配（对齐桥 src/relay.mjs 验签口径：body.relaySecret 比对）。
+ * 附 aiyayi-bridge-reply（lib/bridge-reply.js，通用出口）触发点单测：
+ * 关键回归=飞书通道禁用（不加载 aiyayi-feishu）时 turn/end 照样触发 flush。
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
@@ -15,8 +17,13 @@ import {
   mergeCached,
   RELAY_CACHE_LIMIT,
 } from '../lib/bridge-relay.js'
+import { apply as applyBridgeReply, readLegacySecret } from '../lib/bridge-reply.js'
+import { __testing as homeTesting } from '../lib/home.js'
 
 const tmp = mkdtempSync(join(tmpdir(), 'relay-test-'))
+// bridge-reply 的 root 来自 lib/home.js resolveRoot()：真机指针/环境变量会指到
+// 生产记忆根。沙盘化：setOverride 直指 tmp/root（测试专用注入口，生产不调）。
+homeTesting.setOverride(join(tmp, 'root'))
 try {
   // ---------- 端口文件 ----------
   const bridgeDir = join(tmp, 'aiyayi-bridge')
@@ -146,12 +153,130 @@ try {
   assert.equal((await relayPost({})).ok, false)
   assert.equal((await relayPost({ port: 1, secret: 's', sessionId: 'x', texts: [] })).ok, false)
 
-  // 超时口径（连不上的端口，3s 内失败）
+  // ---------- 通用出口（aiyayi-bridge-reply）触发点 ----------
+  // 关键回归：飞书通道禁用（aiyayi-feishu 不加载）时，turn/end 照样触发 flush。
+  // fakeCtx 照 effort-auto.test.mjs 口径：监听收集进 handlers，测试手动开闸。
   {
-    const t0 = Date.now()
-    const r = await relayPost({ port: 59999, secret: 's', sessionId: 'x', texts: ['y'] })
-    assert.equal(r.ok, false)
-    assert.ok(Date.now() - t0 < 5000, '失败要快（不重试轰炸）')
+    // readLegacySecret：feishu/config.json 的 bridgeRelay.secret 兜底
+    writeFileSync(
+      join(root, 'feishu', 'config.json'),
+      JSON.stringify({ bridgeRelay: { secret: SECRET } }),
+    )
+    assert.equal(readLegacySecret(root), SECRET, 'legacy secret 从 feishu/config.json 读到')
+    const noCfgRoot = join(tmp, 'no-cfg-root')
+    mkdirSync(noCfgRoot, { recursive: true })
+    assert.equal(readLegacySecret(noCfgRoot), '', 'config 缺失 → 空串')
+
+    const logs = []
+    const handlers = new Map()
+    const effects = []
+    const ctx = {
+      logger: { info: (m) => logs.push(m), warn: (m) => logs.push(`WARN: ${m}`) },
+      effect(fn, tag) {
+        effects.push(tag)
+        fn()
+      },
+      on(type, handler) {
+        if (!handlers.has(type)) handlers.set(type, [])
+        handlers.get(type).push(handler)
+        return () => {}
+      },
+      emitEvent(session, event) {
+        for (const h of handlers.get('session/event') ?? []) h(session, event)
+      },
+    }
+
+    // 开关关=零行为：不挂任何监听
+    {
+      const ctxOff = { ...ctx, on: ctx.on }
+      const handlersOff = new Map()
+      ctxOff.on = (type, handler) => {
+        if (!handlersOff.has(type)) handlersOff.set(type, [])
+        handlersOff.get(type).push(handler)
+        return () => {}
+      }
+      applyBridgeReply(ctxOff, { enabled: false, bridgeDir, secret: SECRET })
+      assert.equal(handlersOff.get('session/event')?.length ?? 0, 0, '开关关不挂 session/event')
+      assert.ok(logs.some((m) => m.includes('未启用')), '关开关留一行日志')
+    }
+
+    applyBridgeReply(ctx, { bridgeDir, secret: SECRET })
+    assert.ok(effects.includes('aiyayi-bridge-reply.reply-relay()'), '挂了 reply-relay effect')
+    assert.ok(logs.some((m) => m.includes('已就绪')), '就绪日志')
+
+    // ★ 飞书通道禁用场景（本测试根本不 import lib/feishu.js，即模拟通道不运行）：
+    // 清单内会话的 assistant/message 攒文本 → turn/end 触发 POST。
+    const beforeRelay = received.length
+    const session = { id: 's1' }
+    ctx.emitEvent(session, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '通用出口的回复' }] } },
+    })
+    ctx.emitEvent(session, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(received.length, beforeRelay + 1, '飞书通道不在场，turn/end 照样 POST')
+    assert.deepEqual(received.at(-1).texts, ['通用出口的回复'])
+    assert.equal(received.at(-1).sessionId, 's1')
+
+    // 清单外会话：不攒不发（零开销）
+    ctx.emitEvent({ id: 's-other' }, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '不该发的' }] } },
+    })
+    ctx.emitEvent({ id: 's-other' }, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(received.length, beforeRelay + 1, '清单外不 POST')
+
+    // 多段渐进追加（坑 #73）：同 turn 两条 assistant/message 合并成一条
+    ctx.emitEvent(session, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '第一段' }] } },
+    })
+    ctx.emitEvent(session, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '第二段' }] } },
+    })
+    ctx.emitEvent(session, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(received.at(-1).texts.length, 1, '多段合并为一条')
+    assert.deepEqual(received.at(-1).texts, ['第一段\n\n第二段'], '多段以 \\n\\n 合并（坑 #73 口径）')
+
+    // 超时口径（连不上的端口，3s 内失败）
+    {
+      const t0 = Date.now()
+      const r = await relayPost({ port: 59999, secret: 's', sessionId: 'x', texts: ['y'] })
+      assert.equal(r.ok, false)
+      assert.ok(Date.now() - t0 < 5000, '失败要快（不重试轰炸）')
+    }
+
+    // 桥端口不可得 → 文本进缓存；端口恢复 + turn/start 兜底冲残留
+    rmSync(join(bridgeDir, 'bridge', 'logs', 'relay-port'))
+    ctx.emitEvent(session, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '断桥期间的回复' }] } },
+    })
+    ctx.emitEvent(session, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.ok(
+      logs.some((m) => m.includes('桥端口不可得')),
+      '端口缺失记元数据日志（原文不落）',
+    )
+    writeFileSync(join(bridgeDir, 'bridge', 'logs', 'relay-port'), String(port))
+    // 下一轮新文本 + 缓存合并发出
+    ctx.emitEvent(session, {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '桥回来后的回复' }] } },
+    })
+    ctx.emitEvent(session, { type: 'turn/end' })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.deepEqual(
+      received.at(-1).texts,
+      ['断桥期间的回复', '桥回来后的回复'],
+      '失败缓存 + 新文本合并（先读后清）',
+    )
+
+    // 原文不落日志
+    assert.ok(!logs.some((m) => m.includes('断桥期间的回复')), '回复原文不进日志')
   }
 
   server.close()

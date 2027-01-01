@@ -31,6 +31,8 @@
     "./doc": "./lib/doc.js",
     "./presence-worker": "./lib/presence-worker.js",
     "./phone": "./lib/phone.js",
+    "./bridge-relay": "./lib/bridge-relay.js",
+    "./bridge-reply": "./lib/bridge-reply.js",
     "./feishu": "./lib/feishu.js",
     "./feishu-logic": "./lib/feishu-logic.js",
     "./weixin": "./lib/weixin.js",
