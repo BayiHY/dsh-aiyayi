@@ -5,6 +5,10 @@
 > （`dev-ledger/`，不进公开仓、不随 npm 包发布）。
 > 版本事实以 npm registry 为准。文中「坑 #N」指下方「已知坑」清单的编号。
 
+## 1.39.5（2027-01-01）
+- **新增：orphan/断线窗口消息暂存补投（pending-shelf.json）**——第三种消息丢失形态（李浩真机撞出）：orphan-ask/bind-miss 期间到达的消息此前只回提示即丢。现暂存（per-chat 有序、上限 5 条、TTL 30 分钟、持久化），绑定恢复时按序补投并标注「（以下是 X 分钟前断线窗口暂存的消息）」。补投触发点：原会话 route 重新投通（重新 attach）、任意绑定生效（bind/select/pending-rebind/reuse/orphan-fallback/bind-miss-fallback）。先读后清——补投失败消息留架等下次触发。路由记录 shelf-replay。
+- 无破坏性变更；升级后重启引擎生效。
+
 ## 1.39.4（2027-01-01）
 - **修复：候选/在跑判定漏报（两次真机复现定性：数据源缺一类会话，非过滤误伤）**——候选与"在跑"判定此前依赖 sessions.list()（只回 attached/live，冷会话缺席）与 agents.get()（只回 live Agent，GUI 原生主会话闲置时 get() undefined）。现改**单一权威源 = sessionQuery.listSessions()**（宿主 live-preferred + 持久化冷会话全量，newest-first），GUI 原生会话（含闲置主会话）全部可见可迁移可回退。
 - **新增：per-chat 绑定历史栈（binding-history.json）**——所有绑定生效点同步入栈（新→旧、防环去重、栈深上限 5、持久化跨重启）；绑定落盘统一走 bindChatTo 入口。

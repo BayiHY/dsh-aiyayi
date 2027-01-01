@@ -33,6 +33,13 @@ import {
   readBindingHistory,
   pushBindingHistory,
   BINDING_HISTORY_LIMIT,
+  readPendingShelf,
+  pushPendingShelf,
+  takePendingShelf,
+  clearPendingShelf,
+  buildShelfNotice,
+  PENDING_SHELF_LIMIT,
+  PENDING_SHELF_TTL_MS,
 } from '../lib/feishu-logic.js'
 
 const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
@@ -154,6 +161,38 @@ for (let i = 0; i < BINDING_HISTORY_LIMIT + 3; i++) pushBindingHistory(root, 'oc
 assert.equal(readBindingHistory(root, 'oc_full').length, BINDING_HISTORY_LIMIT, 'K6b：栈深上限')
 assert.equal(readBindingHistory(root, 'oc_none').length, 0, 'K6c：无历史空栈')
 assert.equal(readBindingHistory(root, null).length, 0, 'K6d：无 chatId 安全空栈')
+
+// K7：1.39.5 orphan 暂存架——压栈/上限/TTL/取用清空/接线。
+pushPendingShelf(root, 'oc_shelf', 'msg1', Date.now() - 120000)
+pushPendingShelf(root, 'oc_shelf', 'msg2', Date.now() - 60000)
+pushPendingShelf(root, 'oc_shelf', 'msg3')
+assert.deepEqual(
+  takePendingShelf(root, 'oc_shelf').map((m) => m.text),
+  ['msg1', 'msg2', 'msg3'],
+  'K7a：暂存旧→新按序取出',
+)
+assert.equal(readPendingShelf(root, 'oc_shelf').length, 0, 'K7b：取出即清空')
+pushPendingShelf(root, 'oc_limit', 'old')
+for (let i = 0; i < PENDING_SHELF_LIMIT; i++) pushPendingShelf(root, 'oc_limit', `m${i}`)
+assert.equal(readPendingShelf(root, 'oc_limit').length, PENDING_SHELF_LIMIT, 'K7c：上限截断（最旧先出）')
+pushPendingShelf(root, 'oc_ttl', 'stale', Date.now() - PENDING_SHELF_TTL_MS - 1000)
+pushPendingShelf(root, 'oc_ttl', 'fresh')
+const taken = takePendingShelf(root, 'oc_ttl')
+assert.deepEqual(taken.map((m) => m.text), ['fresh'], 'K7d：过期丢弃不补投')
+assert.match(buildShelfNotice(3), /3 分钟前断线窗口/, 'K7e：补投头注标注窗口')
+assert.equal(readPendingShelf(root, null).length, 0, 'K7f：无 chatId 安全空')
+clearPendingShelf(root, 'oc_limit')
+assert.equal(readPendingShelf(root, 'oc_limit').length, 0, 'K7g：显式清空')
+// 接线：orphan-ask/bind-miss 入架 + 七个恢复点补投。
+{
+  const src = readFileSync(join(repoRoot, 'lib', 'feishu.js'), 'utf8')
+  assert.ok(/1\.39\.5：orphan-ask 期间到达的消息暂存/.test(src), 'K7h：orphan-ask 入架')
+  assert.ok(/落列表 = 本条也没投出去，暂存/.test(src), 'K7i：bind-miss 落列表入架')
+  const flushCount = (src.match(/flushPendingShelf\(/g) || []).length
+  assert.ok(flushCount >= 7, `K7j：恢复点补投（route/bind/select/fallback/rebind/reuse/定义）flush 调用=${flushCount}`)
+  assert.ok(src.includes('shelf-replay'), 'K7k：补投有路由记录')
+  assert.ok(src.includes('先读后清'), 'K7l：先读后清（补投失败消息留架）')
+}
 
 const { __testing: homeTesting } = await import(libUrl('home.js'))
 homeTesting.setOverride(root)
