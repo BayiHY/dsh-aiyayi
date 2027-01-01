@@ -25,7 +25,15 @@ import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { buildOrphanBindingPrompt, buildBindMissPrompt, normalizeSessionQuery, routeMessage } from '../lib/feishu-logic.js'
+import {
+  buildOrphanBindingPrompt,
+  buildBindMissPrompt,
+  normalizeSessionQuery,
+  routeMessage,
+  readBindingHistory,
+  pushBindingHistory,
+  BINDING_HISTORY_LIMIT,
+} from '../lib/feishu-logic.js'
 
 const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)))
 const repoRoot = resolve(HERE, '..')
@@ -62,6 +70,19 @@ const libUrl = (file) => pathToFileURL(join(repoRoot, 'lib', file)).href
   assert.match(miss, /对接飞书机器人CLI/, 'K5f：列出接近的活跃候选')
   const missEmpty = buildBindMissPrompt('X', [])
   assert.match(missEmpty, /新建会话/, 'K5g：无候选给新建指引')
+}
+
+// ─── K6. 1.39.3：绑定历史栈 + orphan/bind-miss 回退 + 冷会话候选（接线核对）───
+{
+  // 接线：候选补冷会话来源；回退链与独立路由记录在位。
+  const src = readFileSync(join(repoRoot, 'lib', 'feishu.js'), 'utf8')
+  assert.ok(/1\.39\.3 补冷会话/.test(src), 'K6e：候选收集补冷会话来源（workspaceRegistry.sessionIds）')
+  assert.ok(src.includes('readBindingHistory(root, chatId)'), 'K6f：orphan/bind-miss 都查绑定历史栈')
+  assert.ok(src.includes("recordRouting('orphan-fallback'"), 'K6g：orphan 回退有独立路由记录')
+  assert.ok(src.includes("recordRouting('bind-miss-fallback'"), 'K6h：bind-miss 回退有独立路由记录')
+  assert.ok(src.includes('bindChatTo('), 'K6i：绑定统一走 bindChatTo（mappings+历史栈同步）')
+  assert.ok(src.includes('pushBindingHistory(root, chatId'), 'K6j：入站绑定入栈')
+  assert.ok(/filter\(\(sid\) => sid !== decision\.sessionId\)/.test(src), 'K6k：orphan 回退不回退到死会话自身')
 }
 
 // ─── K2. 接线核对 ───
@@ -123,6 +144,16 @@ const root = join(sandbox, 'root')
 mkdirSync(join(root, 'feishu'), { recursive: true })
 mkdirSync(join(sandbox, 'pointer'), { recursive: true })
 process.env.AIYAYI_HOME = root
+
+// K6 历史栈纯函数段（提前到 root 就绪之后）。
+pushBindingHistory(root, 'oc_hist', 'sess_a')
+pushBindingHistory(root, 'oc_hist', 'sess_b')
+pushBindingHistory(root, 'oc_hist', 'sess_a') // A→B→A：A 移到栈头，无环
+assert.deepEqual(readBindingHistory(root, 'oc_hist'), ['sess_a', 'sess_b'], 'K6a：防环去重+新→旧')
+for (let i = 0; i < BINDING_HISTORY_LIMIT + 3; i++) pushBindingHistory(root, 'oc_full', `s${i}`)
+assert.equal(readBindingHistory(root, 'oc_full').length, BINDING_HISTORY_LIMIT, 'K6b：栈深上限')
+assert.equal(readBindingHistory(root, 'oc_none').length, 0, 'K6c：无历史空栈')
+assert.equal(readBindingHistory(root, null).length, 0, 'K6d：无 chatId 安全空栈')
 
 const { __testing: homeTesting } = await import(libUrl('home.js'))
 homeTesting.setOverride(root)
