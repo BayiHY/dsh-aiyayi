@@ -1646,6 +1646,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        _LAST_ACT["t"] = time.time()  # 空闲退出计时刷新（含 /health 探活，自愈链探测即算活跃）
         if path in ("/", "/index.html"):
             self._serve_file(os.path.join(ROOT, "index.html"))
         elif path == "/health":
@@ -1801,6 +1802,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        _LAST_ACT["t"] = time.time()  # 空闲退出计时刷新
         try:
             body = self._read_body()
         except Exception as e:
@@ -2455,6 +2457,15 @@ def _tts_prepare_text(text):
     return t
 
 
+class GuardedThreadingHTTPServer(ThreadingHTTPServer):
+    # 2027-01-01 僵尸雪球治本：Windows 下 SO_REUSEADDR 允许双绑，端口已被占也起
+    # 得起来 → 探活失灵、僵尸叠僵尸。关掉它，双开第二只 bind 必炸退出。
+    allow_reuse_address = False
+
+
+_LAST_ACT = {"t": time.time()}  # 空闲退出：最后一次请求时刻（Handler 每请求刷新）
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8737)
@@ -2477,14 +2488,44 @@ def main():
     # tenvad_check 各自猜到空 ~/.dsh-launch/models（CAM++ / TenVAD 双缺）。
     speaker_gate.bind_models_root(MODELS_ROOT)
     tenvad_check.bind_models_root(MODELS_ROOT)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    # 2027-01-01 硬守卫：bind 前 TCP connect 探活，端口已有活实例则直接让位退出，
+    # 杜绝双实例叠僵尸（此前实例叠到 21 只 edge_tts 的同族问题在 asr 侧提前阻断）。
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(1.5)
+    try:
+        probe.connect(("127.0.0.1", args.port))
+        print("asr_server: port %d already in use by a live instance, exit 0" % args.port)
+        return
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    srv = GuardedThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     # 实例身份：日志打全（跨实例对账锚——08:46 副本实例占主位 27 分钟无人察觉的洞）
     log("listening on http://127.0.0.1:%d instance=%s" % (args.port, INSTANCE_ID))
     log("instance paths: modelsRoot=%s profile=%s" % (MODELS_ROOT, speaker_gate.PROFILE_PATH))
     if _migrate_legacy_profile():
         log("PROFILE-MIGRATE done: %s → %s（.bak-migrated 已留档）"
             % (_LEGACY_PROFILE, speaker_gate.PROFILE_PATH))
-    srv.serve_forever()
+    # 空闲退出：N 分钟（env ASR_IDLE_EXIT_MIN，默认 10）无任何请求则自行 shutdown，
+    # 防止长存实例在引擎重启/换工作区后变成无人认领的僵尸占着模型内存。
+    def _idle_watchdog():
+        ttl_min = float(os.environ.get("ASR_IDLE_EXIT_MIN", "10"))
+        if ttl_min <= 0:
+            return
+        while True:
+            time.sleep(30)
+            idle = time.time() - _LAST_ACT["t"]
+            if idle >= ttl_min * 60:
+                log("IDLE-EXIT: no requests for %.0f min, shutting down (pid=%d)"
+                    % (idle / 60.0, os.getpid()))
+                srv.shutdown()
+                return
+    threading.Thread(target=_idle_watchdog, daemon=True, name="asr-idle-watchdog").start()
+    try:
+        srv.serve_forever()
+    finally:
+        log("server loop exited (pid=%d)" % os.getpid())
 
 if __name__ == "__main__":
     # 12-25 结构加固（手机侧 e0d9e51 并回）：启动前清自身目录 __pycache__——
